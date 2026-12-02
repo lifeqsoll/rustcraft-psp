@@ -1,0 +1,10 @@
+[package]
+name = "rustcraft-psp-smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+psp = { git = "https://github.com/AndrewAltimit/rust-psp", rev = "e4cc06f6fa50fa45dc3ae8b332e8a2b67625f588" }
+
+[workspace]

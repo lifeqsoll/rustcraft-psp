@@ -110,6 +110,50 @@ fn run_bootstrap(root: &std::path::Path) -> Output {
         .expect("run bootstrap verifier")
 }
 
+fn sfo_value(bytes: &[u8], expected_key: &str) -> Option<(u8, Vec<u8>)> {
+    if bytes.get(..4)? != b"\0PSF" || bytes.len() < 20 {
+        return None;
+    }
+    let u32_at = |offset: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let key_table = u32_at(8)? as usize;
+    let value_table = u32_at(12)? as usize;
+    let count = u32_at(16)? as usize;
+    for index in 0..count {
+        let entry = 20 + index * 16;
+        let key_offset = u16::from_le_bytes(bytes.get(entry..entry + 2)?.try_into().ok()?) as usize;
+        let kind = *bytes.get(entry + 3)?;
+        let value_size = u32_at(entry + 4)? as usize;
+        let data_offset = u32_at(entry + 12)? as usize;
+        let key_start = key_table.checked_add(key_offset)?;
+        let key_tail = bytes.get(key_start..)?;
+        let key_bytes = &key_tail[..key_tail.iter().position(|byte| *byte == 0)?];
+        if key_bytes == expected_key.as_bytes() {
+            let value_start = value_table.checked_add(data_offset)?;
+            let value_end = value_start.checked_add(value_size)?;
+            return Some((kind, bytes.get(value_start..value_end)?.to_vec()));
+        }
+    }
+    None
+}
+
+fn pbp_section(bytes: &[u8], section: usize) -> Option<&[u8]> {
+    if section >= 7 || bytes.get(..4)? != b"\0PBP" || bytes.len() < 40 {
+        return None;
+    }
+    let read_offset = |index: usize| {
+        Some(
+            u32::from_le_bytes(bytes.get(8 + index * 4..12 + index * 4)?.try_into().ok()?) as usize,
+        )
+    };
+    let start = read_offset(section)?;
+    let end = read_offset(section + 1)?;
+    bytes.get(start..end)
+}
+
 #[test]
 fn verify_ledger_cli_accepts_a_valid_fixture() {
     let output = run_ledger(json!({ "schema": 1, "spec_revision": "2.0", "tasks": [task("A01")] }));
@@ -119,6 +163,84 @@ fn verify_ledger_cli_accepts_a_valid_fixture() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("PASS ledger: tasks=1 edges=0"));
+}
+
+#[cfg(unix)]
+#[test]
+fn package_psp_emits_high_memory_sfo_and_calls_the_selected_packer() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new();
+    let prx = temp.0.join("hello.prx");
+    let packer = temp.0.join("pack-pbp-test-double");
+    let output = temp.0.join("EBOOT.PBP");
+    fs::write(&prx, b"test PRX input").expect("write PRX fixture");
+    fs::write(
+        &packer,
+        "#!/usr/bin/env python3\nimport struct, sys\na=sys.argv[1:]\nassert len(a)==9\ndef read(p): return b'' if p=='NULL' else open(p,'rb').read()\nsections=[read(a[1]),read(a[2]),read(a[3]),read(a[4]),read(a[5]),read(a[6]),read(a[7]),read(a[8])]\no=[]\npos=40\nfor s in sections: o.append(pos); pos+=len(s)\nwith open(a[0],'wb') as f:\n f.write(b'\\0PBP'+struct.pack('<I',0x00010000)+struct.pack('<8I',*o))\n for s in sections: f.write(s)\n",
+    )
+    .expect("write packer test double");
+    let mut permissions = fs::metadata(&packer)
+        .expect("read packer permissions")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&packer, permissions).expect("make packer executable");
+
+    let result = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["package-psp", "--prx"])
+        .arg(&prx)
+        .arg("--output")
+        .arg(&output)
+        .args([
+            "--title",
+            "RustCraft PSP SDK Smoke Test",
+            "--disc-id",
+            "RCPS00001",
+            "--pack-pbp",
+        ])
+        .arg(&packer)
+        .output()
+        .expect("run package-psp");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let packaged_pbp = fs::read(&output).expect("read test-double output");
+    let packaged_sfo = pbp_section(&packaged_pbp, 0).expect("read test-double PARAM.SFO");
+    assert_eq!(
+        sfo_value(packaged_sfo, "MEMSIZE"),
+        Some((4, 1u32.to_le_bytes().to_vec()))
+    );
+    assert_eq!(
+        sfo_value(packaged_sfo, "TITLE").map(|(_, value)| value),
+        Some(b"RustCraft PSP SDK Smoke Test\0".to_vec())
+    );
+
+    let repeated = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["package-psp", "--prx"])
+        .arg(&prx)
+        .arg("--output")
+        .arg(&output)
+        .args([
+            "--title",
+            "RustCraft PSP SDK Smoke Test",
+            "--disc-id",
+            "RCPS00001",
+            "--pack-pbp",
+        ])
+        .arg(&packer)
+        .output()
+        .expect("rerun package-psp");
+    assert!(!repeated.status.success());
+    assert!(
+        String::from_utf8_lossy(&repeated.stderr).contains("refusing to overwrite existing output")
+    );
+    assert_eq!(
+        fs::read(output).expect("reread existing output"),
+        packaged_pbp
+    );
 }
 
 #[test]

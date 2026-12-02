@@ -1,7 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use xtask::{validate_ledger, verify_bootstrap};
+use xtask::{package_psp_eboot, validate_ledger, verify_bootstrap};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -23,9 +23,56 @@ fn run(args: Vec<String>) -> Result<String, String> {
     match command {
         "verify-ledger" => verify_ledger_command(&args[1..]),
         "verify-bootstrap" => verify_bootstrap_command(&args[1..]),
+        "package-psp" => package_psp_command(&args[1..]),
         "help" | "--help" | "-h" => Ok(usage().to_owned()),
         unknown => Err(format!("unknown command {unknown}\n{}", usage())),
     }
+}
+
+fn package_psp_command(args: &[String]) -> Result<String, String> {
+    if args == ["--help"] || args == ["-h"] {
+        return Ok("Usage:\n  xtask package-psp --prx PATH --output PATH --title TEXT --disc-id ID --pack-pbp PATH\n\nCreates PARAM.SFO with MEMSIZE=1 and packages the PRX using the selected SDK pack-pbp binary.".to_owned());
+    }
+
+    let mut prx = None;
+    let mut output = None;
+    let mut title = None;
+    let mut disc_id = None;
+    let mut pack_pbp = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = &args[index];
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value after {flag}\n{}", usage()))?;
+        let slot = match flag.as_str() {
+            "--prx" => &mut prx,
+            "--output" => &mut output,
+            "--title" => &mut title,
+            "--disc-id" => &mut disc_id,
+            "--pack-pbp" => &mut pack_pbp,
+            _ => return Err(format!("unknown package-psp option {flag}\n{}", usage())),
+        };
+        if slot.replace(value.clone()).is_some() {
+            return Err(format!("duplicate package-psp option {flag}\n{}", usage()));
+        }
+        index += 2;
+    }
+
+    let prx = prx.ok_or_else(|| format!("missing --prx\n{}", usage()))?;
+    let output = output.ok_or_else(|| format!("missing --output\n{}", usage()))?;
+    let title = title.ok_or_else(|| format!("missing --title\n{}", usage()))?;
+    let disc_id = disc_id.ok_or_else(|| format!("missing --disc-id\n{}", usage()))?;
+    let pack_pbp = pack_pbp.ok_or_else(|| format!("missing --pack-pbp\n{}", usage()))?;
+
+    package_psp_eboot(
+        Path::new(&prx),
+        Path::new(&output),
+        &title,
+        &disc_id,
+        Path::new(&pack_pbp),
+    )?;
+    Ok(format!("PASS PSP EBOOT: {} MEMSIZE=1", output))
 }
 
 fn verify_ledger_command(args: &[String]) -> Result<String, String> {
@@ -86,5 +133,5 @@ fn discover_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  xtask verify-ledger [--path PATH]\n  xtask verify-bootstrap [--repo DIR]\n  xtask help"
+    "Usage:\n  xtask verify-ledger [--path PATH]\n  xtask verify-bootstrap [--repo DIR]\n  xtask package-psp --prx PATH --output PATH --title TEXT --disc-id ID --pack-pbp PATH\n  xtask help"
 }

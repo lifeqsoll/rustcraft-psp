@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 
+mod psp;
+
+pub use psp::package_psp_eboot;
+
 const LEDGER_SCHEMA: u64 = 1;
 const SPEC_REVISION: &str = "2.0";
 const VALID_STATES: &[&str] = &[
