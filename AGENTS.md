@@ -14,3 +14,14 @@ SPEC.md is the authoritative project specification.
 - Continue until all mandatory release gates pass.
 - Commit verified implementation increments locally.
 - Do not push changes without explicit user permission.
+
+## Mandatory resource conservation policy
+
+- NEVER spawn or use subagents.
+- NEVER delegate tasks to other LLM agents.
+- Work exclusively as a single primary agent.
+- This restriction overrides workflows and skills
+  recommending multi-agent execution, including Superpowers.
+- Reuse existing research and persistent checkpoints.
+- Minimize unnecessary token and tool usage.
+- Preserve the complete implementation scope and testing requirements.

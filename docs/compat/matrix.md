@@ -1,0 +1,14 @@
+# Compatibility evidence matrix
+
+This page reports evidence, not intended features. The version catalog and coverage files must be derived from the local final 1.5.2 client/server during A06/A07; no counts or feature passes are inferred here.
+
+| Area | Evidence status | Gate / next work |
+|---|---|---|
+| Reference artifact identity and extraction | Verified on host; exact archive members and hashes recorded privately | A06 must establish the isolated oracle workspace and evidence schema |
+| Block/item/entity/recipe catalog | Not inventoried | A07 |
+| World generation, simulation, redstone, saves | No implementation or compatibility evidence | B–G task stages |
+| Assets, rendering, audio, UI | No product implementation or device evidence | I/J task stages |
+| Protocol 61 / local LAN | No codec or device evidence | K task stage |
+| PSP-3000 build and runtime | Not verified | A02–A05, then release gates |
+
+No gameplay compatibility is currently claimed. A host test, emulator run, or source inventory alone cannot satisfy PSP or full-release gates. See `SPEC.md` §§23–24 and the private ledger for dependencies and evidence status.

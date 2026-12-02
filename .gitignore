@@ -1,3 +1,9 @@
 
-.agent-private/
 /target/
+/.agent-private/
+/.reference/
+/.local/
+/.user-assets/
+/.generated-saves/
+/.oracle-traces/
+/.local-logs/
