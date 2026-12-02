@@ -1,10 +1,11 @@
 # Compatibility evidence matrix
 
-This page reports evidence, not intended features. The version catalog and coverage files must be derived from the local final 1.5.2 client/server during A06/A07; no counts or feature passes are inferred here.
+This page reports evidence, not intended features. The version catalog and coverage files are the next A07 deliverable; no counts or feature passes are inferred here.
 
 | Area | Evidence status | Gate / next work |
 |---|---|---|
-| Reference artifact identity and extraction | Verified on host; exact archive members and hashes recorded privately | A06 must establish the isolated oracle workspace and evidence schema |
+| Reference artifact identity and extraction | Verified on host; exact archive members and hashes recorded privately | No source archives or extracted proprietary files are committed |
+| Local vanilla oracle and baseline saves | Final 1.5.2 client and server ran on the host; both saved seed-1522013 worlds, with Anvil/NBT structure checks recorded privately | Host oracle evidence only; MCP mapping data is unavailable under its license and was not used |
 | Block/item/entity/recipe catalog | Not inventoried | A07 |
 | World generation, simulation, redstone, saves | No implementation or compatibility evidence | B–G task stages |
 | Assets, rendering, audio, UI | No product implementation or device evidence | I/J task stages |
