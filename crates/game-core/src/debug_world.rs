@@ -11,6 +11,8 @@ use crate::{
     world::BlockPos,
 };
 
+pub use crate::mesh::{DrawMeshCommand, MeshBuildError, MeshVertex, MeshView};
+
 pub const SYNTHETIC_AIR: BlockState = BlockState::from_raw(0);
 pub const SYNTHETIC_STONE: BlockState = BlockState::from_raw(1);
 
@@ -232,36 +234,6 @@ const fn face_offset(face: RayFace) -> (i32, i32, i32) {
         RayFace::North => (0, 0, -1),
         RayFace::South => (0, 0, 1),
     }
-}
-
-/// Platform-neutral vertex for a bounded triangle-list world mesh.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeshVertex {
-    pub position: [f32; 3],
-    pub uv: [f32; 2],
-    pub color: u32,
-}
-
-/// Borrowed mesh data and the block-coordinate origin to pass to a platform adapter.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeshView<'a> {
-    pub vertices: &'a [MeshVertex],
-    pub origin: BlockPos,
-}
-
-/// Portable draw operation; the adapter converts its origin to a backend transform.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DrawMeshCommand<'a> {
-    pub mesh: MeshView<'a>,
-}
-
-/// A rejected mesh build.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MeshBuildError {
-    VertexBudgetTooLarge,
-    VertexBudgetExceeded,
-    AllocationFailed,
-    ArithmeticOverflow,
 }
 
 /// Bounded opaque full-cube mesh built from one fixture revision.

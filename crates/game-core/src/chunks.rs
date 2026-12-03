@@ -97,6 +97,14 @@ pub struct ChunkHandle {
     generation: u32,
 }
 
+/// Opaque identity/lifecycle/block-revision token used to reject stale boundary meshes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkMeshToken {
+    handle: ChunkHandle,
+    lifecycle: ChunkLifecycle,
+    revision: u64,
+}
+
 /// A generation job token. It is single-use and becomes stale after completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GenerationJob {
@@ -124,6 +132,7 @@ pub enum ChunkError {
     ChunkPinned,
     ChunkNotPinned,
     DirtyChunk,
+    RevisionExhausted,
     InvalidTransition,
     InvalidSectionY,
     BlockOutOfBounds,
@@ -271,17 +280,28 @@ impl ChunkStore {
             .as_ref()
             .expect("slot lookup only returns resident chunks")
             .sections[section_y];
-        let lifecycle = self.chunks[chunk_index]
+        let chunk = self.chunks[chunk_index]
             .chunk
             .as_ref()
-            .expect("slot lookup only returns resident chunks")
-            .lifecycle;
+            .expect("slot lookup only returns resident chunks");
+        let lifecycle = chunk.lifecycle;
         if matches!(
             lifecycle,
             ChunkLifecycle::EvictPending | ChunkLifecycle::Saving
         ) {
             return Err(ChunkError::InvalidTransition);
         }
+        let previous = match existing {
+            Some(section_handle) => self.sections.block(section_handle, index)?,
+            None => AIR,
+        };
+        if previous == state {
+            return Ok(());
+        }
+        let next_revision = chunk
+            .revision
+            .checked_add(1)
+            .ok_or(ChunkError::RevisionExhausted)?;
 
         let changed = if let Some(section_handle) = existing {
             if state == AIR && self.sections.is_only_non_air_at(section_handle, index)? {
@@ -311,13 +331,38 @@ impl ChunkStore {
         };
 
         if changed {
-            self.chunks[chunk_index]
+            let chunk = self.chunks[chunk_index]
                 .chunk
                 .as_mut()
-                .expect("resident chunk checked above")
-                .dirty = true;
+                .expect("resident chunk checked above");
+            chunk.dirty = true;
+            chunk.revision = next_revision;
         }
         Ok(())
+    }
+
+    /// Revision of block contents in a resident chunk; increments only on an actual write.
+    pub fn revision(&self, handle: ChunkHandle) -> Result<u64, ChunkError> {
+        Ok(self.chunk(handle)?.revision)
+    }
+
+    /// Signed world chunk coordinates associated with a current resident handle.
+    pub fn position(&self, handle: ChunkHandle) -> Result<ChunkPos, ChunkError> {
+        Ok(self.chunk(handle)?.position)
+    }
+
+    /// Current identity and visibility state for a neighbor-dependent mesh query.
+    pub fn mesh_token(&self, position: ChunkPos) -> Option<ChunkMeshToken> {
+        let index = self.find_chunk_slot(position)?;
+        let chunk = self.chunks[index]
+            .chunk
+            .as_ref()
+            .expect("slot lookup only returns resident chunks");
+        Some(ChunkMeshToken {
+            handle: self.handle_for_slot(index),
+            lifecycle: chunk.lifecycle,
+            revision: chunk.revision,
+        })
     }
 
     pub fn lifecycle(&self, handle: ChunkHandle) -> Result<ChunkLifecycle, ChunkError> {
@@ -639,6 +684,7 @@ struct Chunk {
     active_job: Option<u64>,
     last_failure: Option<GenerationFailure>,
     dirty: bool,
+    revision: u64,
 }
 
 impl Chunk {
@@ -651,6 +697,7 @@ impl Chunk {
             active_job: None,
             last_failure: None,
             dirty: false,
+            revision: 0,
         }
     }
 }

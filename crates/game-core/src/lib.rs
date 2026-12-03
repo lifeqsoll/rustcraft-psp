@@ -12,10 +12,12 @@ extern crate alloc;
 pub const TICK_DURATION_MICROS: u64 = 50_000;
 
 pub mod blocks;
+pub mod chunk_mesh;
 pub mod chunks;
 pub mod debug_world;
 pub mod java_compat;
 pub mod math;
+pub mod mesh;
 pub mod packing;
 pub mod world;
 

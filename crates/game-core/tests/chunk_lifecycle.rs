@@ -96,6 +96,30 @@ fn impossible_chunk_origins_and_out_of_bounds_writes_are_rejected() {
 }
 
 #[test]
+fn chunk_revision_changes_only_after_a_successful_block_change() {
+    let mut chunks = store(1, 1, 8191, 1);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let block = BlockPos::new(1, 2, 3);
+    assert_eq!(chunks.revision(handle), Ok(0));
+    assert_eq!(
+        chunks.set_block(block, BlockState::from_raw(1)),
+        Err(ChunkError::SectionBudgetExceeded)
+    );
+    assert_eq!(chunks.revision(handle), Ok(0));
+    assert_eq!(chunks.set_block(block, BlockState::from_raw(0)), Ok(()));
+    assert_eq!(chunks.revision(handle), Ok(0));
+
+    let mut chunks = store(1, 1, 8192, 1);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+    assert_eq!(chunks.revision(handle), Ok(1));
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+    assert_eq!(chunks.revision(handle), Ok(1));
+    chunks.set_block(block, BlockState::from_raw(2)).unwrap();
+    assert_eq!(chunks.revision(handle), Ok(2));
+}
+
+#[test]
 fn dirty_chunk_eviction_requires_a_save_commit_and_failed_saves_keep_dirty_state() {
     let mut chunks = store(1, 1, 8192, 1);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
