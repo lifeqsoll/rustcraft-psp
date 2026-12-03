@@ -2,8 +2,9 @@
 //!
 //! The step distance and free-motion default are diagnostic, not Minecraft 1.5.2
 //! physics. The bounded collision path has reference-checked flat walking, vertical
-//! falling/landing, and a one-tick grounded jump over full cubes. Sprint, sneak,
-//! fluids, other block shapes, and full vanilla movement parity remain unimplemented.
+//! falling/landing, a one-tick grounded jump over full cubes, and one straight-stair
+//! step-height trace. Sprint, sneak, fluids, other step shapes, and full vanilla
+//! movement parity remain unimplemented.
 
 use crate::math::{Aabb, AabbMotion, DVec3, Ray, RayError, clip_aabb_movement};
 use crate::world::BlockPos;
@@ -18,6 +19,7 @@ const RADIANS_PER_ANGLE_UNIT: f64 = core::f64::consts::PI / (180.0 * ANGLE_UNITS
 const PLAYER_WIDTH: f64 = 0.6000000238418579;
 const PLAYER_HEIGHT: f64 = 1.7999999523162842;
 const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
+const PLAYER_STEP_HEIGHT: f64 = 0.5_f32 as f64;
 const WALK_SPEED: f32 = 0.1;
 const AIR_SPEED: f32 = 0.02;
 const MOVEMENT_INPUT_DAMPING: f32 = 0.98;
@@ -236,12 +238,12 @@ impl PlayerController {
         Ok(collision)
     }
 
-    /// Applies normal forward/strafe movement and the currently verified 1.5.2 vertical cases.
+    /// Applies forward/strafe movement and bounded 1.5.2 collision and vertical cases.
     ///
-    /// Horizontal parity currently covers the captured flat stone floor: movement input
-    /// damping, ground acceleration, air speed, friction, falling/landing, and one-tick
-    /// grounded jump. Other block slipperiness, yaw parity, sprinting, sneaking, fluids,
-    /// ladders, and held-jump timing remain unmodeled.
+    /// Captured traces cover flat stone movement, falling/landing, one-tick grounded jump,
+    /// one straight stair orientation with 0.5-block step height, and rejection of a
+    /// two-block wall. Other stair states, block slipperiness, yaw parity, sprinting,
+    /// sneaking, fluids, ladders, and held-jump timing remain unmodeled.
     pub fn tick_with_movement_physics(
         &mut self,
         input: PlayerInput,
@@ -274,9 +276,17 @@ impl PlayerController {
             requested_y,
             velocity.z + acceleration_z,
         );
-        let collision =
-            clip_aabb_movement(player_bounds(self.position)?, collision_shapes, requested)
-                .map_err(|_| PlayerError::PositionOverflow)?;
+        let collision_bounds = player_bounds(self.position)?;
+        let normal_collision = clip_aabb_movement(collision_bounds, collision_shapes, requested)
+            .map_err(|_| PlayerError::PositionOverflow)?;
+        let collision = clip_aabb_movement_with_step_height(
+            collision_bounds,
+            collision_shapes,
+            requested,
+            normal_collision,
+            self.on_ground || normal_collision.on_ground,
+        )
+        .map_err(|_| PlayerError::PositionOverflow)?;
         let position = DVec3::new(
             self.position.x + collision.displacement.x,
             self.position.y + collision.displacement.y,
@@ -349,7 +359,7 @@ impl PlayerController {
             .map_err(|_| PlayerError::PositionOverflow)
     }
 
-    /// Returns the next swept bounds including current velocity and normal walking input.
+    /// Returns the next swept bounds, including a grounded/downward step candidate.
     pub fn swept_movement_collision_bounds(&self, input: PlayerInput) -> Result<Aabb, PlayerError> {
         let yaw_units = (i64::from(self.yaw_units) + i64::from(input.yaw_delta))
             .rem_euclid(FULL_TURN_UNITS) as i32;
@@ -368,9 +378,24 @@ impl PlayerController {
             },
             velocity.z + acceleration_z,
         );
-        player_bounds(self.position)?
+        let bounds = player_bounds(self.position)?;
+        let normal_sweep = bounds
             .swept(displacement)
-            .map_err(|_| PlayerError::PositionOverflow)
+            .map_err(|_| PlayerError::PositionOverflow)?;
+        if self.on_ground || displacement.y < 0.0 {
+            let step_sweep = bounds
+                .swept(DVec3::new(
+                    displacement.x,
+                    PLAYER_STEP_HEIGHT,
+                    displacement.z,
+                ))
+                .map_err(|_| PlayerError::PositionOverflow)?;
+            normal_sweep
+                .union(step_sweep)
+                .map_err(|_| PlayerError::PositionOverflow)
+        } else {
+            Ok(normal_sweep)
+        }
     }
 
     fn horizontal_acceleration(&self, input: PlayerInput, yaw_units: i32) -> (f64, f64, f32) {
@@ -556,6 +581,51 @@ fn player_bounds(position: DVec3) -> Result<Aabb, PlayerError> {
         ),
     )
     .map_err(|_| PlayerError::PositionOverflow)
+}
+
+fn clip_aabb_movement_with_step_height(
+    bounds: Aabb,
+    obstacles: &[Aabb],
+    requested: DVec3,
+    normal: AabbMotion,
+    can_step: bool,
+) -> Result<AabbMotion, crate::math::AabbError> {
+    if !can_step || !(normal.collided_x || normal.collided_z) {
+        return Ok(normal);
+    }
+
+    let raised = clip_aabb_movement(
+        bounds,
+        obstacles,
+        DVec3::new(requested.x, PLAYER_STEP_HEIGHT, requested.z),
+    )?;
+    let descended = clip_aabb_movement(
+        raised.bounds,
+        obstacles,
+        DVec3::new(0.0, -PLAYER_STEP_HEIGHT, 0.0),
+    )?;
+    let candidate_bounds = descended.bounds;
+    let candidate_displacement = DVec3::new(
+        raised.displacement.x,
+        raised.displacement.y + descended.displacement.y,
+        raised.displacement.z,
+    );
+    let candidate_distance_squared = candidate_displacement.x * candidate_displacement.x
+        + candidate_displacement.z * candidate_displacement.z;
+    let normal_distance_squared = normal.displacement.x * normal.displacement.x
+        + normal.displacement.z * normal.displacement.z;
+    if candidate_distance_squared <= normal_distance_squared {
+        return Ok(normal);
+    }
+
+    Ok(AabbMotion {
+        bounds: candidate_bounds,
+        displacement: candidate_displacement,
+        collided_x: candidate_displacement.x != requested.x,
+        collided_y: candidate_displacement.y != requested.y,
+        collided_z: candidate_displacement.z != requested.z,
+        on_ground: requested.y < 0.0 && candidate_displacement.y != requested.y,
+    })
 }
 
 fn render_origin(position: DVec3) -> Result<BlockPos, PlayerError> {

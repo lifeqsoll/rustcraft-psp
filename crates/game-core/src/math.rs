@@ -65,6 +65,22 @@ impl Aabb {
         self.max
     }
 
+    /// Returns the smallest box containing both inputs.
+    pub fn union(self, other: Self) -> Result<Self, AabbError> {
+        Self::new(
+            DVec3::new(
+                self.min.x.min(other.min.x),
+                self.min.y.min(other.min.y),
+                self.min.z.min(other.min.z),
+            ),
+            DVec3::new(
+                self.max.x.max(other.max.x),
+                self.max.y.max(other.max.y),
+                self.max.z.max(other.max.z),
+            ),
+        )
+    }
+
     pub const fn is_empty(self) -> bool {
         self.min.x >= self.max.x || self.min.y >= self.max.y || self.min.z >= self.max.z
     }
