@@ -21,6 +21,7 @@ pub mod math;
 pub mod mesh;
 pub mod packing;
 pub mod player;
+pub mod streaming;
 pub mod texture_atlas;
 pub mod world;
 

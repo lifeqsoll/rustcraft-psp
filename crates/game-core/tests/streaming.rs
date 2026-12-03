@@ -1,0 +1,149 @@
+use rustcraft_core::streaming::{ChunkWindow, ChunkWindowError};
+use rustcraft_core::world::{BlockPos, ChunkPos};
+
+#[test]
+fn radius_one_initial_window_loads_nine_chunks_in_z_major_order() {
+    let window = ChunkWindow::new(1).unwrap();
+    let mut loads = [ChunkPos::new(99, 99); 9];
+    let mut evictions = [ChunkPos::new(99, 99); 9];
+    let delta = window
+        .plan(ChunkPos::new(-24, -22), &[], &mut loads, &mut evictions)
+        .unwrap();
+
+    assert_eq!(delta.desired_count, 9);
+    assert_eq!(delta.load_count, 9);
+    assert_eq!(delta.evict_count, 0);
+    assert_eq!(
+        loads,
+        [
+            ChunkPos::new(-25, -23),
+            ChunkPos::new(-24, -23),
+            ChunkPos::new(-23, -23),
+            ChunkPos::new(-25, -22),
+            ChunkPos::new(-24, -22),
+            ChunkPos::new(-23, -22),
+            ChunkPos::new(-25, -21),
+            ChunkPos::new(-24, -21),
+            ChunkPos::new(-23, -21),
+        ]
+    );
+}
+
+#[test]
+fn one_chunk_step_reuses_six_and_loads_and_evicts_three() {
+    let window = ChunkWindow::new(1).unwrap();
+    let old = [
+        ChunkPos::new(-25, -23),
+        ChunkPos::new(-24, -23),
+        ChunkPos::new(-23, -23),
+        ChunkPos::new(-25, -22),
+        ChunkPos::new(-24, -22),
+        ChunkPos::new(-23, -22),
+        ChunkPos::new(-25, -21),
+        ChunkPos::new(-24, -21),
+        ChunkPos::new(-23, -21),
+    ];
+    let mut loads = [ChunkPos::new(99, 99); 3];
+    let mut evictions = [ChunkPos::new(99, 99); 3];
+    let delta = window
+        .plan(ChunkPos::new(-23, -22), &old, &mut loads, &mut evictions)
+        .unwrap();
+
+    assert_eq!(
+        delta,
+        rustcraft_core::streaming::ChunkWindowDelta {
+            desired_count: 9,
+            load_count: 3,
+            evict_count: 3,
+        }
+    );
+    assert_eq!(
+        loads,
+        [
+            ChunkPos::new(-22, -23),
+            ChunkPos::new(-22, -22),
+            ChunkPos::new(-22, -21),
+        ]
+    );
+    assert_eq!(
+        evictions,
+        [
+            ChunkPos::new(-25, -23),
+            ChunkPos::new(-25, -22),
+            ChunkPos::new(-25, -21),
+        ]
+    );
+}
+
+#[test]
+fn player_block_coordinates_use_euclidean_chunk_boundaries() {
+    assert_eq!(
+        BlockPos::new(-369, 0, -337).chunk(),
+        ChunkPos::new(-24, -22)
+    );
+    assert_eq!(
+        BlockPos::new(-368, 0, -336).chunk(),
+        ChunkPos::new(-23, -21)
+    );
+    assert_eq!(
+        BlockPos::new(-384, 0, -352).chunk(),
+        ChunkPos::new(-24, -22)
+    );
+}
+
+#[test]
+fn unchanged_center_requests_nothing_and_keeps_all_residents() {
+    let window = ChunkWindow::new(0).unwrap();
+    let current = [ChunkPos::new(-24, -22)];
+    let mut loads = [ChunkPos::new(5, 5); 1];
+    let mut evictions = [ChunkPos::new(5, 5); 1];
+    let delta = window
+        .plan(
+            ChunkPos::new(-24, -22),
+            &current,
+            &mut loads,
+            &mut evictions,
+        )
+        .unwrap();
+
+    assert_eq!(delta.desired_count, 1);
+    assert_eq!(delta.load_count, 0);
+    assert_eq!(delta.evict_count, 0);
+    assert_eq!(loads[0], ChunkPos::new(5, 5));
+    assert_eq!(evictions[0], ChunkPos::new(5, 5));
+}
+
+#[test]
+fn buffer_errors_and_coordinate_overflow_leave_outputs_unchanged() {
+    let window = ChunkWindow::new(1).unwrap();
+    let mut loads = [ChunkPos::new(99, 99); 2];
+    let mut evictions = [ChunkPos::new(88, 88); 2];
+    assert_eq!(
+        window.plan(ChunkPos::new(0, 0), &[], &mut loads, &mut evictions),
+        Err(ChunkWindowError::OutputCapacityTooSmall)
+    );
+    assert_eq!(loads, [ChunkPos::new(99, 99); 2]);
+    assert_eq!(evictions, [ChunkPos::new(88, 88); 2]);
+    assert_eq!(
+        window.plan(
+            ChunkPos::new(i32::MAX, 0),
+            &[],
+            &mut [ChunkPos::new(0, 0); 9],
+            &mut [ChunkPos::new(0, 0); 9]
+        ),
+        Err(ChunkWindowError::CoordinateOverflow)
+    );
+    assert_eq!(ChunkWindow::new(5), Err(ChunkWindowError::RadiusOutOfRange));
+}
+
+#[test]
+fn duplicate_residents_are_rejected_before_planning() {
+    let window = ChunkWindow::new(0).unwrap();
+    let duplicate = [ChunkPos::new(1, 2), ChunkPos::new(1, 2)];
+    let mut loads = [ChunkPos::new(0, 0); 1];
+    let mut evictions = [ChunkPos::new(0, 0); 2];
+    assert_eq!(
+        window.plan(ChunkPos::new(1, 2), &duplicate, &mut loads, &mut evictions),
+        Err(ChunkWindowError::DuplicateCurrentPosition)
+    );
+}
