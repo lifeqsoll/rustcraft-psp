@@ -103,6 +103,7 @@ dependencies = [
 name = "rustcraft-psp-smoke"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "psp",
  "rustcraft-core",
  "rustcraft-platform-api",

@@ -1,10 +1,9 @@
 //! Fixed-tick first-person movement and camera foundation for the playable slice.
 //!
 //! The step distance and free-motion default are diagnostic, not Minecraft 1.5.2
-//! physics. An optional AABB clipping path handles supplied shapes only; gravity,
-//! jump, sprint, sneak, horizontal acceleration, and full vanilla movement parity
-//! remain unimplemented. Normal stone-floor walking, air movement, and a controlled
-//! fall are checked against private 1.5.2 reference runs.
+//! physics. The bounded collision path has reference-checked flat walking, vertical
+//! falling/landing, and a one-tick grounded jump over full cubes. Sprint, sneak,
+//! fluids, other block shapes, and full vanilla movement parity remain unimplemented.
 
 use crate::math::{Aabb, AabbMotion, DVec3, Ray, RayError, clip_aabb_movement};
 use crate::world::BlockPos;
@@ -27,6 +26,8 @@ const STONE_SLIPPERINESS: f32 = 0.6;
 const GROUND_ACCELERATION_FACTOR: f32 = 0.16277136;
 const GRAVITY_PER_TICK: f64 = 0.08_f32 as f64;
 const AIR_DRAG_PER_TICK: f64 = 0.98_f32 as f64;
+const JUMP_VELOCITY: f64 = 0.42_f32 as f64;
+const MOTION_EPSILON: f64 = 0.005;
 
 /// Device-independent movement and look intent applied for one fixed tick.
 ///
@@ -36,6 +37,8 @@ const AIR_DRAG_PER_TICK: f64 = 0.98_f32 as f64;
 pub struct PlayerInput {
     pub forward: i8,
     pub strafe: i8,
+    /// Jump held for this simulation tick. Only launches while grounded.
+    pub jump: bool,
     /// Positive values turn left.
     pub yaw_delta: i16,
     /// Positive values look down.
@@ -47,9 +50,15 @@ impl PlayerInput {
         Self {
             forward,
             strafe,
+            jump: false,
             yaw_delta,
             pitch_delta,
         }
+    }
+
+    pub const fn with_jump(mut self, jump: bool) -> Self {
+        self.jump = jump;
+        self
     }
 }
 
@@ -209,11 +218,12 @@ impl PlayerController {
         Ok(collision)
     }
 
-    /// Applies normal forward/strafe movement and the verified 1.5.2 vertical step.
+    /// Applies normal forward/strafe movement and the currently verified 1.5.2 vertical cases.
     ///
     /// Horizontal parity currently covers the captured flat stone floor: movement input
-    /// damping, ground acceleration, air speed, and friction. Other block slipperiness,
-    /// yaw parity, jumping, sprinting, sneaking, fluids, and ladders remain unmodeled.
+    /// damping, ground acceleration, air speed, friction, falling/landing, and one-tick
+    /// grounded jump. Other block slipperiness, yaw parity, sprinting, sneaking, fluids,
+    /// ladders, and held-jump timing remain unmodeled.
     pub fn tick_with_movement_physics(
         &mut self,
         input: PlayerInput,
@@ -229,10 +239,22 @@ impl PlayerController {
             .clamp(-PLAYER_PITCH_LIMIT_UNITS, PLAYER_PITCH_LIMIT_UNITS);
         let (acceleration_x, acceleration_z, horizontal_friction) =
             self.horizontal_acceleration(input, yaw_units);
+        // 1.5.2 MobEntity.mobTick clears each motion component below this threshold
+        // before the entity applies its next movement step.
+        let velocity = DVec3::new(
+            clear_small_motion(self.velocity.x),
+            clear_small_motion(self.velocity.y),
+            clear_small_motion(self.velocity.z),
+        );
+        let requested_y = if input.jump && self.on_ground {
+            JUMP_VELOCITY
+        } else {
+            velocity.y
+        };
         let requested = DVec3::new(
-            self.velocity.x + acceleration_x,
-            self.velocity.y,
-            self.velocity.z + acceleration_z,
+            velocity.x + acceleration_x,
+            requested_y,
+            velocity.z + acceleration_z,
         );
         let collision =
             clip_aabb_movement(player_bounds(self.position)?, collision_shapes, requested)
@@ -314,10 +336,19 @@ impl PlayerController {
         let yaw_units = (i64::from(self.yaw_units) + i64::from(input.yaw_delta))
             .rem_euclid(FULL_TURN_UNITS) as i32;
         let (acceleration_x, acceleration_z, _) = self.horizontal_acceleration(input, yaw_units);
+        let velocity = DVec3::new(
+            clear_small_motion(self.velocity.x),
+            clear_small_motion(self.velocity.y),
+            clear_small_motion(self.velocity.z),
+        );
         let displacement = DVec3::new(
-            self.velocity.x + acceleration_x,
-            self.velocity.y,
-            self.velocity.z + acceleration_z,
+            velocity.x + acceleration_x,
+            if input.jump && self.on_ground {
+                JUMP_VELOCITY
+            } else {
+                velocity.y
+            },
+            velocity.z + acceleration_z,
         );
         player_bounds(self.position)?
             .swept(displacement)
@@ -462,6 +493,14 @@ fn axis(value: i8) -> f64 {
 
 fn movement_axis(value: i8) -> f32 {
     f32::from(value.clamp(-127, 127)) / 127.0
+}
+
+fn clear_small_motion(value: f64) -> f64 {
+    if value.abs() < MOTION_EPSILON {
+        0.0
+    } else {
+        value
+    }
 }
 
 fn horizontal_displacement(input: PlayerInput, yaw_units: i32) -> DVec3 {

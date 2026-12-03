@@ -1,14 +1,19 @@
 #![no_std]
 #![no_main]
+#![cfg_attr(feature = "interactive", feature(allocator_api))]
+#![cfg_attr(feature = "interactive", allow(dead_code))]
+
+extern crate alloc;
 
 psp::module!("rustcraft_smoke", 1, 0);
+
+#[cfg(feature = "interactive")]
+mod interactive;
 
 use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, SemanticButton, TICK_DURATION_MICROS, TickClock,
     TickClockError, TickProgress,
-    block_interaction::{
-        PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH,
-    },
+    block_interaction::{PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH},
     debug_world::{
         ChunkBackedDebugScene, MeshBuildError, SYNTHETIC_STONE, SyntheticFlatWorld, WorldMesh,
         break_block, place_adjacent, select_block,
@@ -55,19 +60,34 @@ const AUDIO_TEST_FRAMES: usize = 2048;
 const AUDIO_TEST_BLOCKS: usize = 11;
 
 fn psp_main() {
-    psp::dprintln!("RustCraft PSP A04 GU/audio diagnostic start");
-    match run_diagnostic() {
-        Ok(()) => psp::dprintln!("A04_DIAGNOSTIC_PASS"),
-        Err(error) => psp::dprintln!(
-            "A04_DIAGNOSTIC_FAIL operation={:?} kind={:?} code={:#x}",
-            error.operation,
-            error.kind,
-            error.code as u32
-        ),
+    #[cfg(feature = "interactive")]
+    {
+        psp::dprintln!("RustCraft PSP interactive hardware test start");
+        if let Err(error) = interactive::run() {
+            psp::dprintln!(
+                "RUSTCRAFT_INTERACTIVE_ERROR operation={:?} kind={:?} code={:#x}",
+                error.operation,
+                error.kind,
+                error.code as u32
+            );
+        }
     }
-    // The diagnostic is intentionally finite so PPSSPP can run it unattended.
-    // The registered HOME callback is handled during the same loop and also
-    // reaches the explicit flush/close path before the EBOOT exits.
+
+    #[cfg(not(feature = "interactive"))]
+    {
+        psp::dprintln!("RustCraft PSP A04 GU/audio diagnostic start");
+        match run_diagnostic() {
+            Ok(()) => psp::dprintln!("A04_DIAGNOSTIC_PASS"),
+            Err(error) => psp::dprintln!(
+                "A04_DIAGNOSTIC_FAIL operation={:?} kind={:?} code={:#x}",
+                error.operation,
+                error.kind,
+                error.code as u32
+            ),
+        }
+    }
+    // The scripted diagnostic remains finite; the interactive profile returns
+    // only after HOME, an explicit Start hold, or a reported runtime failure.
     unsafe { psp::sys::sceKernelExitGame() };
 }
 
@@ -721,15 +741,13 @@ fn player_input_from_state(state: InputState) -> PlayerInput {
         (false, true) => -128,
         _ => 0,
     };
-    let pitch_delta = match (
-        state.held.contains(Buttons::TRIANGLE),
-        state.held.contains(Buttons::CROSS),
-    ) {
-        (true, false) => -128,
-        (false, true) => 128,
-        _ => 0,
+    let pitch_delta = if state.held.contains(Buttons::TRIANGLE) {
+        -128
+    } else {
+        0
     };
     PlayerInput::new(forward, strafe, yaw_delta, pitch_delta)
+        .with_jump(state.held.contains(Buttons::CROSS))
 }
 
 fn combine_digital_axis(analog: i8, positive: bool, negative: bool) -> i8 {
@@ -1085,15 +1103,13 @@ fn verify_chunk_walk_path(
 }
 
 fn verify_chunk_interaction_path(scene: &mut ChunkBackedDebugScene) -> PlatformResult<()> {
-    let ray = Ray::new(DVec3::new(7.5, 1.5, 4.0), DVec3::new(0.0, 0.0, 1.0))
-        .map_err(b03_ray_error)?;
+    let ray =
+        Ray::new(DVec3::new(7.5, 1.5, 4.0), DVec3::new(0.0, 0.0, 1.0)).map_err(b03_ray_error)?;
     let first = scene
         .select_block(ray, 5.0)
         .map_err(chunk_scene_error)?
         .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::InvalidValue, 0))?;
-    if first.block != BlockPos::new(7, 1, 7)
-        || first.face != rustcraft_core::math::RayFace::North
-    {
+    if first.block != BlockPos::new(7, 1, 7) || first.face != rustcraft_core::math::RayFace::North {
         return Err(PlatformError::new(
             Operation::Input,
             ErrorKind::InvalidValue,
@@ -1118,7 +1134,9 @@ fn verify_chunk_interaction_path(scene: &mut ChunkBackedDebugScene) -> PlatformR
         .map_err(chunk_scene_error)?
         .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::InvalidValue, 0))?;
     if placed_hit.block != placed
-        || !scene.break_selected(placed_hit).map_err(chunk_scene_error)?
+        || !scene
+            .break_selected(placed_hit)
+            .map_err(chunk_scene_error)?
         || !scene.refresh_mesh_if_stale().map_err(chunk_scene_error)?
     {
         return Err(PlatformError::new(
@@ -1151,8 +1169,19 @@ fn verify_chunk_interaction_path(scene: &mut ChunkBackedDebugScene) -> PlatformR
 }
 
 fn verify_player_interaction_path(scene: &ChunkBackedDebugScene) -> PlatformResult<()> {
-    let mut player = PlayerController::new(DVec3::new(7.5, 2.6200000047683716, 4.5))
-        .map_err(player_error)?;
+    let jump_input = player_input_from_state(InputState {
+        held: Buttons::CROSS,
+        ..InputState::default()
+    });
+    if !jump_input.jump {
+        return Err(PlatformError::new(
+            Operation::Input,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    let mut player =
+        PlayerController::new(DVec3::new(7.5, 2.6200000047683716, 4.5)).map_err(player_error)?;
     player
         .tick(PlayerInput::new(0, 0, 0, 20 * 256))
         .map_err(player_error)?;
@@ -1208,7 +1237,7 @@ fn verify_player_interaction_path(scene: &ChunkBackedDebugScene) -> PlatformResu
         ));
     }
     psp::dprintln!(
-        "B03_PLAYER_INPUT_PASS eye=({:.2},{:.2},{:.2}) target=({},{},{}) face={:?} survival_reach={:.1} attack_edge=true use_edge=true edits=delegated",
+        "B03_PLAYER_INPUT_PASS eye=({:.2},{:.2},{:.2}) target=({},{},{}) face={:?} survival_reach={:.1} jump_cross=true attack_edge=true use_edge=true edits=delegated",
         player.position().x,
         player.position().y,
         player.position().z,

@@ -253,6 +253,19 @@ impl ChunkBackedDebugScene {
         query: Aabb,
         output: &mut [Aabb],
     ) -> Result<usize, CollisionQueryError> {
+        Self::collision_shapes_in_chunk_store(&self.chunks, query, output)
+    }
+
+    /// Writes supported full-cube collision shapes from ready chunks into caller storage.
+    ///
+    /// This is shared by the small diagnostic scene and the interactive synthetic arena.
+    /// It recognizes only the independently authored air/stone fixture states and keeps
+    /// unloaded, invalid, and unsupported blocks distinct.
+    pub fn collision_shapes_in_chunk_store(
+        chunks: &ChunkStore,
+        query: Aabb,
+        output: &mut [Aabb],
+    ) -> Result<usize, CollisionQueryError> {
         if query.is_empty() {
             return Ok(0);
         }
@@ -284,7 +297,7 @@ impl ChunkBackedDebugScene {
                 for z in min_z..=max_z {
                     for x in min_x..=max_x {
                         let block = BlockPos::new(x, y, z);
-                        match self.chunks.block(block) {
+                        match chunks.block(block) {
                             ResidentBlockQuery::Loaded(SYNTHETIC_AIR) => {}
                             ResidentBlockQuery::Loaded(SYNTHETIC_STONE) => {
                                 let slot = output

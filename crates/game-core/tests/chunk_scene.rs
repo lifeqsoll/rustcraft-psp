@@ -1,8 +1,9 @@
 use rustcraft_core::block_interaction::{
     PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH,
 };
-use rustcraft_core::chunks::ChunkLifecycle;
-use rustcraft_core::debug_world::ChunkBackedDebugScene;
+use rustcraft_core::blocks::BlockState;
+use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome};
+use rustcraft_core::debug_world::{ChunkBackedDebugScene, CollisionQueryError};
 use rustcraft_core::math::{Aabb, DVec3, Ray, RayFace};
 use rustcraft_core::player::{PlayerController, PlayerInput};
 use rustcraft_core::world::{BlockPos, ChunkPos};
@@ -108,6 +109,51 @@ fn chunk_scene_collision_query_rejects_oversized_and_underprovisioned_queries() 
     assert_eq!(
         scene.collision_shapes_in(raised_block, &mut []),
         Err(rustcraft_core::debug_world::CollisionQueryError::OutputCapacityExceeded)
+    );
+}
+
+#[test]
+fn generic_ready_chunk_collision_query_crosses_negative_chunk_seam() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(2, 2, 16 * 1024, 2)).unwrap();
+    let left = chunks.request_chunk(ChunkPos::new(-1, 0)).unwrap();
+    let right = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(-1, 1, 0), BlockState::from_raw(1))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(0, 1, 0), BlockState::from_raw(1))
+        .unwrap();
+    for handle in [left, right] {
+        chunks.enqueue_generation(handle).unwrap();
+    }
+    for _ in 0..2 {
+        let job = chunks.take_generation_job().unwrap();
+        chunks
+            .finish_generation_job(job, GenerationOutcome::Succeeded)
+            .unwrap();
+        for next in [
+            ChunkLifecycle::Lighting,
+            ChunkLifecycle::MeshPending,
+            ChunkLifecycle::Ready,
+        ] {
+            chunks.advance_lifecycle(job.chunk(), next).unwrap();
+        }
+    }
+
+    let query = Aabb::new(DVec3::new(-0.1, 1.0, 0.0), DVec3::new(0.1, 2.0, 1.0)).unwrap();
+    let mut shapes = [Aabb::EMPTY; 4];
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+
+    assert_eq!(count, 2);
+    assert_eq!(shapes[0].min(), DVec3::new(-1.0, 1.0, 0.0));
+    assert_eq!(shapes[1].min(), DVec3::new(0.0, 1.0, 0.0));
+    assert_eq!(shapes[0].max(), DVec3::new(0.0, 2.0, 1.0));
+    assert_eq!(shapes[1].max(), DVec3::new(1.0, 2.0, 1.0));
+    let outside = Aabb::new(DVec3::new(-17.0, 1.0, 0.0), DVec3::new(-16.0, 2.0, 1.0)).unwrap();
+    assert_eq!(
+        ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, outside, &mut shapes),
+        Err(CollisionQueryError::Unloaded)
     );
 }
 
