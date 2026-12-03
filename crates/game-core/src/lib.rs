@@ -6,8 +6,15 @@
 //! rendering, or wall-clock APIs. A frontend supplies monotonic timestamps and
 //! device-independent actions.
 
+extern crate alloc;
+
 /// Historical fixed simulation cadence: twenty ticks per second.
 pub const TICK_DURATION_MICROS: u64 = 50_000;
+
+pub mod blocks;
+pub mod math;
+pub mod packing;
+pub mod world;
 
 /// Failure while advancing the deterministic simulation clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
