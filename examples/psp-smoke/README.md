@@ -35,5 +35,12 @@ written after the frame is submitted. This proves the current renderer path
 uses chunk storage; the fixture is not a Minecraft world generator or a
 playable world.
 
+The current first-person diagnostic maps the analog nub and D-pad to horizontal
+movement and the face buttons to yaw/pitch. `TickClock` controls when movement
+steps occur. PPSSPP's virtual D-pad input produced a saved player position
+after a 200-tick run. This controller currently uses a diagnostic step rate and
+does not implement gravity, collisions, jumping, sprinting, sneaking, or
+historical 1.5.2 physics; those requirements remain open.
+
 `xtask package-psp` adds the required `MEMSIZE=1` metadata after `cargo psp`
 builds the PRX; see [`docs/toolchain.md`](../../docs/toolchain.md).

@@ -12,13 +12,15 @@ use rustcraft_core::{
     },
     java_compat::{d01_random_replay_digest, d01_semantics_replay_digest},
     math::{DVec3, Ray, RayError},
+    player::{PlayerController, PlayerError, PlayerInput, normalize_analog_axis},
     world::BlockPos,
 };
 use rustcraft_platform_api::{
-    Audio, AudioChannels, Camera, Clock, Diagnostics, DirectoryEntry, ErrorKind, FrameMetrics,
-    HeapAccounting, InputTracker, Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock,
-    OpenOptions, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass, RenderVertex,
-    Renderer, SeekFrom, Storage, TextureData, TextureFormat, read_exact, write_all,
+    Audio, AudioChannels, Buttons, Camera, Clock, Diagnostics, DirectoryEntry, ErrorKind,
+    FrameMetrics, HeapAccounting, InputState, InputTracker, Lifecycle, LifecycleEvents, Matrix4,
+    MeshData, MonotonicClock, OpenOptions, Operation, Pcm16Block, PlatformError, PlatformResult,
+    RenderPass, RenderVertex, Renderer, SeekFrom, Storage, TextureData, TextureFormat, read_exact,
+    write_all,
 };
 use rustcraft_platform_psp::{
     PspAudio, PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
@@ -33,6 +35,7 @@ const PASS_MARKER: &[u8] = b"A04_DIAGNOSTIC_PASS\n";
 const B03_PASS_MARKER: &[u8] = b"B03_DIAGNOSTIC_PASS\n";
 const D01_PASS_MARKER: &[u8] = b"D01_DIAGNOSTIC_PASS\n";
 const B03_CHUNK_SCENE_PASS_MARKER: &[u8] = b"B03_CHUNK_SCENE_PASS\n";
+const B03_PLAYER_PASS_MARKER: &[u8] = b"B03_PLAYER_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
 const D01_RANDOM_EXPECTED: u64 = 0x18f3_b04f_5852_141b;
@@ -91,6 +94,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         .map_err(core_action_error)?;
     let mut core_actions_processed = 0_u32;
     let mut input = InputTracker::new(PspInput::initialize()?);
+    let mut player = PlayerController::new(DVec3::new(8.0, 2.0, 3.0)).map_err(player_error)?;
     let mut lifecycle = PspLifecycle::register()?;
 
     let mut renderer = PspRenderer::<4, B03_VERTEX_BUDGET, 1, 1024>::new()?;
@@ -300,10 +304,14 @@ fn run_diagnostic() -> PlatformResult<()> {
                     state.analog_y
                 );
             }
+            let player_input = player_input_from_state(state);
 
             let now = clock.now_micros()?;
             let tick_progress = tick_clock.advance_to(now, 4).map_err(core_clock_error)?;
             core_actions_processed += drain_core_actions(&mut core_actions, tick_progress);
+            for _ in 0..tick_progress.executed_ticks {
+                player.tick(player_input).map_err(player_error)?;
+            }
             if now.saturating_sub(started) >= RUN_WINDOW_MICROS {
                 break;
             }
@@ -334,7 +342,10 @@ fn run_diagnostic() -> PlatformResult<()> {
             frame_metrics.average_frame_micros(),
             frame_metrics.worst_frame_micros()
         );
-        if core_actions_processed != 1 || tick_clock.tick_index() == 0 {
+        if core_actions_processed != 1
+            || tick_clock.tick_index() == 0
+            || player.tick_index() != tick_clock.tick_index()
+        {
             return Err(PlatformError::new(
                 Operation::Input,
                 ErrorKind::InvalidValue,
@@ -393,8 +404,23 @@ fn run_diagnostic() -> PlatformResult<()> {
             b03_record.broken.y,
             b03_record.broken.z,
         );
-        let chunk_scene_transform = Matrix4::translation(-8.0, 0.0, -8.0)?;
-        renderer.begin_frame(&debug_camera, rgba(38, 56, 78, 255))?;
+        let player_view = player.view().map_err(player_error)?;
+        let player_camera = Camera::new(
+            62.0,
+            480.0 / 272.0,
+            0.1,
+            100.0,
+            player_view.eye,
+            player_view.target,
+            player_view.up,
+        )?;
+        let mesh_origin = chunk_scene.mesh().origin();
+        let chunk_scene_transform = Matrix4::translation(
+            (i64::from(mesh_origin.x) - i64::from(player_view.render_origin.x)) as f32,
+            (i64::from(mesh_origin.y) - i64::from(player_view.render_origin.y)) as f32,
+            (i64::from(mesh_origin.z) - i64::from(player_view.render_origin.z)) as f32,
+        )?;
+        renderer.begin_frame(&player_camera, rgba(38, 56, 78, 255))?;
         renderer.draw_mesh(chunk_scene_mesh, &chunk_scene_transform)?;
         let initial_chunk_scene_frame = renderer.submit_frame()?;
         let expected_frame = b03_frame
@@ -439,7 +465,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         renderer.release_mesh(chunk_scene_mesh)?;
         chunk_scene_mesh = upload_chunk_scene(&mut renderer, &chunk_scene)?;
         chunk_scene_record = chunk_scene.record().map_err(chunk_scene_error)?;
-        renderer.begin_frame(&debug_camera, rgba(38, 56, 78, 255))?;
+        renderer.begin_frame(&player_camera, rgba(38, 56, 78, 255))?;
         renderer.draw_mesh(chunk_scene_mesh, &chunk_scene_transform)?;
         let chunk_scene_frame = renderer.submit_frame()?;
         let expected_frame = initial_chunk_scene_frame
@@ -466,6 +492,19 @@ fn run_diagnostic() -> PlatformResult<()> {
             chunk_scene_record.vertex_count,
             chunk_scene_frame.frame_count(),
             chunk_scene_frame.average_frame_micros(),
+        );
+        let player_snapshot = player.snapshot().map_err(player_error)?;
+        psp::dprintln!(
+            "B03_PLAYER_PASS ticks={} position=({:.5},{:.5},{:.5}) yaw_units={} pitch_units={} render_origin=({},{},{}) controller_mapping=psp_analog_dpad_face_buttons",
+            player_snapshot.tick_index,
+            player_snapshot.position.x,
+            player_snapshot.position.y,
+            player_snapshot.position.z,
+            player_snapshot.yaw_units,
+            player_snapshot.pitch_units,
+            player_snapshot.render_origin.x,
+            player_snapshot.render_origin.y,
+            player_snapshot.render_origin.z,
         );
         renderer.release_mesh(world_mesh)?;
         renderer.release_mesh(chunk_scene_mesh)?;
@@ -504,9 +543,11 @@ fn run_diagnostic() -> PlatformResult<()> {
         write_all(&mut storage, file, &core_record)?;
         write_all(&mut storage, file, &b03_record.encode())?;
         write_all(&mut storage, file, &chunk_scene_record.encode())?;
+        write_all(&mut storage, file, &player.snapshot().map_err(player_error)?.encode())?;
         write_all(&mut storage, file, &d01_record.encode())?;
         write_all(&mut storage, file, B03_PASS_MARKER)?;
         write_all(&mut storage, file, B03_CHUNK_SCENE_PASS_MARKER)?;
+        write_all(&mut storage, file, B03_PLAYER_PASS_MARKER)?;
         write_all(&mut storage, file, D01_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
     });
@@ -550,6 +591,51 @@ fn core_clock_error(error: TickClockError) -> PlatformError {
         TickClockError::AccumulatorOverflow | TickClockError::TickOverflow => ErrorKind::Overflow,
     };
     PlatformError::new(Operation::Clock, kind, 0)
+}
+
+fn player_input_from_state(state: InputState) -> PlayerInput {
+    let forward = combine_digital_axis(
+        normalize_analog_axis(state.analog_y, true),
+        state.held.contains(Buttons::UP),
+        state.held.contains(Buttons::DOWN),
+    );
+    let strafe = combine_digital_axis(
+        normalize_analog_axis(state.analog_x, false),
+        state.held.contains(Buttons::RIGHT),
+        state.held.contains(Buttons::LEFT),
+    );
+    let yaw_delta = match (
+        state.held.contains(Buttons::SQUARE),
+        state.held.contains(Buttons::CIRCLE),
+    ) {
+        (true, false) => 128,
+        (false, true) => -128,
+        _ => 0,
+    };
+    let pitch_delta = match (
+        state.held.contains(Buttons::TRIANGLE),
+        state.held.contains(Buttons::CROSS),
+    ) {
+        (true, false) => -128,
+        (false, true) => 128,
+        _ => 0,
+    };
+    PlayerInput::new(forward, strafe, yaw_delta, pitch_delta)
+}
+
+fn combine_digital_axis(analog: i8, positive: bool, negative: bool) -> i8 {
+    let digital = i16::from(positive) * 127 - i16::from(negative) * 127;
+    (i16::from(analog) + digital).clamp(-127, 127) as i8
+}
+
+fn player_error(error: PlayerError) -> PlatformError {
+    let kind = match error {
+        PlayerError::PositionOverflow | PlayerError::TickIndexExhausted => ErrorKind::Overflow,
+        PlayerError::NonFinitePosition | PlayerError::RenderOriginOutOfRange => {
+            ErrorKind::InvalidValue
+        }
+    };
+    PlatformError::new(Operation::Input, kind, 0)
 }
 
 fn core_action_error(error: ActionStreamError) -> PlatformError {

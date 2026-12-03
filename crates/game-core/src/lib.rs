@@ -19,6 +19,7 @@ pub mod java_compat;
 pub mod math;
 pub mod mesh;
 pub mod packing;
+pub mod player;
 pub mod world;
 
 /// Failure while advancing the deterministic simulation clock.
