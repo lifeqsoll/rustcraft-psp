@@ -83,6 +83,9 @@ dependencies = [
 [[package]]
 name = "rustcraft-core"
 version = "0.1.0"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "rustcraft-platform-api"

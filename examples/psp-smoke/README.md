@@ -6,6 +6,15 @@ directory/file operations, seek, device sync, and separate user RAM/VRAM
 queries. It also renders the A04 triangle/cube and submits the B03 synthetic
 world mesh through `PspRenderer`.
 
+The D01 diagnostic replays the first 64 samples of all 12 Java 8 `Random`
+branches for six fixed seeds. It also digests Java arithmetic edge cases and
+the observed 1.5.2 seed-input rules. The 40-byte `D01MET1` savedata record
+stores both little-endian digests and the seed/branch/sample counts; the pass
+marker is written only when both digests match the host-verified references.
+The host test derives the random digest from the numeric-only JDK 8u514
+fixture. The vanilla seed observations come from fresh dedicated-server
+worlds. This is a compatibility primitive smoke, not a gameplay test.
+
 The B03 fixture is an 8×4×8 diagnostic volume with opaque full cubes. The app
 selects a block with a supplied ray, places an adjacent fixture block, breaks
 it, rebuilds the stale mesh, uploads the final mesh, and records its revision

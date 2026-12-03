@@ -10,6 +10,7 @@ use rustcraft_core::{
         MeshBuildError, SYNTHETIC_STONE, SyntheticFlatWorld, WorldMesh, break_block,
         place_adjacent, select_block,
     },
+    java_compat::{d01_random_replay_digest, d01_semantics_replay_digest},
     math::{DVec3, Ray, RayError},
     world::BlockPos,
 };
@@ -30,8 +31,11 @@ const FINAL_NAME: &[u8] = b"platform-probe.bin";
 const PROBE: &[u8] = b"RustCraft PSP A04 platform probe\n";
 const PASS_MARKER: &[u8] = b"A04_DIAGNOSTIC_PASS\n";
 const B03_PASS_MARKER: &[u8] = b"B03_DIAGNOSTIC_PASS\n";
+const D01_PASS_MARKER: &[u8] = b"D01_DIAGNOSTIC_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
+const D01_RANDOM_EXPECTED: u64 = 0x18f3_b04f_5852_141b;
+const D01_SEMANTICS_EXPECTED: u64 = 0x0fa6_b909_8f9a_7033;
 const B03_VERTEX_BUDGET: usize = 640;
 const RUN_WINDOW_MICROS: u64 = 10_000_000;
 const AUDIO_TEST_FRAMES: usize = 2048;
@@ -66,6 +70,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         memory.vram_capacity,
         memory.tracked_heap_bytes
     );
+    let d01_record = prepare_d01_record()?;
 
     let mut clock = MonotonicClock::new(PspClock);
     let started = clock.now_micros()?;
@@ -418,7 +423,9 @@ fn run_diagnostic() -> PlatformResult<()> {
         core_record[28..32].copy_from_slice(&(TICK_DURATION_MICROS as u32).to_le_bytes());
         write_all(&mut storage, file, &core_record)?;
         write_all(&mut storage, file, &b03_record.encode())?;
+        write_all(&mut storage, file, &d01_record.encode())?;
         write_all(&mut storage, file, B03_PASS_MARKER)?;
+        write_all(&mut storage, file, D01_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
     });
     let flush_result = storage.flush(file);
@@ -427,6 +434,32 @@ fn run_diagnostic() -> PlatformResult<()> {
     flush_result?;
     close_result?;
     Ok(())
+}
+
+fn prepare_d01_record() -> PlatformResult<D01Record> {
+    let random_digest = d01_random_replay_digest();
+    let semantics_digest = d01_semantics_replay_digest();
+    if random_digest != D01_RANDOM_EXPECTED || semantics_digest != D01_SEMANTICS_EXPECTED {
+        psp::dprintln!(
+            "D01_REPLAY_FAIL random={:016x} semantics={:016x}",
+            random_digest,
+            semantics_digest
+        );
+        return Err(PlatformError::new(
+            Operation::Input,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    psp::dprintln!(
+        "D01_REPLAY_PASS random={:016x} semantics={:016x} seeds=6 branches=72 samples=64",
+        random_digest,
+        semantics_digest
+    );
+    Ok(D01Record {
+        random_digest,
+        semantics_digest,
+    })
 }
 
 fn core_clock_error(error: TickClockError) -> PlatformError {
@@ -499,6 +532,25 @@ impl B03Record {
             bytes[offset + 4..offset + 8].copy_from_slice(&position.y.to_le_bytes());
             bytes[offset + 8..offset + 12].copy_from_slice(&position.z.to_le_bytes());
         }
+        bytes
+    }
+}
+
+struct D01Record {
+    random_digest: u64,
+    semantics_digest: u64,
+}
+
+impl D01Record {
+    fn encode(&self) -> [u8; 40] {
+        let mut bytes = [0_u8; 40];
+        bytes[..8].copy_from_slice(b"D01MET1\0");
+        bytes[8..16].copy_from_slice(&self.random_digest.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.semantics_digest.to_le_bytes());
+        bytes[24..28].copy_from_slice(&6_u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&72_u32.to_le_bytes());
+        bytes[32..36].copy_from_slice(&64_u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&1_u32.to_le_bytes());
         bytes
     }
 }

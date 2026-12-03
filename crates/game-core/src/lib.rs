@@ -13,6 +13,7 @@ pub const TICK_DURATION_MICROS: u64 = 50_000;
 
 pub mod blocks;
 pub mod debug_world;
+pub mod java_compat;
 pub mod math;
 pub mod packing;
 pub mod world;
