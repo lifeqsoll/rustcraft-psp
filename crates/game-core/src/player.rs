@@ -1,8 +1,8 @@
 //! Fixed-tick first-person movement and camera foundation for the playable slice.
 //!
-//! The step distance and free movement here are diagnostic defaults, not
-//! Minecraft 1.5.2 physics. Gravity, collision, jump, sprint, sneak, and vanilla
-//! movement parity are intentionally not claimed by this controller.
+//! The step distance and free-motion default are diagnostic, not Minecraft 1.5.2
+//! physics. An optional AABB clipping path handles supplied shapes only; gravity,
+//! jump, sprint, sneak, and full vanilla movement parity remain unimplemented.
 
 use crate::math::{Aabb, AabbMotion, DVec3, clip_aabb_movement};
 use crate::world::BlockPos;
@@ -154,25 +154,10 @@ impl PlayerController {
         let pitch_units = (self.pitch_units + i32::from(input.pitch_delta))
             .clamp(-PLAYER_PITCH_LIMIT_UNITS, PLAYER_PITCH_LIMIT_UNITS);
 
-        let mut forward = axis(input.forward);
-        let mut strafe = axis(input.strafe);
-        let magnitude = libm::sqrt(forward * forward + strafe * strafe);
-        if magnitude > 1.0 {
-            forward /= magnitude;
-            strafe /= magnitude;
-        }
-
-        let yaw = f64::from(yaw_units) * RADIANS_PER_ANGLE_UNIT;
-        let sin_yaw = libm::sin(yaw);
-        let cos_yaw = libm::cos(yaw);
-        let delta_x = (-sin_yaw * forward + cos_yaw * strafe) * PLAYER_STEP_PER_TICK;
-        let delta_z = (cos_yaw * forward + sin_yaw * strafe) * PLAYER_STEP_PER_TICK;
-        let collision = clip_aabb_movement(
-            player_bounds(self.position)?,
-            collision_shapes,
-            DVec3::new(delta_x, 0.0, delta_z),
-        )
-        .map_err(|_| PlayerError::PositionOverflow)?;
+        let requested = horizontal_displacement(input, yaw_units);
+        let collision =
+            clip_aabb_movement(player_bounds(self.position)?, collision_shapes, requested)
+                .map_err(|_| PlayerError::PositionOverflow)?;
         let position = DVec3::new(
             self.position.x + collision.displacement.x,
             self.position.y + collision.displacement.y,
@@ -203,6 +188,18 @@ impl PlayerController {
 
     pub const fn tick_index(&self) -> u64 {
         self.tick_index
+    }
+
+    /// Returns the swept player bounds for the next diagnostic horizontal step.
+    ///
+    /// A world broadphase can use this to collect every collision shape that might
+    /// constrain `tick_with_collisions` without scanning unrelated chunks.
+    pub fn swept_collision_bounds(&self, input: PlayerInput) -> Result<Aabb, PlayerError> {
+        let yaw_units = (i64::from(self.yaw_units) + i64::from(input.yaw_delta))
+            .rem_euclid(FULL_TURN_UNITS) as i32;
+        player_bounds(self.position)?
+            .swept(horizontal_displacement(input, yaw_units))
+            .map_err(|_| PlayerError::PositionOverflow)
     }
 
     /// Produces a camera whose nearby coordinates remain small at large positions.
@@ -253,6 +250,25 @@ impl PlayerController {
 
 fn axis(value: i8) -> f64 {
     f64::from(i16::from(value).clamp(-127, 127)) / 127.0
+}
+
+fn horizontal_displacement(input: PlayerInput, yaw_units: i32) -> DVec3 {
+    let mut forward = axis(input.forward);
+    let mut strafe = axis(input.strafe);
+    let magnitude = libm::sqrt(forward * forward + strafe * strafe);
+    if magnitude > 1.0 {
+        forward /= magnitude;
+        strafe /= magnitude;
+    }
+
+    let yaw = f64::from(yaw_units) * RADIANS_PER_ANGLE_UNIT;
+    let sin_yaw = libm::sin(yaw);
+    let cos_yaw = libm::cos(yaw);
+    DVec3::new(
+        (-sin_yaw * forward + cos_yaw * strafe) * PLAYER_STEP_PER_TICK,
+        0.0,
+        (cos_yaw * forward + sin_yaw * strafe) * PLAYER_STEP_PER_TICK,
+    )
 }
 
 fn finite_vec(position: DVec3) -> bool {

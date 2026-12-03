@@ -60,6 +60,17 @@ fn axis_clipping_preserves_unobstructed_components() {
 }
 
 #[test]
+fn empty_fixed_buffer_slots_do_not_act_as_collision_shapes() {
+    let player = bounds([0.2, 1.0, 0.2], [0.8, 2.8, 0.8]);
+    let shapes = [Aabb::EMPTY; 4];
+
+    let motion = clip_aabb_movement(player, &shapes, DVec3::new(0.0, 0.0, 0.5)).unwrap();
+
+    close(motion.displacement.z, 0.5);
+    assert!(!motion.collided_z);
+}
+
+#[test]
 fn collision_aware_controller_stays_on_floor_and_stops_at_captured_wall() {
     let obstacles = [
         bounds([0.0, 0.0, 0.0], [1.0, 1.0, 4.0]),

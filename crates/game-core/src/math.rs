@@ -41,6 +41,12 @@ pub struct Aabb {
 }
 
 impl Aabb {
+    /// Degenerate scratch value for fixed-capacity shape buffers; it has no volume.
+    pub const EMPTY: Self = Self {
+        min: DVec3::new(0.0, 0.0, 0.0),
+        max: DVec3::new(0.0, 0.0, 0.0),
+    };
+
     pub fn new(min: DVec3, max: DVec3) -> Result<Self, AabbError> {
         if !min.is_finite() || !max.is_finite() {
             return Err(AabbError::NonFinite);
@@ -57,6 +63,29 @@ impl Aabb {
 
     pub const fn max(self) -> DVec3 {
         self.max
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.min.x >= self.max.x || self.min.y >= self.max.y || self.min.z >= self.max.z
+    }
+
+    /// Returns the smallest box containing this box at its start and after displacement.
+    pub fn swept(self, displacement: DVec3) -> Result<Self, AabbError> {
+        if !displacement.is_finite() {
+            return Err(AabbError::NonFinite);
+        }
+        Self::new(
+            DVec3::new(
+                self.min.x.min(self.min.x + displacement.x),
+                self.min.y.min(self.min.y + displacement.y),
+                self.min.z.min(self.min.z + displacement.z),
+            ),
+            DVec3::new(
+                self.max.x.max(self.max.x + displacement.x),
+                self.max.y.max(self.max.y + displacement.y),
+                self.max.z.max(self.max.z + displacement.z),
+            ),
+        )
     }
 
     fn translated(self, displacement: DVec3) -> Result<Self, AabbError> {
@@ -104,6 +133,9 @@ pub fn clip_aabb_movement(
     let mut moved = bounds;
     let mut dy = requested.y;
     for obstacle in obstacles {
+        if obstacle.is_empty() {
+            continue;
+        }
         if overlaps(moved.min.x, moved.max.x, obstacle.min.x, obstacle.max.x)
             && overlaps(moved.min.z, moved.max.z, obstacle.min.z, obstacle.max.z)
         {
@@ -114,6 +146,9 @@ pub fn clip_aabb_movement(
 
     let mut dx = requested.x;
     for obstacle in obstacles {
+        if obstacle.is_empty() {
+            continue;
+        }
         if overlaps(moved.min.y, moved.max.y, obstacle.min.y, obstacle.max.y)
             && overlaps(moved.min.z, moved.max.z, obstacle.min.z, obstacle.max.z)
         {
@@ -124,6 +159,9 @@ pub fn clip_aabb_movement(
 
     let mut dz = requested.z;
     for obstacle in obstacles {
+        if obstacle.is_empty() {
+            continue;
+        }
         if overlaps(moved.min.x, moved.max.x, obstacle.min.x, obstacle.max.x)
             && overlaps(moved.min.y, moved.max.y, obstacle.min.y, obstacle.max.y)
         {

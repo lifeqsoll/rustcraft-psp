@@ -1,6 +1,8 @@
 use rustcraft_core::chunks::ChunkLifecycle;
 use rustcraft_core::debug_world::ChunkBackedDebugScene;
-use rustcraft_core::world::ChunkPos;
+use rustcraft_core::math::{Aabb, DVec3};
+use rustcraft_core::player::{PlayerController, PlayerInput};
+use rustcraft_core::world::{BlockPos, ChunkPos};
 
 #[test]
 fn chunk_backed_debug_scene_reports_ready_storage_and_mesh_provenance() {
@@ -49,4 +51,82 @@ fn chunk_backed_debug_scene_reports_ready_storage_and_mesh_provenance() {
     assert_eq!(refreshed_record.occupied_blocks, 11);
     assert_eq!(refreshed_record.vertex_count, 174);
     assert!(!refreshed_record.mesh_stale);
+}
+
+#[test]
+fn chunk_scene_collision_query_returns_only_known_shapes_in_swept_bounds() {
+    let scene = ChunkBackedDebugScene::build().unwrap();
+    let query = Aabb::new(DVec3::new(6.8, 1.0, 6.5), DVec3::new(8.0, 2.8, 7.0)).unwrap();
+    let mut shapes = [Aabb::EMPTY; 8];
+
+    let count = scene
+        .collision_shapes_in(query, &mut shapes)
+        .expect("ready synthetic chunk query should succeed");
+
+    assert_eq!(count, 1);
+    assert_eq!(shapes[0].min(), DVec3::new(7.0, 1.0, 7.0));
+    assert_eq!(shapes[0].max(), DVec3::new(8.0, 2.0, 8.0));
+}
+
+#[test]
+fn chunk_scene_collision_query_preserves_unloaded_and_unsupported_states() {
+    let mut scene = ChunkBackedDebugScene::build().unwrap();
+    let mut shapes = [Aabb::EMPTY; 8];
+    let outside = Aabb::new(DVec3::new(-0.1, 1.0, 1.0), DVec3::new(0.2, 2.0, 2.0)).unwrap();
+    assert_eq!(
+        scene.collision_shapes_in(outside, &mut shapes),
+        Err(rustcraft_core::debug_world::CollisionQueryError::Unloaded)
+    );
+
+    scene
+        .set_block(
+            BlockPos::new(7, 2, 7),
+            rustcraft_core::blocks::BlockState::from_raw(2),
+        )
+        .unwrap();
+    let unsupported = Aabb::new(DVec3::new(6.9, 1.9, 6.9), DVec3::new(8.1, 3.1, 8.1)).unwrap();
+    assert_eq!(
+        scene.collision_shapes_in(unsupported, &mut shapes),
+        Err(rustcraft_core::debug_world::CollisionQueryError::UnsupportedBlockState)
+    );
+}
+
+#[test]
+fn chunk_scene_collision_query_rejects_oversized_and_underprovisioned_queries() {
+    let scene = ChunkBackedDebugScene::build().unwrap();
+    let large = Aabb::new(DVec3::new(0.0, 0.0, 0.0), DVec3::new(100.0, 10.0, 100.0)).unwrap();
+    let mut shapes = [Aabb::EMPTY; 8];
+    assert_eq!(
+        scene.collision_shapes_in(large, &mut shapes),
+        Err(rustcraft_core::debug_world::CollisionQueryError::QueryTooLarge)
+    );
+
+    let raised_block = Aabb::new(DVec3::new(7.0, 1.0, 7.0), DVec3::new(7.5, 1.5, 7.5)).unwrap();
+    assert_eq!(
+        scene.collision_shapes_in(raised_block, &mut []),
+        Err(rustcraft_core::debug_world::CollisionQueryError::OutputCapacityExceeded)
+    );
+}
+
+#[test]
+fn chunk_backed_shapes_stop_the_player_before_the_raised_block() {
+    let scene = ChunkBackedDebugScene::build().unwrap();
+    let mut shapes = [Aabb::EMPTY; 8];
+    let mut player = PlayerController::new(DVec3::new(7.5, 2.6200000047683716, 4.5)).unwrap();
+    let input = PlayerInput::new(127, 0, 0, 0);
+    let mut last_motion = None;
+
+    for _ in 0..30 {
+        let query = player.swept_collision_bounds(input).unwrap();
+        let count = scene.collision_shapes_in(query, &mut shapes).unwrap();
+        last_motion = Some(
+            player
+                .tick_with_collisions(input, &shapes[..count])
+                .unwrap(),
+        );
+    }
+
+    assert!((player.position().z - 6.7).abs() <= 1.0e-6);
+    assert!(last_motion.unwrap().collided_z);
+    assert_eq!(player.tick_index(), 30);
 }

@@ -60,6 +60,19 @@ pub enum ChunkBackedDebugSceneError {
     UnexpectedBlockQuery,
 }
 
+/// Failure while querying collision shapes from the bounded synthetic chunk scene.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CollisionQueryError {
+    InvalidBounds,
+    CoordinateOutOfRange,
+    QueryTooLarge,
+    Unloaded,
+    OutOfBounds,
+    StorageError,
+    UnsupportedBlockState,
+    OutputCapacityExceeded,
+}
+
 impl From<ChunkError> for ChunkBackedDebugSceneError {
     fn from(error: ChunkError) -> Self {
         Self::Chunk(error)
@@ -126,6 +139,7 @@ pub struct ChunkBackedDebugScene {
 impl ChunkBackedDebugScene {
     const VERTEX_BUDGET: usize = 640;
     const OCCUPIED_BLOCKS: u16 = 10;
+    const MAX_COLLISION_QUERY_CELLS: u64 = 4096;
 
     pub fn build() -> Result<Self, ChunkBackedDebugSceneError> {
         let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1))?;
@@ -163,6 +177,96 @@ impl ChunkBackedDebugScene {
 
     pub const fn mesh(&self) -> &ChunkMesh {
         &self.mesh
+    }
+
+    /// Writes full-cube shapes intersecting `query` into a caller-owned fixed buffer.
+    ///
+    /// This synthetic scene recognizes only its known air and stone states. Queries
+    /// over unloaded data or other states fail explicitly; missing data is never air.
+    pub fn collision_shapes_in(
+        &self,
+        query: Aabb,
+        output: &mut [Aabb],
+    ) -> Result<usize, CollisionQueryError> {
+        if query.is_empty() {
+            return Ok(0);
+        }
+        let min = query.min();
+        let max = query.max();
+        let min_x = block_coordinate(min.x)?;
+        let min_y = block_coordinate(min.y)?;
+        let min_z = block_coordinate(min.z)?;
+        let max_x = block_coordinate(max.x)?;
+        let max_y = block_coordinate(max.y)?;
+        let max_z = block_coordinate(max.z)?;
+        let width = u64::try_from(i64::from(max_x) - i64::from(min_x) + 1)
+            .map_err(|_| CollisionQueryError::QueryTooLarge)?;
+        let height = u64::try_from(i64::from(max_y) - i64::from(min_y) + 1)
+            .map_err(|_| CollisionQueryError::QueryTooLarge)?;
+        let depth = u64::try_from(i64::from(max_z) - i64::from(min_z) + 1)
+            .map_err(|_| CollisionQueryError::QueryTooLarge)?;
+        let cells = width
+            .checked_mul(height)
+            .and_then(|count| count.checked_mul(depth))
+            .ok_or(CollisionQueryError::QueryTooLarge)?;
+        if cells > Self::MAX_COLLISION_QUERY_CELLS {
+            return Err(CollisionQueryError::QueryTooLarge);
+        }
+
+        let mut written = 0;
+        let result = (|| {
+            for y in min_y..=max_y {
+                for z in min_z..=max_z {
+                    for x in min_x..=max_x {
+                        let block = BlockPos::new(x, y, z);
+                        match self.chunks.block(block) {
+                            ResidentBlockQuery::Loaded(SYNTHETIC_AIR) => {}
+                            ResidentBlockQuery::Loaded(SYNTHETIC_STONE) => {
+                                let slot = output
+                                    .get_mut(written)
+                                    .ok_or(CollisionQueryError::OutputCapacityExceeded)?;
+                                let max_x = x
+                                    .checked_add(1)
+                                    .ok_or(CollisionQueryError::CoordinateOutOfRange)?;
+                                let max_y = y
+                                    .checked_add(1)
+                                    .ok_or(CollisionQueryError::CoordinateOutOfRange)?;
+                                let max_z = z
+                                    .checked_add(1)
+                                    .ok_or(CollisionQueryError::CoordinateOutOfRange)?;
+                                *slot = Aabb::new(
+                                    DVec3::new(f64::from(x), f64::from(y), f64::from(z)),
+                                    DVec3::new(
+                                        f64::from(max_x),
+                                        f64::from(max_y),
+                                        f64::from(max_z),
+                                    ),
+                                )
+                                .map_err(|_| CollisionQueryError::CoordinateOutOfRange)?;
+                                written += 1;
+                            }
+                            ResidentBlockQuery::Loaded(_) => {
+                                return Err(CollisionQueryError::UnsupportedBlockState);
+                            }
+                            ResidentBlockQuery::Unloaded => {
+                                return Err(CollisionQueryError::Unloaded);
+                            }
+                            ResidentBlockQuery::OutOfBounds => {
+                                return Err(CollisionQueryError::OutOfBounds);
+                            }
+                            ResidentBlockQuery::StorageError => {
+                                return Err(CollisionQueryError::StorageError);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(written)
+        })();
+        if result.is_err() {
+            output[..written].fill(Aabb::EMPTY);
+        }
+        result
     }
 
     /// Edits resident fixture data and reports whether the current section mesh became stale.
@@ -216,6 +320,17 @@ impl ChunkBackedDebugScene {
             mesh_stale: self.mesh.is_stale(&self.chunks),
         })
     }
+}
+
+fn block_coordinate(value: f64) -> Result<i32, CollisionQueryError> {
+    if !value.is_finite() {
+        return Err(CollisionQueryError::InvalidBounds);
+    }
+    let floored = libm::floor(value);
+    if floored < f64::from(i32::MIN) || floored > f64::from(i32::MAX) {
+        return Err(CollisionQueryError::CoordinateOutOfRange);
+    }
+    Ok(floored as i32)
 }
 
 /// Fixed-size 8×4×8 fixture with a synthetic flat opaque floor.
