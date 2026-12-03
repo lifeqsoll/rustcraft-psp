@@ -304,6 +304,16 @@ impl<const CAPACITY: usize> ActionStream<CAPACITY> {
         Some(event)
     }
 
+    /// Discards pending events at an explicit input-context boundary.
+    ///
+    /// Sequence numbers remain monotonic so clearing a menu transition cannot
+    /// make a later action look like an earlier event in diagnostics.
+    pub fn clear(&mut self) {
+        self.events = [None; CAPACITY];
+        self.len = 0;
+        self.last_enqueued_tick = None;
+    }
+
     pub const fn len(&self) -> usize {
         self.len
     }
@@ -314,5 +324,141 @@ impl<const CAPACITY: usize> ActionStream<CAPACITY> {
 
     pub const fn capacity(&self) -> usize {
         CAPACITY
+    }
+}
+
+/// An interaction edge sampled for a fixed simulation tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlayerActionEdge {
+    Attack,
+    Use,
+}
+
+/// A tick-local edge buffer could not retain another interaction action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TickButtonInputError {
+    InteractionEdgeCapacityExceeded,
+}
+
+/// Applies ordered semantic button events while retaining held state between
+/// simulation ticks and press edges within one tick.
+pub struct TickButtonInput<const EDGE_CAPACITY: usize> {
+    jump_held: bool,
+    jump_pressed: bool,
+    sneak_held: bool,
+    attack_held: bool,
+    use_held: bool,
+    interaction_edges: [Option<PlayerActionEdge>; EDGE_CAPACITY],
+    interaction_edge_count: usize,
+}
+
+impl<const EDGE_CAPACITY: usize> Default for TickButtonInput<EDGE_CAPACITY> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const EDGE_CAPACITY: usize> TickButtonInput<EDGE_CAPACITY> {
+    pub const fn new() -> Self {
+        Self {
+            jump_held: false,
+            jump_pressed: false,
+            sneak_held: false,
+            attack_held: false,
+            use_held: false,
+            interaction_edges: [None; EDGE_CAPACITY],
+            interaction_edge_count: 0,
+        }
+    }
+
+    /// Begins a tick, clearing only one-shot edges and preserving held buttons.
+    pub fn begin_tick(&mut self) {
+        self.jump_pressed = false;
+        self.interaction_edges = [None; EDGE_CAPACITY];
+        self.interaction_edge_count = 0;
+    }
+
+    /// Applies one semantic event. Repeated presses without a release are
+    /// ignored as duplicate state assignments; a full edge buffer leaves the
+    /// corresponding button state unchanged.
+    pub fn apply(&mut self, action: InputAction) -> Result<(), TickButtonInputError> {
+        let InputAction::SetButton { button, pressed } = action else {
+            return Ok(());
+        };
+
+        match button {
+            SemanticButton::Jump => {
+                if pressed && !self.jump_held {
+                    self.jump_pressed = true;
+                }
+                self.jump_held = pressed;
+            }
+            SemanticButton::Sneak => self.sneak_held = pressed,
+            SemanticButton::Attack => {
+                if pressed && !self.attack_held {
+                    self.push_interaction_edge(PlayerActionEdge::Attack)?;
+                }
+                self.attack_held = pressed;
+            }
+            SemanticButton::Use => {
+                if pressed && !self.use_held {
+                    self.push_interaction_edge(PlayerActionEdge::Use)?;
+                }
+                self.use_held = pressed;
+            }
+            SemanticButton::Sprint | SemanticButton::Inventory | SemanticButton::Pause => {}
+        }
+        Ok(())
+    }
+
+    fn push_interaction_edge(
+        &mut self,
+        edge: PlayerActionEdge,
+    ) -> Result<(), TickButtonInputError> {
+        if self.interaction_edge_count == EDGE_CAPACITY {
+            return Err(TickButtonInputError::InteractionEdgeCapacityExceeded);
+        }
+        self.interaction_edges[self.interaction_edge_count] = Some(edge);
+        self.interaction_edge_count += 1;
+        Ok(())
+    }
+
+    /// Clears held and pending state after an explicit context or lifecycle change.
+    pub fn reset(&mut self) {
+        self.jump_held = false;
+        self.jump_pressed = false;
+        self.sneak_held = false;
+        self.attack_held = false;
+        self.use_held = false;
+        self.interaction_edges = [None; EDGE_CAPACITY];
+        self.interaction_edge_count = 0;
+    }
+
+    pub const fn jump_requested(&self) -> bool {
+        self.jump_pressed || self.jump_held
+    }
+
+    pub const fn jump_held(&self) -> bool {
+        self.jump_held
+    }
+
+    pub const fn sneak_held(&self) -> bool {
+        self.sneak_held
+    }
+
+    pub const fn attack_held(&self) -> bool {
+        self.attack_held
+    }
+
+    pub const fn use_held(&self) -> bool {
+        self.use_held
+    }
+
+    pub const fn interaction_edge_count(&self) -> usize {
+        self.interaction_edge_count
+    }
+
+    pub fn interaction_edge(&self, index: usize) -> Option<PlayerActionEdge> {
+        self.interaction_edges.get(index).copied().flatten()
     }
 }

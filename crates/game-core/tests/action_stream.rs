@@ -1,5 +1,6 @@
 use rustcraft_core::{
-    ActionStream, ActionStreamError, InputAction, SemanticButton, TICK_DURATION_MICROS, TickClock,
+    ActionStream, ActionStreamError, InputAction, PlayerActionEdge, SemanticButton,
+    TICK_DURATION_MICROS, TickButtonInput, TickButtonInputError, TickClock,
 };
 
 fn jump(pressed: bool) -> InputAction {
@@ -106,4 +107,80 @@ fn action_stream_next_tick_schedule_rejects_tick_index_overflow() {
         Err(ActionStreamError::TickOverflow)
     );
     assert!(stream.is_empty());
+}
+
+#[test]
+fn clearing_for_a_context_switch_discards_events_without_reusing_sequences() {
+    let mut stream = ActionStream::<4>::new();
+    assert_eq!(stream.enqueue(1, jump(true)), Ok(0));
+    stream.clear();
+    assert!(stream.is_empty());
+    assert_eq!(stream.enqueue(1, jump(false)), Ok(1));
+}
+
+#[test]
+fn tick_input_preserves_a_jump_tap_even_when_press_and_release_share_one_tick() {
+    let mut input = TickButtonInput::<4>::new();
+    input.begin_tick();
+    input.apply(jump(true)).unwrap();
+    input.apply(jump(false)).unwrap();
+
+    assert!(input.jump_requested());
+    assert!(!input.jump_held());
+    assert!(!input.sneak_held());
+}
+
+#[test]
+fn tick_input_preserves_repeated_interaction_edges_in_sequence() {
+    let mut input = TickButtonInput::<4>::new();
+    input.begin_tick();
+    input.apply(button(SemanticButton::Attack, true)).unwrap();
+    input.apply(button(SemanticButton::Attack, false)).unwrap();
+    input.apply(button(SemanticButton::Use, true)).unwrap();
+    input.apply(button(SemanticButton::Use, false)).unwrap();
+    input.apply(button(SemanticButton::Attack, true)).unwrap();
+
+    assert_eq!(input.interaction_edge_count(), 3);
+    assert_eq!(input.interaction_edge(0), Some(PlayerActionEdge::Attack));
+    assert_eq!(input.interaction_edge(1), Some(PlayerActionEdge::Use));
+    assert_eq!(input.interaction_edge(2), Some(PlayerActionEdge::Attack));
+    assert!(input.attack_held());
+
+    input.begin_tick();
+    assert_eq!(input.interaction_edge_count(), 0);
+    assert!(input.attack_held());
+}
+
+#[test]
+fn tick_input_rejects_excess_edges_without_losing_held_button_state() {
+    let mut input = TickButtonInput::<1>::new();
+    input.begin_tick();
+    input.apply(button(SemanticButton::Attack, true)).unwrap();
+    input.apply(button(SemanticButton::Attack, false)).unwrap();
+    assert_eq!(
+        input.apply(button(SemanticButton::Use, true)),
+        Err(TickButtonInputError::InteractionEdgeCapacityExceeded)
+    );
+
+    assert_eq!(input.interaction_edge_count(), 1);
+    assert!(!input.use_held());
+}
+
+#[test]
+fn resetting_after_a_context_switch_clears_edges_and_prevents_stuck_buttons() {
+    let mut input = TickButtonInput::<2>::new();
+    input.begin_tick();
+    input.apply(jump(true)).unwrap();
+    input.apply(button(SemanticButton::Sneak, true)).unwrap();
+    input.apply(button(SemanticButton::Attack, true)).unwrap();
+    input.reset();
+
+    assert!(!input.jump_requested());
+    assert!(!input.sneak_held());
+    assert!(!input.attack_held());
+    assert_eq!(input.interaction_edge_count(), 0);
+}
+
+fn button(button: SemanticButton, pressed: bool) -> InputAction {
+    InputAction::SetButton { button, pressed }
 }

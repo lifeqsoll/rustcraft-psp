@@ -20,10 +20,7 @@ use rustcraft_core::{
     },
     java_compat::{d01_random_replay_digest, d01_semantics_replay_digest},
     math::{Aabb, DVec3, Ray, RayError},
-    player::{
-        PlayerController, PlayerError, PlayerInput, normalize_analog_axis,
-        player_strafe_input,
-    },
+    player::{PlayerController, PlayerError, PlayerInput, normalize_analog_axis},
     world::BlockPos,
 };
 use rustcraft_platform_api::{
@@ -607,7 +604,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         lifecycle_stage = b"player-snapshot";
         let player_snapshot = player.snapshot().map_err(player_error)?;
         psp::dprintln!(
-            "B03_PLAYER_PASS ticks={} position=({:.5},{:.5},{:.5}) yaw_units={} pitch_units={} render_origin=({},{},{}) controller_mapping=psp_analog_dpad_face_buttons",
+            "B03_PLAYER_PASS ticks={} position=({:.5},{:.5},{:.5}) yaw_units={} pitch_units={} render_origin=({},{},{}) controller_mapping=owner_psp_layout",
             player_snapshot.tick_index,
             player_snapshot.position.x,
             player_snapshot.position.y,
@@ -726,36 +723,16 @@ fn core_clock_error(error: TickClockError) -> PlatformError {
 }
 
 fn player_input_from_state(state: InputState) -> PlayerInput {
-    let forward = combine_digital_axis(
-        normalize_analog_axis(state.analog_y, true),
-        state.held.contains(Buttons::UP),
-        state.held.contains(Buttons::DOWN),
-    );
-    let strafe = player_strafe_input(
-        state.analog_x,
-        state.held.contains(Buttons::LEFT),
-        state.held.contains(Buttons::RIGHT),
-    );
-    let yaw_delta = match (
-        state.held.contains(Buttons::SQUARE),
-        state.held.contains(Buttons::CIRCLE),
-    ) {
-        (true, false) => 128,
-        (false, true) => -128,
-        _ => 0,
-    };
-    let pitch_delta = if state.held.contains(Buttons::TRIANGLE) {
-        -128
-    } else {
-        0
-    };
+    let forward = normalize_analog_axis(state.analog_y, true);
+    let strafe = -normalize_analog_axis(state.analog_x, false);
+    let yaw_delta = (i16::from(state.held.contains(Buttons::L_TRIGGER))
+        - i16::from(state.held.contains(Buttons::R_TRIGGER)))
+        * 128;
+    let pitch_delta = (i16::from(state.held.contains(Buttons::DOWN))
+        - i16::from(state.held.contains(Buttons::UP)))
+        * 128;
     PlayerInput::new(forward, strafe, yaw_delta, pitch_delta)
-        .with_jump(state.held.contains(Buttons::CROSS))
-}
-
-fn combine_digital_axis(analog: i8, positive: bool, negative: bool) -> i8 {
-    let digital = i16::from(positive) * 127 - i16::from(negative) * 127;
-    (i16::from(analog) + digital).clamp(-127, 127) as i8
+        .with_jump(state.held.contains(Buttons::TRIANGLE))
 }
 
 fn player_error(error: PlayerError) -> PlatformError {
@@ -1173,7 +1150,7 @@ fn verify_chunk_interaction_path(scene: &mut ChunkBackedDebugScene) -> PlatformR
 
 fn verify_player_interaction_path(scene: &ChunkBackedDebugScene) -> PlatformResult<()> {
     let jump_input = player_input_from_state(InputState {
-        held: Buttons::CROSS,
+        held: Buttons::TRIANGLE,
         ..InputState::default()
     });
     if !jump_input.jump {
@@ -1240,7 +1217,7 @@ fn verify_player_interaction_path(scene: &ChunkBackedDebugScene) -> PlatformResu
         ));
     }
     psp::dprintln!(
-        "B03_PLAYER_INPUT_PASS eye=({:.2},{:.2},{:.2}) target=({},{},{}) face={:?} survival_reach={:.1} jump_cross=true attack_edge=true use_edge=true edits=delegated",
+        "B03_PLAYER_INPUT_PASS eye=({:.2},{:.2},{:.2}) target=({},{},{}) face={:?} survival_reach={:.1} jump_triangle=true attack_cross=true use_circle=true edits=delegated",
         player.position().x,
         player.position().y,
         player.position().z,
@@ -1310,8 +1287,8 @@ fn enqueue_player_interaction_edges<const CAPACITY: usize>(
 ) -> PlatformResult<u32> {
     let mut queued = 0_u32;
     for (device_button, semantic_button) in [
-        (Buttons::L_TRIGGER, SemanticButton::Attack),
-        (Buttons::R_TRIGGER, SemanticButton::Use),
+        (Buttons::CROSS, SemanticButton::Attack),
+        (Buttons::CIRCLE, SemanticButton::Use),
     ] {
         if state.pressed.contains(device_button) {
             stream

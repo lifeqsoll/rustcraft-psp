@@ -5,7 +5,8 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{fmt, fmt::Write, mem::size_of};
 
 use rustcraft_core::{
-    TickClock, TickClockError,
+    ActionStream, ActionStreamError, InputAction, PlayerActionEdge, SemanticButton,
+    TickButtonInput, TickClock, TickClockError,
     block_interaction::{
         PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH, break_chunk_block,
         place_chunk_block, player_interaction_tick,
@@ -17,17 +18,16 @@ use rustcraft_core::{
     },
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     math::{Aabb, DVec3},
-    player::{
-        PlayerController, PlayerError, PlayerInput, normalize_analog_axis,
-        player_strafe_input,
-    },
+    player::{PlayerController, PlayerError, PlayerInput},
     world::{BlockPos, ChunkPos},
 };
 use rustcraft_platform_api::{
     Buttons, Camera, Clock, Diagnostics, FrameMetrics, HeapAccounting, InputState, InputTracker,
     Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock, OpenOptions, Operation,
     PlatformError, PlatformResult, RenderPass, RenderVertex, Renderer, SeekFrom, Storage,
-    TextureData, TextureFormat, write_all,
+    TextureData, TextureFormat,
+    input_mapper::{ControllerMapper, InputContext},
+    write_all,
 };
 use rustcraft_platform_psp::{
     PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
@@ -46,6 +46,7 @@ const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
 const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
+const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
 
 type HardwareRenderer = PspRenderer<RENDERER_MESHES, RENDERER_VERTICES, 1, RENDERER_TEXTURE_BYTES>;
 
@@ -322,7 +323,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     );
     log.line(
         storage,
-        "controls,nub=walk,arrows=walk,circle_square=yaw,triangle=pitch_up,select_triangle=pitch_down,cross=jump,L=break,R=place,select=diagnostics,start_hold_1s=exit,HOME=system_exit",
+        "controls,nub=move,L_R=horizontal_look,dpad_up_down=vertical_look,dpad_left_right=hotbar,cross=attack,circle=use,square=sneak,triangle=jump,L_R_chord=inventory_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
     );
 
     let mut initial_diagnostics = PspDiagnostics::new(&heap);
@@ -371,11 +372,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut collision_buffer = [Aabb::EMPTY; COLLISION_SHAPES];
     let mut target = None;
     let mut show_diagnostics = true;
-    let mut pending_jump = false;
-    let mut pending_attack = false;
-    let mut pending_use = false;
+    let mut quick_actions_open = false;
+    let mut pause_open = false;
+    let mut controller = ControllerMapper::default();
+    let mut action_stream = ActionStream::<GAME_INPUT_QUEUE_CAPACITY>::new();
+    let mut button_state = TickButtonInput::<GAME_INPUT_QUEUE_CAPACITY>::new();
+    let mut previous_gameplay_buttons = [false; 4];
     let mut world_dirty = false;
-    let mut start_held_ticks = 0_u8;
+    let mut start_held_since = None;
     let mut exit_requested = false;
     let mut update_hud = true;
     let mut last_hud_update = started;
@@ -396,6 +400,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if events.contains(LifecycleEvents::SUSPENDED) {
             log.line(storage, "lifecycle,suspended=true");
             log.flush(storage);
+            controller.reset_after_suspend();
+            action_stream.clear();
+            button_state.reset();
+            previous_gameplay_buttons = [false; 4];
+            start_held_since = None;
         }
         if events.contains(LifecycleEvents::RESUMED) {
             let resumed = clock.now_micros()?;
@@ -431,15 +440,99 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
         }
-        if input_state.pressed.contains(Buttons::SELECT) {
+        let mapped = controller.update(input_state, now);
+        if mapped.pause_requested {
+            pause_open = true;
+            quick_actions_open = false;
+            controller.switch_context(InputContext::PauseMenu, input_state.held);
+            tick_clock.resync_after_suspend(now);
+            update_hud = true;
+        } else if mapped.quick_actions_requested {
+            quick_actions_open = true;
+            pause_open = false;
+            controller.switch_context(InputContext::QuickActions, input_state.held);
+            tick_clock.resync_after_suspend(now);
+            update_hud = true;
+        } else if quick_actions_open && mapped.menu_confirm {
             show_diagnostics = !show_diagnostics;
+            quick_actions_open = false;
+            controller.switch_context(InputContext::Gameplay, input_state.held);
+            tick_clock.resync_after_suspend(now);
+            update_hud = true;
+        } else if quick_actions_open && mapped.menu_back {
+            quick_actions_open = false;
+            controller.switch_context(InputContext::Gameplay, input_state.held);
+            tick_clock.resync_after_suspend(now);
+            update_hud = true;
+        } else if pause_open && (mapped.menu_confirm || mapped.menu_back) {
+            pause_open = false;
+            controller.switch_context(InputContext::Gameplay, input_state.held);
+            tick_clock.resync_after_suspend(now);
             update_hud = true;
         }
-        pending_jump |= input_state.pressed.contains(Buttons::CROSS);
-        pending_attack |= input_state.pressed.contains(Buttons::L_TRIGGER);
-        pending_use |= input_state.pressed.contains(Buttons::R_TRIGGER);
 
-        let tick_progress = tick_clock.advance_to(now, 4).map_err(tick_clock_error)?;
+        if pause_open || quick_actions_open {
+            action_stream.clear();
+            button_state.reset();
+            previous_gameplay_buttons = [false; 4];
+        } else {
+            enqueue_gameplay_button_changes(
+                &mut action_stream,
+                &mut previous_gameplay_buttons,
+                [
+                    mapped.jump_held,
+                    mapped.sneak_held,
+                    mapped.attack_held,
+                    mapped.use_held,
+                ],
+                tick_clock.tick_index(),
+            )?;
+        }
+
+        if input_state.held.contains(Buttons::START) {
+            let started = *start_held_since.get_or_insert(now);
+            if now.saturating_sub(started) >= 1_000_000 {
+                exit_requested = true;
+            }
+        } else {
+            start_held_since = None;
+        }
+        if mapped.hotbar_changed {
+            log.line(
+                storage,
+                format_args!("hotbar_selected,slot={}", mapped.hotbar_slot + 1),
+            );
+        }
+        if mapped.inventory_toggle {
+            log.line(
+                storage,
+                "input_action,action=inventory_toggle,applied=false,reason=inventory_not_in_test_build",
+            );
+        }
+        if mapped.drop_one || mapped.drop_stack {
+            log.line(
+                storage,
+                format_args!(
+                    "input_action,action={},applied=false,reason=no_inventory_stack",
+                    if mapped.drop_one {
+                        "drop_one"
+                    } else {
+                        "drop_stack"
+                    }
+                ),
+            );
+        }
+
+        let tick_progress = if pause_open || quick_actions_open {
+            tick_clock.resync_after_suspend(now);
+            rustcraft_core::TickProgress {
+                first_tick: None,
+                executed_ticks: 0,
+                backlog_micros: 0,
+            }
+        } else {
+            tick_clock.advance_to(now, 4).map_err(tick_clock_error)?
+        };
         stats.ticks_in_window = stats
             .ticks_in_window
             .saturating_add(tick_progress.executed_ticks);
@@ -448,17 +541,22 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 .first_tick
                 .and_then(|first| first.checked_add(u64::from(tick_offset)))
                 .ok_or_else(|| invalid_error(Operation::Clock))?;
-            let player_input = player_input(input_state, pending_jump);
-            pending_jump = false;
-
-            if input_state.held.contains(Buttons::START) {
-                start_held_ticks = start_held_ticks.saturating_add(1);
-                if start_held_ticks >= 20 {
-                    exit_requested = true;
-                }
-            } else {
-                start_held_ticks = 0;
+            if pause_open || quick_actions_open {
+                continue;
             }
+            button_state.begin_tick();
+            while let Some(event) = action_stream.pop_due(tick) {
+                button_state
+                    .apply(event.action)
+                    .map_err(button_input_error)?;
+            }
+            let player_input = PlayerInput::new(
+                mapped.move_forward,
+                mapped.move_strafe,
+                mapped.look_yaw_per_tick,
+                mapped.look_pitch_per_tick,
+            )
+            .with_jump(button_state.jump_requested());
 
             let query = player
                 .swept_movement_collision_bounds(player_input)
@@ -473,86 +571,109 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 .tick_with_movement_physics(player_input, &collision_buffer[..count])
                 .map_err(player_error)?;
 
-            let action = PlayerInteractionInput {
-                attack_pressed: pending_attack && !pending_use,
-                use_pressed: pending_use && !pending_attack,
-            };
-            if pending_attack && pending_use {
+            let interaction_edge_count = button_state.interaction_edge_count();
+            let mut attack_edges = 0;
+            let mut use_edges = 0;
+            for edge_index in 0..interaction_edge_count {
+                match button_state.interaction_edge(edge_index) {
+                    Some(PlayerActionEdge::Attack) => attack_edges += 1,
+                    Some(PlayerActionEdge::Use) => use_edges += 1,
+                    None => return Err(invalid_error(Operation::Input)),
+                }
+            }
+            let conflicting_interactions = attack_edges != 0 && use_edges != 0;
+            if conflicting_interactions {
                 stats.interaction_rejects = stats.interaction_rejects.saturating_add(1);
                 log.line(
                     storage,
                     format_args!("interaction_rejected,tick={tick},reason=conflicting_buttons"),
                 );
             }
-            pending_attack = false;
-            pending_use = false;
-            let interaction =
-                player_interaction_tick(&world.chunks, &player, action, SURVIVAL_BLOCK_REACH);
-            match interaction {
-                Ok(resolved) => {
-                    target = resolved.target;
-                    match resolved.action {
-                        PlayerInteractionAction::Attack(hit) => {
-                            match break_chunk_block(&mut world.chunks, hit) {
-                                Ok(()) => {
-                                    world_dirty = true;
-                                    update_hud = true;
-                                    log.line(
-                                        storage,
-                                        format_args!(
-                                            "block_broken,tick={tick},x={},y={},z={}",
-                                            hit.block.x, hit.block.y, hit.block.z
-                                        ),
-                                    );
-                                }
-                                Err(error) => {
-                                    stats.interaction_rejects =
-                                        stats.interaction_rejects.saturating_add(1);
-                                    log.line(
-                                        storage,
-                                        format_args!(
-                                            "block_break_rejected,tick={tick},error={error:?}"
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        PlayerInteractionAction::Use(hit) => {
-                            match place_chunk_block(&mut world.chunks, hit, STONE) {
-                                Ok(position) => {
-                                    world_dirty = true;
-                                    update_hud = true;
-                                    log.line(
-                                        storage,
-                                        format_args!(
-                                            "block_placed,tick={tick},x={},y={},z={}",
-                                            position.x, position.y, position.z
-                                        ),
-                                    );
-                                }
-                                Err(error) => {
-                                    stats.interaction_rejects =
-                                        stats.interaction_rejects.saturating_add(1);
-                                    log.line(
-                                        storage,
-                                        format_args!(
-                                            "block_place_rejected,tick={tick},error={error:?}"
-                                        ),
-                                    );
+            let actions_to_resolve = if conflicting_interactions || interaction_edge_count == 0 {
+                1
+            } else {
+                interaction_edge_count
+            };
+            for edge_index in 0..actions_to_resolve {
+                let edge = if conflicting_interactions {
+                    None
+                } else if interaction_edge_count == 0 {
+                    None
+                } else {
+                    button_state.interaction_edge(edge_index)
+                };
+                let action = PlayerInteractionInput {
+                    attack_pressed: edge == Some(PlayerActionEdge::Attack),
+                    use_pressed: edge == Some(PlayerActionEdge::Use),
+                };
+                let interaction =
+                    player_interaction_tick(&world.chunks, &player, action, SURVIVAL_BLOCK_REACH);
+                match interaction {
+                    Ok(resolved) => {
+                        target = resolved.target;
+                        match resolved.action {
+                            PlayerInteractionAction::Attack(hit) => {
+                                match break_chunk_block(&mut world.chunks, hit) {
+                                    Ok(()) => {
+                                        world_dirty = true;
+                                        update_hud = true;
+                                        log.line(
+                                            storage,
+                                            format_args!(
+                                                "block_broken,tick={tick},x={},y={},z={}",
+                                                hit.block.x, hit.block.y, hit.block.z
+                                            ),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        stats.interaction_rejects =
+                                            stats.interaction_rejects.saturating_add(1);
+                                        log.line(
+                                            storage,
+                                            format_args!(
+                                                "block_break_rejected,tick={tick},error={error:?}"
+                                            ),
+                                        );
+                                    }
                                 }
                             }
+                            PlayerInteractionAction::Use(hit) => {
+                                match place_chunk_block(&mut world.chunks, hit, STONE) {
+                                    Ok(position) => {
+                                        world_dirty = true;
+                                        update_hud = true;
+                                        log.line(
+                                            storage,
+                                            format_args!(
+                                                "block_placed,tick={tick},x={},y={},z={}",
+                                                position.x, position.y, position.z
+                                            ),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        stats.interaction_rejects =
+                                            stats.interaction_rejects.saturating_add(1);
+                                        log.line(
+                                            storage,
+                                            format_args!(
+                                                "block_place_rejected,tick={tick},error={error:?}"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            PlayerInteractionAction::None => {}
                         }
-                        PlayerInteractionAction::None => {}
                     }
-                }
-                Err(error) => {
-                    target = None;
-                    if action.attack_pressed || action.use_pressed {
-                        stats.interaction_rejects = stats.interaction_rejects.saturating_add(1);
-                        log.line(
-                            storage,
-                            format_args!("interaction_rejected,tick={tick},error={error:?}"),
-                        );
+                    Err(error) => {
+                        target = None;
+                        if action.attack_pressed || action.use_pressed {
+                            stats.interaction_rejects = stats.interaction_rejects.saturating_add(1);
+                            log.line(
+                                storage,
+                                format_args!("interaction_rejected,tick={tick},error={error:?}"),
+                            );
+                        }
                     }
                 }
             }
@@ -585,6 +706,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if update_hud {
             let hud = make_hud(
                 show_diagnostics,
+                quick_actions_open,
+                pause_open,
+                mapped.hotbar_slot,
                 &stats,
                 &player,
                 &world,
@@ -712,42 +836,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     Ok(())
 }
 
-fn player_input(state: InputState, pending_jump: bool) -> PlayerInput {
-    let forward = combine_axis(
-        normalize_analog_axis(state.analog_y, true),
-        state.held.contains(Buttons::UP),
-        state.held.contains(Buttons::DOWN),
-    );
-    let strafe = player_strafe_input(
-        state.analog_x,
-        state.held.contains(Buttons::LEFT),
-        state.held.contains(Buttons::RIGHT),
-    );
-    let yaw = (i16::from(state.held.contains(Buttons::CIRCLE))
-        - i16::from(state.held.contains(Buttons::SQUARE)))
-        * 128;
-    let pitch = if state.held.contains(Buttons::TRIANGLE) {
-        if state.held.contains(Buttons::SELECT) {
-            128
-        } else {
-            -128
-        }
-    } else {
-        0
-    };
-    PlayerInput::new(forward, strafe, yaw, pitch).with_jump(
-        pending_jump
-            || (state.held.contains(Buttons::CROSS) && !state.held.contains(Buttons::SELECT)),
-    )
-}
-
-fn combine_axis(analog: i8, positive: bool, negative: bool) -> i8 {
-    let digital = i16::from(positive) * 127 - i16::from(negative) * 127;
-    (i16::from(analog) + digital).clamp(-127, 127) as i8
-}
-
 fn make_hud(
     visible: bool,
+    quick_actions_open: bool,
+    pause_open: bool,
+    hotbar_slot: u8,
     stats: &RuntimeStats,
     player: &PlayerController,
     world: &InteractiveWorld,
@@ -759,9 +852,28 @@ fn make_hud(
     cpu_mhz: i32,
 ) -> PlatformResult<HudText> {
     let mut text = HudText::new();
+    if pause_open {
+        text.push(format_args!("RUSTCRAFT PSP 152"))?;
+        text.push(format_args!("PAUSED"))?;
+        text.push(format_args!("START OR CIRCLE RESUME"))?;
+        text.push(format_args!("HOLD START TO EXIT"))?;
+        text.push(format_args!("HOME SYSTEM EXIT"))?;
+        return Ok(text);
+    }
+    if quick_actions_open {
+        text.push(format_args!("RUSTCRAFT PSP 152"))?;
+        text.push(format_args!("QUICK ACTIONS"))?;
+        text.push(format_args!(
+            "DEBUG INFO {}",
+            if visible { "ON" } else { "OFF" }
+        ))?;
+        text.push(format_args!("CROSS TOGGLE DEBUG INFO"))?;
+        text.push(format_args!("CIRCLE OR SELECT BACK"))?;
+        return Ok(text);
+    }
     if !visible {
         text.push(format_args!("RUSTCRAFT PSP 152"))?;
-        text.push(format_args!("SELECT DIAG START EXIT"))?;
+        text.push(format_args!("SELECT QUICK START PAUSE"))?;
         return Ok(text);
     }
     text.push(format_args!("RUSTCRAFT PSP 152"))?;
@@ -805,7 +917,11 @@ fn make_hud(
         fixed_tenths(position.y),
         fixed_tenths(position.z)
     ))?;
-    text.push(format_args!("INPUT {}", input_label(input.held)))?;
+    text.push(format_args!(
+        "SLOT {}/9 INPUT {}",
+        hotbar_slot + 1,
+        input_label(input.held)
+    ))?;
     text.push(format_args!("BUILD {}", BUILD_ID))?;
     Ok(text)
 }
@@ -813,29 +929,37 @@ fn make_hud(
 fn default_hud() -> PlatformResult<HudText> {
     let mut text = HudText::new();
     text.push(format_args!("RUSTCRAFT PSP 152"))?;
-    text.push(format_args!("SELECT DIAG START EXIT"))?;
+    text.push(format_args!("SELECT QUICK START PAUSE"))?;
     Ok(text)
 }
 
 fn input_label(buttons: Buttons) -> &'static str {
     if buttons.contains(Buttons::CROSS) {
-        "JUMP"
-    } else if buttons.contains(Buttons::L_TRIGGER) {
-        "BREAK"
-    } else if buttons.contains(Buttons::R_TRIGGER) {
-        "PLACE"
-    } else if buttons.contains(Buttons::UP) {
-        "FORWARD"
-    } else if buttons.contains(Buttons::DOWN) {
-        "BACK"
-    } else if buttons.contains(Buttons::LEFT) {
-        "LEFT"
-    } else if buttons.contains(Buttons::RIGHT) {
-        "RIGHT"
+        "ATTACK"
     } else if buttons.contains(Buttons::CIRCLE) {
-        "TURN L"
+        "USE"
+    } else if buttons.contains(Buttons::TRIANGLE) {
+        "JUMP"
     } else if buttons.contains(Buttons::SQUARE) {
-        "TURN R"
+        "SNEAK"
+    } else if buttons.contains(Buttons::L_TRIGGER | Buttons::R_TRIGGER) {
+        "TRIGGER CHORD"
+    } else if buttons.contains(Buttons::L_TRIGGER) {
+        "LOOK LEFT"
+    } else if buttons.contains(Buttons::R_TRIGGER) {
+        "LOOK RIGHT"
+    } else if buttons.contains(Buttons::UP) {
+        "LOOK UP"
+    } else if buttons.contains(Buttons::DOWN) {
+        "LOOK DOWN"
+    } else if buttons.contains(Buttons::LEFT) {
+        "HOTBAR PREV"
+    } else if buttons.contains(Buttons::RIGHT) {
+        "HOTBAR NEXT"
+    } else if buttons.contains(Buttons::START) {
+        "PAUSE"
+    } else if buttons.contains(Buttons::SELECT) {
+        "QUICK ACTIONS"
     } else {
         "NUB/NONE"
     }
@@ -1401,6 +1525,65 @@ fn mesh_error(_error: ChunkMeshError) -> PlatformError {
 fn collision_error(_error: CollisionQueryError) -> PlatformError {
     invalid_error(Operation::Input)
 }
+fn enqueue_gameplay_button_changes<const CAPACITY: usize>(
+    stream: &mut ActionStream<CAPACITY>,
+    previous: &mut [bool; 4],
+    current: [bool; 4],
+    current_tick: u64,
+) -> PlatformResult<()> {
+    let changes = previous
+        .iter()
+        .zip(current)
+        .filter(|(before, after)| **before != *after)
+        .count();
+    if changes > stream.capacity().saturating_sub(stream.len()) {
+        return Err(core_action_error(ActionStreamError::Full));
+    }
+
+    for (index, (before, after)) in previous.iter_mut().zip(current).enumerate() {
+        if *before == after {
+            continue;
+        }
+        let button = match index {
+            0 => SemanticButton::Jump,
+            1 => SemanticButton::Sneak,
+            2 => SemanticButton::Attack,
+            3 => SemanticButton::Use,
+            _ => return Err(invalid_error(Operation::Input)),
+        };
+        stream
+            .enqueue_next_tick(
+                current_tick,
+                InputAction::SetButton {
+                    button,
+                    pressed: after,
+                },
+            )
+            .map_err(core_action_error)?;
+        *before = after;
+    }
+    Ok(())
+}
+
+fn core_action_error(error: ActionStreamError) -> PlatformError {
+    let kind = match error {
+        ActionStreamError::Full => rustcraft_platform_api::ErrorKind::BudgetExceeded,
+        ActionStreamError::TickOverflow => rustcraft_platform_api::ErrorKind::Overflow,
+        ActionStreamError::InvalidTick
+        | ActionStreamError::TickOrder
+        | ActionStreamError::SequenceExhausted => rustcraft_platform_api::ErrorKind::InvalidValue,
+    };
+    PlatformError::new(Operation::Input, kind, 0)
+}
+
+fn button_input_error(_error: rustcraft_core::TickButtonInputError) -> PlatformError {
+    PlatformError::new(
+        Operation::Input,
+        rustcraft_platform_api::ErrorKind::BudgetExceeded,
+        0,
+    )
+}
+
 fn player_error(_error: PlayerError) -> PlatformError {
     invalid_error(Operation::Input)
 }

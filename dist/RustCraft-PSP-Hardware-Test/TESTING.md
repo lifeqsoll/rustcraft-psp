@@ -14,22 +14,29 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 
 | Input | Action |
 |---|---|
-| Analog nub or D-pad | Walk forward/back and strafe |
-| Circle / Square | Turn camera left / right |
-| Triangle | Look up |
-| Select + Triangle | Look down |
-| Cross | Jump |
-| L trigger | Break the selected synthetic stone block |
-| R trigger | Place a synthetic stone block on the selected face |
-| Select | Show or hide diagnostics |
-| Hold Start for about one second | Exit to XMB |
+| Analog nub | Move forward/back and strafe; it is reserved for movement during gameplay |
+| L trigger / R trigger | Turn camera left / right; rotation begins after the short chord-recognition window |
+| D-pad Up / Down | Look up / down |
+| D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine slots; the diagnostics line shows the selected slot |
+| Cross | Attack the selected synthetic stone block (one action per press in this test build) |
+| Circle | Use/place a synthetic stone block on the selected face |
+| Square | Sneak input; sneak movement physics are not implemented in this test build |
+| Triangle | Jump |
+| L + R | Request inventory open/close; no inventory is available in this test build |
+| L + R + Triangle | Request dropping one item; no item stack is available in this test build |
+| L + R + Square | Request dropping a stack; no item stack is available in this test build |
+| Select | Open Quick Actions; Cross toggles the debug overlay, Circle or Select closes the menu |
+| Start | Open the pause overlay; Start or Circle resumes |
+| Hold Start for about one second | Exit to XMB; HOME also uses the PSP system exit flow |
 | HOME | Use the PSP system exit flow |
 
 ### PPSSPP on a computer
 
-The default PPSSPP keyboard mapping sends the arrow keys to the D-pad, which moves the player. If you want WASD, open **Settings → Controls → Control Mapping** and bind W/S/A/D to **Analog Stick Up/Down/Left/Right**. Bind other actions there as well, then make sure the PPSSPP window has focus. The game itself only receives PSP buttons and analog-stick input.
+The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a single trigger held longer than that turns the camera, while a recognized L+R chord suppresses camera rotation for the chord cycle.
 
 Block edits exist only for this run and are not saved. Attack/place use press events; this is a hardware exercise, not survival mining or an inventory system.
+
+Short jump, attack, and use presses are retained in order until the next 20 TPS simulation step, even when the controller press and release arrive between ticks. Opening a menu or resuming after PSP sleep discards pending gameplay input so a held menu button cannot trigger a later world action.
 
 ## Expected view and diagnostics
 
@@ -62,7 +69,7 @@ Please record what actually happens; emulator results do not count as PSP result
 
 ## Known limits and issue reports
 
-Only the four preloaded synthetic chunks are present. Terrain generation/streaming, persistence, vanilla block shapes and materials, lighting, fluids, stairs/slabs collision, inventory, survival rules, entities, redstone, dimensions, sound and Minecraft menus are not implemented by this build. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
+Only the four preloaded synthetic chunks are present. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. Sneak physics, sprint, terrain generation/streaming, persistence, vanilla block shapes and materials, lighting, fluids, stairs/slabs collision, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
 
 If it crashes or the picture is corrupt, report the PSP-3000 firmware, the step immediately before the problem, the button/input used, whether it reproduces, and whether the issue happened at a chunk boundary. Include the CSV if it was written and the EBOOT hash. Do not overwrite or delete any Minecraft save data; this test creates no Minecraft world saves.
 

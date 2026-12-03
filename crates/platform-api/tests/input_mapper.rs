@@ -1,0 +1,473 @@
+use rustcraft_platform_api::{
+    Buttons, InputState,
+    input_mapper::{ControllerMapper, ControllerSettings, InputContext, normalize_analog_stick},
+};
+
+fn sample(held: Buttons, pressed: Buttons, analog_x: u8, analog_y: u8) -> InputState {
+    InputState {
+        held,
+        pressed,
+        released: Buttons::NONE,
+        analog_x,
+        analog_y,
+    }
+}
+
+fn press(
+    mapper: &mut ControllerMapper,
+    button: Buttons,
+    now: u64,
+) -> rustcraft_platform_api::input_mapper::MappedControls {
+    mapper.update(sample(button, button, 128, 128), now)
+}
+
+fn release(
+    mapper: &mut ControllerMapper,
+    now: u64,
+) -> rustcraft_platform_api::input_mapper::MappedControls {
+    mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), now)
+}
+
+#[test]
+fn owner_gameplay_layout_maps_buttons_to_the_requested_semantic_actions() {
+    let mut mapper = ControllerMapper::default();
+    let mapped = mapper.update(
+        sample(
+            Buttons::CROSS | Buttons::CIRCLE | Buttons::TRIANGLE | Buttons::SQUARE,
+            Buttons::CROSS | Buttons::CIRCLE | Buttons::TRIANGLE | Buttons::SQUARE,
+            128,
+            128,
+        ),
+        0,
+    );
+    assert!(mapped.attack_held && mapped.attack_pressed);
+    assert!(mapped.use_held && mapped.use_pressed);
+    assert!(mapped.jump_held && mapped.jump_pressed);
+    assert!(mapped.sneak_held);
+    assert_eq!(mapped.look_yaw_per_tick, 0);
+    assert_eq!(mapped.move_forward, 0);
+    assert_eq!(mapped.move_strafe, 0);
+}
+
+#[test]
+fn analog_is_the_only_gameplay_movement_source_and_has_a_radial_deadzone() {
+    assert_eq!(normalize_analog_stick(128, 128, 12, 256), (0, 0));
+    assert_eq!(normalize_analog_stick(136, 136, 12, 256), (0, 0));
+    assert_eq!(normalize_analog_stick(140, 128, 12, 256), (0, 0));
+    let forward = normalize_analog_stick(128, 0, 12, 256);
+    assert_eq!(forward, (127, 0));
+    assert_eq!(normalize_analog_stick(0, 128, 12, 256), (0, 127));
+    assert_eq!(normalize_analog_stick(255, 128, 12, 256), (0, -127));
+    let diagonal = normalize_analog_stick(255, 0, 12, 256);
+    assert!(diagonal.0 > 80 && diagonal.1 < -80);
+    assert!(f32::from(diagonal.0).hypot(f32::from(diagonal.1)) <= 128.0);
+
+    let mut mapper = ControllerMapper::default();
+    let mapped = mapper.update(
+        sample(
+            Buttons::UP | Buttons::RIGHT,
+            Buttons::UP | Buttons::RIGHT,
+            128,
+            128,
+        ),
+        0,
+    );
+    assert_eq!((mapped.move_forward, mapped.move_strafe), (0, 0));
+    assert_eq!(mapped.look_pitch_per_tick, -128);
+    assert!(mapped.hotbar_changed);
+    assert_eq!(mapped.hotbar_slot, 1);
+}
+
+#[test]
+fn camera_horizontal_and_vertical_inputs_apply_together_at_fixed_tick_rates() {
+    let mut mapper = ControllerMapper::default();
+    let left = Buttons::L_TRIGGER | Buttons::UP;
+    let initial = mapper.update(sample(left, left, 128, 128), 0);
+    assert_eq!(initial.look_yaw_per_tick, 0);
+    assert_eq!(initial.look_pitch_per_tick, -128);
+    let before_chord_window = mapper.update(sample(left, Buttons::NONE, 128, 128), 80_000);
+    assert_eq!(before_chord_window.look_yaw_per_tick, 0);
+    assert_eq!(before_chord_window.look_pitch_per_tick, -128);
+    let after_chord_window = mapper.update(sample(left, Buttons::NONE, 128, 128), 80_001);
+    assert_eq!(after_chord_window.look_yaw_per_tick, 128);
+    assert_eq!(after_chord_window.look_pitch_per_tick, -128);
+
+    let mut settings = ControllerSettings::DEFAULT;
+    settings.invert_vertical_look = true;
+    let mut inverted = ControllerMapper::new(settings).unwrap();
+    let mapped = inverted.update(sample(Buttons::DOWN, Buttons::DOWN, 128, 128), 0);
+    assert_eq!(mapped.look_pitch_per_tick, -128);
+}
+
+#[test]
+fn fixed_tick_camera_input_is_independent_of_render_sample_rate() {
+    fn yaw_ticks(render_interval: u64) -> usize {
+        let mut mapper = ControllerMapper::default();
+        let mut yaw_ticks = 0;
+        let mut next_tick = 50_000;
+        let mut time = 0;
+        while time <= 300_100 {
+            let held = Buttons::L_TRIGGER;
+            let pressed = if time == 0 { held } else { Buttons::NONE };
+            let mapped = mapper.update(sample(held, pressed, 128, 128), time);
+            while next_tick <= time {
+                if mapped.look_yaw_per_tick != 0 {
+                    yaw_ticks += 1;
+                }
+                next_tick += 50_000;
+            }
+            time += render_interval;
+        }
+        yaw_ticks
+    }
+
+    assert_eq!(yaw_ticks(16_667), 5);
+    assert_eq!(yaw_ticks(50_000), 5);
+}
+
+#[test]
+fn hotbar_navigation_wraps_all_nine_slots_once_per_press() {
+    let mut mapper = ControllerMapper::default();
+    for expected in 1..=9 {
+        let mapped = press(&mut mapper, Buttons::RIGHT, u64::from(expected) * 100_000);
+        assert!(mapped.hotbar_changed);
+        assert_eq!(mapped.hotbar_slot, expected % 9);
+        release(&mut mapper, u64::from(expected) * 100_000 + 1);
+    }
+    let previous = press(&mut mapper, Buttons::LEFT, 1_000_000);
+    assert_eq!(previous.hotbar_slot, 8);
+}
+
+#[test]
+fn simultaneous_dpad_left_and_right_do_not_change_the_hotbar() {
+    let mut mapper = ControllerMapper::default();
+    let both = mapper.update(
+        sample(
+            Buttons::LEFT | Buttons::RIGHT,
+            Buttons::LEFT | Buttons::RIGHT,
+            128,
+            128,
+        ),
+        0,
+    );
+
+    assert!(!both.hotbar_changed);
+    assert_eq!(both.hotbar_slot, 0);
+}
+
+#[test]
+fn l_then_r_chord_defers_rotation_and_toggles_inventory_only_after_release() {
+    let mut mapper = ControllerMapper::default();
+    let l = press(&mut mapper, Buttons::L_TRIGGER, 0);
+    assert_eq!(l.look_yaw_per_tick, 0);
+    let both = mapper.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            Buttons::R_TRIGGER,
+            128,
+            128,
+        ),
+        79_999,
+    );
+    assert_eq!(both.look_yaw_per_tick, 0);
+    assert!(!both.inventory_toggle);
+
+    let first_release = mapper.update(sample(Buttons::R_TRIGGER, Buttons::NONE, 128, 128), 90_000);
+    assert!(!first_release.inventory_toggle);
+    let last_release = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 100_000);
+    assert!(last_release.inventory_toggle);
+    let quiet = release(&mut mapper, 100_001);
+    assert!(!quiet.inventory_toggle);
+}
+
+#[test]
+fn r_then_l_chord_and_same_sample_chord_use_the_same_window_rule() {
+    let mut mapper = ControllerMapper::default();
+    press(&mut mapper, Buttons::R_TRIGGER, 5);
+    let mapped = mapper.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            Buttons::L_TRIGGER,
+            128,
+            128,
+        ),
+        80_005,
+    );
+    assert_eq!(mapped.look_yaw_per_tick, 0);
+    let done = release(&mut mapper, 90_000);
+    assert!(done.inventory_toggle);
+    let quiet = release(&mut mapper, 90_001);
+    assert!(!quiet.inventory_toggle);
+
+    let mut simultaneous = ControllerMapper::default();
+    let all = Buttons::L_TRIGGER | Buttons::R_TRIGGER;
+    press(&mut simultaneous, all, 0);
+    let done = release(&mut simultaneous, 1);
+    assert!(done.inventory_toggle);
+}
+
+#[test]
+fn chord_release_order_does_not_toggle_until_the_last_trigger_is_released() {
+    let mut l_then_r = ControllerMapper::default();
+    press(&mut l_then_r, Buttons::L_TRIGGER, 0);
+    l_then_r.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            Buttons::R_TRIGGER,
+            128,
+            128,
+        ),
+        10_000,
+    );
+    let still_held = l_then_r.update(sample(Buttons::L_TRIGGER, Buttons::NONE, 128, 128), 20_000);
+    assert!(!still_held.inventory_toggle);
+    let released = release(&mut l_then_r, 30_000);
+    assert!(released.inventory_toggle);
+
+    let mut r_then_l = ControllerMapper::default();
+    press(&mut r_then_l, Buttons::R_TRIGGER, 0);
+    r_then_l.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            Buttons::L_TRIGGER,
+            128,
+            128,
+        ),
+        10_000,
+    );
+    let still_held = r_then_l.update(sample(Buttons::R_TRIGGER, Buttons::NONE, 128, 128), 20_000);
+    assert!(!still_held.inventory_toggle);
+    let released = release(&mut r_then_l, 30_000);
+    assert!(released.inventory_toggle);
+}
+
+#[test]
+fn drop_one_and_drop_stack_chords_take_priority_and_never_repeat() {
+    let mut drop_one = ControllerMapper::default();
+    press(&mut drop_one, Buttons::L_TRIGGER | Buttons::R_TRIGGER, 0);
+    let one = drop_one.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER | Buttons::TRIANGLE,
+            Buttons::TRIANGLE,
+            128,
+            128,
+        ),
+        10_000,
+    );
+    assert!(one.drop_one);
+    assert!(!one.drop_stack);
+    assert!(!one.jump_held);
+    let held = drop_one.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER | Buttons::TRIANGLE,
+            Buttons::NONE,
+            128,
+            128,
+        ),
+        20_000,
+    );
+    assert!(!held.drop_one && !held.inventory_toggle);
+    release(&mut drop_one, 30_000);
+    let after = release(&mut drop_one, 30_001);
+    assert!(!after.inventory_toggle);
+
+    let mut drop_stack = ControllerMapper::default();
+    press(&mut drop_stack, Buttons::L_TRIGGER | Buttons::R_TRIGGER, 0);
+    let stack = drop_stack.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER | Buttons::SQUARE,
+            Buttons::SQUARE,
+            128,
+            128,
+        ),
+        1,
+    );
+    assert!(stack.drop_stack);
+    assert!(!stack.sneak_held);
+    assert!(!stack.drop_one);
+
+    let mut both_drop_buttons = ControllerMapper::default();
+    press(
+        &mut both_drop_buttons,
+        Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+        0,
+    );
+    let priority = both_drop_buttons.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER | Buttons::TRIANGLE | Buttons::SQUARE,
+            Buttons::TRIANGLE | Buttons::SQUARE,
+            128,
+            128,
+        ),
+        1,
+    );
+    assert!(priority.drop_one);
+    assert!(!priority.drop_stack);
+    assert!(!priority.jump_held && !priority.sneak_held);
+}
+
+#[test]
+fn a_previously_held_jump_or_sneak_does_not_become_a_drop_chord() {
+    let mut jump = ControllerMapper::default();
+    press(&mut jump, Buttons::TRIANGLE, 0);
+    let mapped = jump.update(
+        sample(
+            Buttons::TRIANGLE | Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            128,
+            128,
+        ),
+        1,
+    );
+    assert!(!mapped.drop_one);
+    assert!(mapped.jump_held);
+    let toggled = release(&mut jump, 2);
+    assert!(toggled.inventory_toggle);
+
+    let mut sneak = ControllerMapper::default();
+    press(&mut sneak, Buttons::SQUARE, 0);
+    let mapped = sneak.update(
+        sample(
+            Buttons::SQUARE | Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            128,
+            128,
+        ),
+        1,
+    );
+    assert!(!mapped.drop_stack);
+    assert!(mapped.sneak_held);
+}
+
+#[test]
+fn trigger_presses_outside_the_window_do_not_form_a_chord() {
+    let mut mapper = ControllerMapper::default();
+    press(&mut mapper, Buttons::L_TRIGGER, 0);
+    let both = mapper.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER,
+            Buttons::R_TRIGGER,
+            128,
+            128,
+        ),
+        80_001,
+    );
+    assert_eq!(both.look_yaw_per_tick, 0);
+    assert!(!both.inventory_toggle);
+    let lone_l = mapper.update(sample(Buttons::L_TRIGGER, Buttons::NONE, 128, 128), 90_000);
+    assert_eq!(lone_l.look_yaw_per_tick, 128);
+    let not_chord = release(&mut mapper, 100_000);
+    assert!(!not_chord.inventory_toggle);
+}
+
+#[test]
+fn context_switch_blocks_held_gameplay_controls_until_they_are_released() {
+    let mut mapper = ControllerMapper::default();
+    let held = Buttons::CROSS | Buttons::SELECT;
+    mapper.switch_context(InputContext::QuickActions, held);
+    let blocked = mapper.update(sample(held, held, 255, 0), 0);
+    assert!(!blocked.attack_held);
+    assert!(!blocked.menu_confirm);
+    assert_eq!((blocked.move_forward, blocked.move_strafe), (0, 0));
+
+    mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 1);
+    let confirm = mapper.update(sample(Buttons::CROSS, Buttons::CROSS, 128, 128), 2);
+    assert!(confirm.menu_confirm);
+    assert!(!confirm.attack_pressed);
+}
+
+#[test]
+fn pause_and_quick_actions_requests_consume_gameplay_input() {
+    let mut mapper = ControllerMapper::default();
+    let pause = mapper.update(
+        sample(
+            Buttons::START | Buttons::CROSS,
+            Buttons::START | Buttons::CROSS,
+            128,
+            0,
+        ),
+        0,
+    );
+    assert!(pause.pause_requested);
+    assert!(!pause.quick_actions_requested);
+    assert!(!pause.attack_pressed);
+    assert_eq!((pause.move_forward, pause.move_strafe), (0, 0));
+
+    let quick = mapper.update(
+        sample(
+            Buttons::SELECT | Buttons::CROSS,
+            Buttons::SELECT | Buttons::CROSS,
+            128,
+            0,
+        ),
+        1,
+    );
+    assert!(quick.quick_actions_requested);
+    assert!(!quick.attack_pressed);
+}
+
+#[test]
+fn controller_settings_reject_unsafe_values() {
+    let mut settings = ControllerSettings::DEFAULT;
+    settings.radial_deadzone = 49;
+    assert!(ControllerMapper::new(settings).is_err());
+
+    let mut settings = ControllerSettings::DEFAULT;
+    settings.trigger_chord_window_micros = 1;
+    assert!(ControllerMapper::new(settings).is_err());
+}
+
+#[test]
+fn inventory_context_defers_trigger_actions_until_chord_resolution() {
+    let mut mapper = ControllerMapper::default();
+    mapper.switch_context(InputContext::PlayerInventory, Buttons::NONE);
+    let pending = press(&mut mapper, Buttons::L_TRIGGER, 0);
+    assert!(!pending.inventory_pick_stack);
+    let resolved = mapper.update(sample(Buttons::L_TRIGGER, Buttons::NONE, 128, 128), 80_001);
+    assert!(resolved.inventory_pick_stack);
+    let held = mapper.update(sample(Buttons::L_TRIGGER, Buttons::NONE, 128, 128), 90_000);
+    assert!(!held.inventory_pick_stack);
+    let released = release(&mut mapper, 100_000);
+    assert!(!released.inventory_pick_stack);
+
+    let one = press(&mut mapper, Buttons::CROSS, 110_000);
+    assert!(one.inventory_pick_one);
+    assert!(!one.attack_pressed);
+    release(&mut mapper, 110_001);
+    let quick = mapper.update(
+        sample(
+            Buttons::CROSS | Buttons::SQUARE,
+            Buttons::CROSS | Buttons::SQUARE,
+            128,
+            128,
+        ),
+        110_002,
+    );
+    assert!(quick.inventory_quick_transfer);
+    assert!(!quick.inventory_pick_one);
+}
+
+#[test]
+fn inventory_cursor_uses_analog_stick_and_points_right_and_up() {
+    let mut mapper = ControllerMapper::default();
+    mapper.switch_context(InputContext::PlayerInventory, Buttons::NONE);
+    let moved = mapper.update(sample(Buttons::NONE, Buttons::NONE, 255, 0), 0);
+    assert_eq!((moved.cursor_x, moved.cursor_y), (90, -90));
+    assert_eq!((moved.move_forward, moved.move_strafe), (0, 0));
+}
+
+#[test]
+fn suspend_blocks_held_buttons_and_analog_until_release_and_center() {
+    let mut mapper = ControllerMapper::default();
+    mapper.reset_after_suspend();
+    let held = mapper.update(
+        sample(Buttons::TRIANGLE | Buttons::CROSS, Buttons::NONE, 255, 0),
+        0,
+    );
+    assert_eq!((held.move_forward, held.move_strafe), (0, 0));
+    assert!(!held.jump_held && !held.attack_held);
+    let centered = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 1);
+    assert_eq!((centered.move_forward, centered.move_strafe), (0, 0));
+    let released = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 2);
+    assert_eq!(released.move_forward, 127);
+}

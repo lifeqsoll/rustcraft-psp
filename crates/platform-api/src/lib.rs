@@ -9,6 +9,8 @@
 
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
+pub mod input_mapper;
+
 /// Operation being performed when a platform error occurred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
