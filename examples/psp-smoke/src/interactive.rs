@@ -20,6 +20,9 @@ use rustcraft_core::{
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
+    texture_atlas::{
+        TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH,
+    },
     world::{BlockPos, ChunkPos},
 };
 use rustcraft_platform_api::{
@@ -40,7 +43,7 @@ const SAVED_WORLD_MESHES: usize = 18;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 2;
 const RENDERER_VERTICES: usize = 8192;
-const RENDERER_TEXTURE_BYTES: usize = 16 * 16 * 4;
+const RENDERER_TEXTURE_BYTES: usize = TEXTURE_ATLAS_BYTES;
 const COLLISION_SHAPES: usize = 256;
 const METRIC_INTERVAL_MICROS: u64 = 1_000_000;
 const LOG_INTERVAL_MICROS: u64 = 5_000_000;
@@ -48,6 +51,7 @@ const LOG_MAX_BYTES: u64 = 256 * 1024;
 const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
 const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
 const SAVED_REGION_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/r.-1.-1.mca";
+const TEXTURE_ATLAS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
@@ -267,7 +271,13 @@ impl InteractiveWorld {
                 vertices.extend(
                     mesh.vertices()
                         .iter()
-                        .map(|vertex| RenderVertex::new(vertex.uv, vertex.color, vertex.position)),
+                        .map(|vertex| {
+                            RenderVertex::new(
+                                vertex.texture.atlas_uv(vertex.uv),
+                                vertex.color,
+                                vertex.position,
+                            )
+                        }),
                 );
                 let vertex_count = vertices.len();
                 let data = MeshData::new(&vertices, Some(texture), RenderPass::Opaque)?;
@@ -473,11 +483,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut renderer = Box::try_new(HardwareRenderer::new()?).map_err(|_| allocation_error())?;
     let renderer_bytes = size_of::<HardwareRenderer>() as u64;
     let mut texture_pixels = AlignedTexture([0; RENDERER_TEXTURE_BYTES]);
-    make_stone_texture(&mut texture_pixels.0);
+    read_original_atlas(storage, &mut texture_pixels.0)?;
     let texture = renderer.upload_texture(TextureData::new(
-        16,
-        16,
-        16,
+        TEXTURE_ATLAS_WIDTH,
+        TEXTURE_ATLAS_HEIGHT,
+        TEXTURE_ATLAS_WIDTH,
         TextureFormat::Rgba8888,
         &texture_pixels.0,
     )?)?;
@@ -1431,29 +1441,24 @@ fn append_rect(
     }
 }
 
-fn make_stone_texture(pixels: &mut [u8; RENDERER_TEXTURE_BYTES]) {
-    for y in 0..16 {
-        let row = y / 6;
-        let local_y = y % 6;
-        let stagger = if row % 2 == 0 { 0 } else { 4 };
-        for x in 0..16 {
-            let local_x = (x + stagger) % 8;
-            let block = ((x + stagger) / 8 + row * 2) % 4;
-            let base = [104_i16, 117, 128, 140][block];
-            let noise = ((x * 13 + y * 7) % 31) as i16 - 15;
-            let rough = (base + noise).clamp(72, 172) as u8;
-            let shade = if local_y == 0 || local_x == 0 {
-                58_u8
-            } else if local_y == 1 || local_x == 1 {
-                rough.saturating_sub(18)
-            } else {
-                rough
-            };
-            let index = (y * 16 + x) * 4;
-            let tint = if (x * 3 + y * 5) % 23 == 0 { 5 } else { 0 };
-            let channel = shade.saturating_add(tint);
-            pixels[index..index + 4].copy_from_slice(&[channel, channel, channel, 255]);
+fn read_original_atlas(
+    storage: &mut PspStorage,
+    output: &mut [u8; TEXTURE_ATLAS_BYTES],
+) -> PlatformResult<()> {
+    let file = storage.open(TEXTURE_ATLAS_PATH, OpenOptions::READ)?;
+    let result = (|| {
+        let length = storage.seek(file, 0, SeekFrom::End)?;
+        if length != TEXTURE_ATLAS_BYTES as u64 {
+            return Err(invalid_error(Operation::Read));
         }
+        storage.seek(file, 0, SeekFrom::Start)?;
+        read_exact(storage, file, output)
+    })();
+    let close = storage.close(file);
+    match (result, close) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
     }
 }
 

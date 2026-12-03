@@ -46,8 +46,11 @@ sprint physics and oracle-verified timing are still incomplete. See
 The current interactive profile reads a copied Minecraft 1.5.2 `r.-1.-1.mca`
 from `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` and renders four fixed adjacent
 chunks around `(-25,-22)`. The verified view contains 18 populated sections.
-The profile is a saved-world vertical slice; it still uses the synthetic stone
-texture and does not stream, write edits back to Anvil, or load player data.
+It loads a 32-tile atlas prepared locally from the verified 1.5.2 client JAR at
+`ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`; the EBOOT does not bundle the
+atlas. Grass tint is currently a fixed default approximation. The profile is a
+saved-world vertical slice; it does not stream, write edits back to Anvil, or
+load player data.
 `TickClock` controls when movement steps occur. The fixed-tick action queue
 retains short jump and block-action presses until the next simulation step.
 Sneak physics, sprint gesture/physics, historical 1.5.2 movement beyond the

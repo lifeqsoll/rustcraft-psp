@@ -7,10 +7,11 @@ This temporary build exercises RustCraft's chunk storage, renderer, fixed-tick p
 The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 already configured to run homebrew.
 
 1. Copy the complete `RustCraft-PSP-Hardware-Test` folder into `ms0:/PSP/GAME/` without renaming `EBOOT.PBP`.
-2. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` on the Memory Stick.
-3. Copy a 1.5.2 `r.-1.-1.mca` region file there. This build reads chunks `(-25,-22)`, `(-24,-22)`, `(-25,-21)`, and `(-24,-21)` from that region. Keep the original Minecraft save intact; copy the region file into this RustCraft folder.
-4. On the PSP, open **Game → Memory Stick**, select **RustCraft PSP Hardware Test**, and launch it.
-5. The game should remain open until you hold Start for about one second or use the PSP HOME exit flow. The profile cannot start if the region file is missing or malformed.
+2. From a verified local Minecraft 1.5.2 client JAR, run `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The packer checks the JAR SHA-256 and writes only to `.agent-private/staging/texture-atlas/atlas.rgba`.
+3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` on the Memory Stick and copy `atlas.rgba` to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`.
+4. Copy a 1.5.2 `r.-1.-1.mca` region file into the `region/` directory. This build reads chunks `(-25,-22)`, `(-24,-22)`, `(-25,-21)`, and `(-24,-21)`. Keep the original Minecraft save intact; copy its region file into this RustCraft folder.
+5. On the PSP, open **Game → Memory Stick**, select **RustCraft PSP Hardware Test**, and launch it.
+6. The game should remain open until you hold Start for about one second or use the PSP HOME exit flow. The profile cannot start if the atlas or region file is missing, has the wrong size, or is malformed.
 
 ## Controls
 
@@ -51,7 +52,7 @@ Short jump, attack, and use presses are retained in order until the next 20 TPS 
 
 ## Expected view and diagnostics
 
-The current view uses four adjacent saved chunks, with a blue sky and the temporary gray masonry texture. The original Minecraft texture atlas is not connected yet; the same texture is applied to all supported opaque blocks. Water/lava rendering and unsupported block families are still omitted. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts visible and Select toggles it.
+The current view uses four adjacent saved chunks, with a blue sky and face-specific tiles from the local 1.5.2 texture atlas for the supported saved-world block set. The atlas is loaded from the Memory Stick and is not bundled into the EBOOT or repository. Grass uses a fixed plains-like tint until saved biome colors are integrated. Water/lava rendering and unsupported block families are still omitted. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts visible and Select toggles it.
 
 The overlay reports FPS, last frame time, measured simulation TPS, current free user RAM, largest contiguous user-memory block, tracked engine-pool usage and peak, framebuffer eDRAM usage/free space, chunk/section counts, vertices/triangles, player coordinates, YAW, PITCH, CPU clock, active input and build ID. The tracked engine-pool number is a partial lower bound: it includes the fixed renderer object and `ChunkStore` section payload, not every small `alloc` allocation. eDRAM values describe the renderer's framebuffer allocation.
 
@@ -81,7 +82,7 @@ Please record what actually happens; emulator results do not count as PSP result
 
 ## Known limits and issue reports
 
-Only the four preloaded saved chunks are present; this build does not dynamically stream regions or load the saved player record. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Sneak physics, sprint acceleration/cancellation, terrain generation/streaming, persistence, remaining vanilla block shapes and materials, lighting, fluids, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. Stair/slab collision fixtures are host-only; the saved view may contain only the currently verified cube shapes. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
+Only the four preloaded saved chunks are present; this build does not dynamically stream regions or load the saved player record. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Sneak physics, sprint acceleration/cancellation, terrain generation/streaming, persistence, remaining vanilla block shapes and materials, lighting, fluids, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. Stair/slab collision fixtures are host-only; the saved view may contain only the currently verified cube shapes. Grass tint is not biome-compatible, and the slab/stair tile assignments have not yet been compared against the complete mapped Java icon oracle. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
 
 If it crashes or the picture is corrupt, report the PSP-3000 firmware, the step immediately before the problem, the button/input used, whether it reproduces, and whether the issue happened at a chunk boundary. Include the CSV if it was written and the EBOOT hash. Do not overwrite or delete any Minecraft save data; this test creates no Minecraft world saves.
 

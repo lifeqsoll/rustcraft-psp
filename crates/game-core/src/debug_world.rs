@@ -415,7 +415,9 @@ fn world_shape_box(block: BlockPos, shape_box: ShapeBox) -> Result<Aabb, Collisi
 
 fn map_collision_shape_error(error: ChunkMeshError) -> CollisionQueryError {
     match error {
-        ChunkMeshError::UnsupportedBlockState(_) => CollisionQueryError::UnsupportedBlockState,
+        ChunkMeshError::UnsupportedBlockState(_) | ChunkMeshError::UnsupportedBlockTexture(_) => {
+            CollisionQueryError::UnsupportedBlockState
+        }
         ChunkMeshError::StorageError => CollisionQueryError::StorageError,
         ChunkMeshError::ArithmeticOverflow => CollisionQueryError::CoordinateOutOfRange,
         ChunkMeshError::ChunkNotReady | ChunkMeshError::Chunk(ChunkError::ChunkNotResident) => {
@@ -805,6 +807,7 @@ fn append_face(
                 base[2] + corner[2],
             ],
             uv: uvs[corner_index],
+            texture: crate::texture_atlas::TextureTile::Stone,
             color,
         });
     }

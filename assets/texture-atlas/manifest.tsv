@@ -1,0 +1,34 @@
+# tile	name	recipe	arguments
+# This manifest contains filenames and processing rules only; atlas pixels are private.
+0	stone	copy	textures/blocks/stone.png
+1	grass_top_tinted	tint	textures/blocks/grass_top.png	7cbd6b
+2	grass_side_composite	over	textures/blocks/grass_side.png	textures/blocks/grass_side_overlay.png	7cbd6b
+3	dirt	copy	textures/blocks/dirt.png
+4	bedrock	copy	textures/blocks/bedrock.png
+5	sand	copy	textures/blocks/sand.png
+6	gravel	copy	textures/blocks/gravel.png
+7	oreGold	copy	textures/blocks/oreGold.png
+8	oreIron	copy	textures/blocks/oreIron.png
+9	oreCoal	copy	textures/blocks/oreCoal.png
+10	oreLapis	copy	textures/blocks/oreLapis.png
+11	sandstone_top	copy	textures/blocks/sandstone_top.png
+12	sandstone_bottom	copy	textures/blocks/sandstone_bottom.png
+13	sandstone_side	copy	textures/blocks/sandstone_side.png
+14	oreDiamond	copy	textures/blocks/oreDiamond.png
+15	oreRedstone	copy	textures/blocks/oreRedstone.png
+16	clay	copy	textures/blocks/clay.png
+17	stoneMoss	copy	textures/blocks/stoneMoss.png
+18	stonebricksmooth	copy	textures/blocks/stonebricksmooth.png
+19	brick	copy	textures/blocks/brick.png
+20	netherBrick	copy	textures/blocks/netherBrick.png
+21	wood	copy	textures/blocks/wood.png
+22	wood_spruce	copy	textures/blocks/wood_spruce.png
+23	wood_birch	copy	textures/blocks/wood_birch.png
+24	wood_jungle	copy	textures/blocks/wood_jungle.png
+25	quartzblock_top	copy	textures/blocks/quartzblock_top.png
+26	quartzblock_bottom	copy	textures/blocks/quartzblock_bottom.png
+27	quartzblock_side	copy	textures/blocks/quartzblock_side.png
+28	stoneslab_top	copy	textures/blocks/stoneslab_top.png
+29	stoneslab_side	copy	textures/blocks/stoneslab_side.png
+30	stonebricksmooth_cracked	copy	textures/blocks/stonebricksmooth_cracked.png
+31	stonebricksmooth_mossy	copy	textures/blocks/stonebricksmooth_mossy.png

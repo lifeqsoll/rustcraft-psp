@@ -1,5 +1,6 @@
 //! Platform-neutral triangle-list mesh data shared by world fixtures and chunk meshes.
 
+use crate::texture_atlas::TextureTile;
 use crate::world::BlockPos;
 
 /// Platform-neutral vertex for a bounded triangle-list world mesh.
@@ -7,6 +8,7 @@ use crate::world::BlockPos;
 pub struct MeshVertex {
     pub position: [f32; 3],
     pub uv: [f32; 2],
+    pub texture: TextureTile,
     pub color: u32,
 }
 

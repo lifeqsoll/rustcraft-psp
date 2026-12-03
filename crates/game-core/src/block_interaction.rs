@@ -340,7 +340,9 @@ fn intersect_box(
 
 fn map_shape_error(error: ChunkMeshError) -> BlockInteractionError {
     match error {
-        ChunkMeshError::UnsupportedBlockState(_) => BlockInteractionError::UnsupportedBlockState,
+        ChunkMeshError::UnsupportedBlockState(_) | ChunkMeshError::UnsupportedBlockTexture(_) => {
+            BlockInteractionError::UnsupportedBlockState
+        }
         ChunkMeshError::StorageError => BlockInteractionError::StorageError,
         ChunkMeshError::ArithmeticOverflow => BlockInteractionError::ArithmeticOverflow,
         ChunkMeshError::ChunkNotReady => BlockInteractionError::UnloadedChunk,

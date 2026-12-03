@@ -7,6 +7,7 @@ use crate::chunks::{
     BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkMeshToken, ChunkStore,
 };
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
+use crate::texture_atlas::TextureTile;
 use crate::world::{BlockPos, ChunkPos};
 
 /// Safe upper bound for 24 exposed half-cell faces per block in a 2×2×2 shape.
@@ -17,6 +18,7 @@ pub enum ChunkMeshError {
     ChunkNotReady,
     Chunk(ChunkError),
     UnsupportedBlockState(BlockState),
+    UnsupportedBlockTexture(BlockState),
     VertexBudgetTooLarge,
     VertexBudgetExceeded,
     AllocationFailed,
@@ -152,8 +154,11 @@ impl ChunkMesh {
                             append_visible_rectangles(
                                 &mut vertices,
                                 vertex_budget,
-                                block,
-                                origin,
+                                BlockMeshContext {
+                                    block,
+                                    state,
+                                    origin,
+                                },
                                 face,
                                 plane,
                                 visible,
@@ -502,6 +507,13 @@ enum BlockFace {
     South,
 }
 
+#[derive(Clone, Copy)]
+struct BlockMeshContext {
+    block: BlockPos,
+    state: BlockState,
+    origin: BlockPos,
+}
+
 impl BlockFace {
     const ALL: [Self; 6] = [
         Self::West,
@@ -594,8 +606,7 @@ impl BlockFace {
 fn append_visible_rectangles(
     vertices: &mut Vec<MeshVertex>,
     vertex_budget: usize,
-    block: BlockPos,
-    origin: BlockPos,
+    context: BlockMeshContext,
     face: BlockFace,
     plane: u8,
     mut visible: [[bool; 2]; 2],
@@ -623,8 +634,7 @@ fn append_visible_rectangles(
             append_face_rect(
                 vertices,
                 vertex_budget,
-                block,
-                origin,
+                context,
                 face,
                 plane,
                 (u0, u0 + width, v0, v0 + height),
@@ -637,8 +647,7 @@ fn append_visible_rectangles(
 fn append_face_rect(
     vertices: &mut Vec<MeshVertex>,
     vertex_budget: usize,
-    block: BlockPos,
-    origin: BlockPos,
+    context: BlockMeshContext,
     face: BlockFace,
     plane: u8,
     (u0, u1, v0, v1): (usize, usize, usize, usize),
@@ -650,6 +659,8 @@ fn append_face_rect(
     if new_len > vertex_budget {
         return Err(ChunkMeshError::VertexBudgetExceeded);
     }
+    let texture = texture_for_block_face(context.state, face)
+        .ok_or(ChunkMeshError::UnsupportedBlockTexture(context.state))?;
 
     let u0 = u0 as f32 * 0.5;
     let u1 = u1 as f32 * 0.5;
@@ -695,9 +706,9 @@ fn append_face_rect(
         ],
     };
     let base = [
-        (block.x - origin.x) as f32,
-        (block.y - origin.y) as f32,
-        (block.z - origin.z) as f32,
+        (context.block.x - context.origin.x) as f32,
+        (context.block.y - context.origin.y) as f32,
+        (context.block.z - context.origin.z) as f32,
     ];
     let u_extent = u1 - u0;
     let v_extent = v1 - v0;
@@ -716,8 +727,87 @@ fn append_face_rect(
                 base[2] + corner[2],
             ],
             uv: uvs[corner_index],
+            texture,
             color: 0xffff_ffff,
         });
     }
     Ok(())
+}
+
+fn texture_for_block_face(state: BlockState, face: BlockFace) -> Option<TextureTile> {
+    let id = state.legacy_id().raw();
+    let sandstone = || match face {
+        BlockFace::Up => TextureTile::SandstoneTop,
+        BlockFace::Down => TextureTile::SandstoneBottom,
+        _ => TextureTile::SandstoneSide,
+    };
+    let quartz = || match face {
+        BlockFace::Up => TextureTile::QuartzTop,
+        BlockFace::Down => TextureTile::QuartzBottom,
+        _ => TextureTile::QuartzSide,
+    };
+    match id {
+        1 => Some(TextureTile::Stone),
+        2 => Some(match face {
+            BlockFace::Up => TextureTile::GrassTop,
+            BlockFace::Down => TextureTile::Dirt,
+            _ => TextureTile::GrassSide,
+        }),
+        3 => Some(TextureTile::Dirt),
+        7 => Some(TextureTile::Bedrock),
+        12 => Some(TextureTile::Sand),
+        13 => Some(TextureTile::Gravel),
+        14 => Some(TextureTile::GoldOre),
+        15 => Some(TextureTile::IronOre),
+        16 => Some(TextureTile::CoalOre),
+        21 => Some(TextureTile::LapisOre),
+        24 | 128 => Some(sandstone()),
+        43 | 44 => slab_texture(state, face),
+        56 => Some(TextureTile::DiamondOre),
+        73 => Some(TextureTile::RedstoneOre),
+        82 => Some(TextureTile::Clay),
+        53 => Some(TextureTile::OakPlanks),
+        67 => Some(TextureTile::Cobblestone),
+        108 => Some(TextureTile::Brick),
+        109 => Some(TextureTile::StoneBrick),
+        114 => Some(TextureTile::NetherBrick),
+        134 => Some(TextureTile::SprucePlanks),
+        135 => Some(TextureTile::BirchPlanks),
+        136 => Some(TextureTile::JunglePlanks),
+        156 => Some(quartz()),
+        _ => None,
+    }
+}
+
+fn slab_texture(state: BlockState, face: BlockFace) -> Option<TextureTile> {
+    let id = state.legacy_id().raw();
+    let metadata = state.metadata();
+    if id == 43 && metadata > 7 {
+        return None;
+    }
+    match metadata & 7 {
+        0 if id == 44 && !matches!(face, BlockFace::Up | BlockFace::Down) => {
+            Some(TextureTile::StoneSlabSide)
+        }
+        0 if id == 44 && matches!(face, BlockFace::Up | BlockFace::Down) => {
+            Some(TextureTile::StoneSlabTop)
+        }
+        0 => Some(TextureTile::Stone),
+        1 => Some(match face {
+            BlockFace::Up => TextureTile::SandstoneTop,
+            BlockFace::Down => TextureTile::SandstoneBottom,
+            _ => TextureTile::SandstoneSide,
+        }),
+        2 => Some(TextureTile::OakPlanks),
+        3 => Some(TextureTile::Cobblestone),
+        4 => Some(TextureTile::Brick),
+        5 => Some(TextureTile::StoneBrick),
+        6 => Some(TextureTile::NetherBrick),
+        7 => Some(match face {
+            BlockFace::Up => TextureTile::QuartzTop,
+            BlockFace::Down => TextureTile::QuartzBottom,
+            _ => TextureTile::QuartzSide,
+        }),
+        _ => None,
+    }
 }
