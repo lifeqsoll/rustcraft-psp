@@ -58,6 +58,102 @@ impl Aabb {
     pub const fn max(self) -> DVec3 {
         self.max
     }
+
+    fn translated(self, displacement: DVec3) -> Result<Self, AabbError> {
+        Self::new(
+            DVec3::new(
+                self.min.x + displacement.x,
+                self.min.y + displacement.y,
+                self.min.z + displacement.z,
+            ),
+            DVec3::new(
+                self.max.x + displacement.x,
+                self.max.y + displacement.y,
+                self.max.z + displacement.z,
+            ),
+        )
+    }
+}
+
+/// Result of resolving one requested AABB movement against nearby collision boxes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AabbMotion {
+    pub bounds: Aabb,
+    pub displacement: DVec3,
+    pub collided_x: bool,
+    pub collided_y: bool,
+    pub collided_z: bool,
+    /// True only when downward movement was clipped by a collision box.
+    pub on_ground: bool,
+}
+
+/// Clips an AABB movement against caller-supplied collision boxes in Y, X, Z order.
+///
+/// The input boxes must cover every obstacle touched by the swept player bounds;
+/// this routine deliberately does not query a world or allocate. Callers should
+/// provide a bounded broadphase set of unit/block shapes for the current step.
+pub fn clip_aabb_movement(
+    bounds: Aabb,
+    obstacles: &[Aabb],
+    requested: DVec3,
+) -> Result<AabbMotion, AabbError> {
+    if !requested.is_finite() {
+        return Err(AabbError::NonFinite);
+    }
+
+    let mut moved = bounds;
+    let mut dy = requested.y;
+    for obstacle in obstacles {
+        if overlaps(moved.min.x, moved.max.x, obstacle.min.x, obstacle.max.x)
+            && overlaps(moved.min.z, moved.max.z, obstacle.min.z, obstacle.max.z)
+        {
+            dy = clip_axis(moved.min.y, moved.max.y, obstacle.min.y, obstacle.max.y, dy);
+        }
+    }
+    moved = moved.translated(DVec3::new(0.0, dy, 0.0))?;
+
+    let mut dx = requested.x;
+    for obstacle in obstacles {
+        if overlaps(moved.min.y, moved.max.y, obstacle.min.y, obstacle.max.y)
+            && overlaps(moved.min.z, moved.max.z, obstacle.min.z, obstacle.max.z)
+        {
+            dx = clip_axis(moved.min.x, moved.max.x, obstacle.min.x, obstacle.max.x, dx);
+        }
+    }
+    moved = moved.translated(DVec3::new(dx, 0.0, 0.0))?;
+
+    let mut dz = requested.z;
+    for obstacle in obstacles {
+        if overlaps(moved.min.x, moved.max.x, obstacle.min.x, obstacle.max.x)
+            && overlaps(moved.min.y, moved.max.y, obstacle.min.y, obstacle.max.y)
+        {
+            dz = clip_axis(moved.min.z, moved.max.z, obstacle.min.z, obstacle.max.z, dz);
+        }
+    }
+    moved = moved.translated(DVec3::new(0.0, 0.0, dz))?;
+
+    Ok(AabbMotion {
+        bounds: moved,
+        displacement: DVec3::new(dx, dy, dz),
+        collided_x: dx != requested.x,
+        collided_y: dy != requested.y,
+        collided_z: dz != requested.z,
+        on_ground: requested.y < 0.0 && dy != requested.y,
+    })
+}
+
+fn overlaps(min: f64, max: f64, other_min: f64, other_max: f64) -> bool {
+    max > other_min && min < other_max
+}
+
+fn clip_axis(min: f64, max: f64, obstacle_min: f64, obstacle_max: f64, amount: f64) -> f64 {
+    if amount > 0.0 && max <= obstacle_min {
+        amount.min(obstacle_min - max)
+    } else if amount < 0.0 && min >= obstacle_max {
+        amount.max(obstacle_max - min)
+    } else {
+        amount
+    }
 }
 
 /// Ray/AABB operation errors.

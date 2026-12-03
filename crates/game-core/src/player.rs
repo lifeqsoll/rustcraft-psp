@@ -4,7 +4,7 @@
 //! Minecraft 1.5.2 physics. Gravity, collision, jump, sprint, sneak, and vanilla
 //! movement parity are intentionally not claimed by this controller.
 
-use crate::math::DVec3;
+use crate::math::{Aabb, AabbMotion, DVec3, clip_aabb_movement};
 use crate::world::BlockPos;
 
 pub const ANGLE_UNITS_PER_DEGREE: i32 = 256;
@@ -14,6 +14,9 @@ pub const PLAYER_STICK_DEADZONE: u8 = 12;
 
 const FULL_TURN_UNITS: i64 = 360 * 256;
 const RADIANS_PER_ANGLE_UNIT: f64 = core::f64::consts::PI / (180.0 * ANGLE_UNITS_PER_DEGREE as f64);
+const PLAYER_WIDTH: f64 = 0.6000000238418579;
+const PLAYER_HEIGHT: f64 = 1.7999999523162842;
+const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
 
 /// Device-independent movement and look intent applied for one fixed tick.
 ///
@@ -128,8 +131,20 @@ impl PlayerController {
         })
     }
 
-    /// Applies one fixed simulation step. The frontend owns wall-clock pacing.
+    /// Applies one fixed diagnostic step without a world collision query.
     pub fn tick(&mut self, input: PlayerInput) -> Result<(), PlayerError> {
+        self.tick_with_collisions(input, &[]).map(|_| ())
+    }
+
+    /// Applies one horizontal fixed step, clipping its player bounds against nearby shapes.
+    ///
+    /// This bounded collision hook is a foundation for world integration. It does not yet
+    /// apply gravity, jump, sprint, sneak, fluids, or historical 1.5.2 acceleration.
+    pub fn tick_with_collisions(
+        &mut self,
+        input: PlayerInput,
+        collision_shapes: &[Aabb],
+    ) -> Result<AabbMotion, PlayerError> {
         let next_tick = self
             .tick_index
             .checked_add(1)
@@ -152,10 +167,16 @@ impl PlayerController {
         let cos_yaw = libm::cos(yaw);
         let delta_x = (-sin_yaw * forward + cos_yaw * strafe) * PLAYER_STEP_PER_TICK;
         let delta_z = (cos_yaw * forward + sin_yaw * strafe) * PLAYER_STEP_PER_TICK;
+        let collision = clip_aabb_movement(
+            player_bounds(self.position)?,
+            collision_shapes,
+            DVec3::new(delta_x, 0.0, delta_z),
+        )
+        .map_err(|_| PlayerError::PositionOverflow)?;
         let position = DVec3::new(
-            self.position.x + delta_x,
-            self.position.y,
-            self.position.z + delta_z,
+            self.position.x + collision.displacement.x,
+            self.position.y + collision.displacement.y,
+            self.position.z + collision.displacement.z,
         );
         if !finite_vec(position) {
             return Err(PlayerError::PositionOverflow);
@@ -165,7 +186,7 @@ impl PlayerController {
         self.yaw_units = yaw_units;
         self.pitch_units = pitch_units;
         self.tick_index = next_tick;
-        Ok(())
+        Ok(collision)
     }
 
     pub const fn position(&self) -> DVec3 {
@@ -236,6 +257,20 @@ fn axis(value: i8) -> f64 {
 
 fn finite_vec(position: DVec3) -> bool {
     position.x.is_finite() && position.y.is_finite() && position.z.is_finite()
+}
+
+fn player_bounds(position: DVec3) -> Result<Aabb, PlayerError> {
+    let half_width = PLAYER_WIDTH / 2.0;
+    let feet_y = position.y - PLAYER_EYE_HEIGHT;
+    Aabb::new(
+        DVec3::new(position.x - half_width, feet_y, position.z - half_width),
+        DVec3::new(
+            position.x + half_width,
+            feet_y + PLAYER_HEIGHT,
+            position.z + half_width,
+        ),
+    )
+    .map_err(|_| PlayerError::PositionOverflow)
 }
 
 fn render_origin(position: DVec3) -> Result<BlockPos, PlayerError> {
