@@ -4,7 +4,8 @@ This `no_std` user-mode app exercises the A03 PSP platform backend: monotonic
 time, controller sampling, exit and power callback dispatch, Memory Stick
 directory/file operations, seek, device sync, and separate user RAM/VRAM
 queries. It also renders the A04 triangle/cube and submits the B03 synthetic
-world mesh through `PspRenderer`.
+world mesh through `PspRenderer`. A separate B03 frame draws a bounded
+synthetic scene populated in `ChunkStore` and advanced to `Ready`.
 
 The D01 diagnostic replays the first 64 samples of all 12 Java 8 `Random`
 branches for six fixed seeds. It also digests Java arithmetic edge cases and
@@ -24,6 +25,15 @@ non-cube block shapes, lighting, translucency, historical raycast behavior,
 or gameplay. B03 remains incomplete until the full MESH-01 requirements and
 their oracle evidence pass. PPSSPP is desktop-emulator evidence; physical
 PSP-3000 testing remains a separate A05 gate.
+
+The chunk-backed frames use a separate 3×3 pad with a center column that grows
+from one to two blocks, stored and meshed through the bounded resident chunk
+API. Its 40-byte `B03CHN1`
+savedata record includes chunk coordinates, section, lifecycle, block revision,
+occupied-block count, vertex count, and stale status. The pass marker is
+written after the frame is submitted. This proves the current renderer path
+uses chunk storage; the fixture is not a Minecraft world generator or a
+playable world.
 
 `xtask package-psp` adds the required `MEMSIZE=1` metadata after `cargo psp`
 builds the PRX; see [`docs/toolchain.md`](../../docs/toolchain.md).

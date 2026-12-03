@@ -7,8 +7,13 @@ use alloc::vec::Vec;
 
 use crate::{
     blocks::BlockState,
+    chunk_mesh::{ChunkMesh, ChunkMeshError},
+    chunks::{
+        BlockQuery as ResidentBlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore,
+        ChunkStoreConfig, GenerationOutcome,
+    },
     math::{Aabb, DVec3, Ray, RayError, RayFace},
-    world::BlockPos,
+    world::{BlockPos, ChunkPos},
 };
 
 pub use crate::mesh::{DrawMeshCommand, MeshBuildError, MeshVertex, MeshView};
@@ -42,6 +47,175 @@ pub enum DebugWorldError {
     AirPlacement,
     ArithmeticOverflow,
     RevisionOverflow,
+}
+
+/// Errors while constructing the bounded ChunkStore renderer fixture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChunkBackedDebugSceneError {
+    Chunk(ChunkError),
+    Mesh(ChunkMeshError),
+    GenerationQueueEmpty,
+    VertexCountOverflow,
+    BlockCountOverflow,
+    UnexpectedBlockQuery,
+}
+
+impl From<ChunkError> for ChunkBackedDebugSceneError {
+    fn from(error: ChunkError) -> Self {
+        Self::Chunk(error)
+    }
+}
+
+impl From<ChunkMeshError> for ChunkBackedDebugSceneError {
+    fn from(error: ChunkMeshError) -> Self {
+        Self::Mesh(error)
+    }
+}
+
+/// Compact host/PSP diagnostic data proving which resident chunk produced a mesh.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkBackedSceneRecord {
+    pub chunk_position: ChunkPos,
+    pub section_y: u8,
+    pub lifecycle: ChunkLifecycle,
+    pub block_revision: u64,
+    pub occupied_blocks: u16,
+    pub vertex_count: u32,
+    pub mesh_stale: bool,
+}
+
+impl ChunkBackedSceneRecord {
+    pub const ENCODED_LEN: usize = 40;
+
+    /// Encodes a versioned little-endian renderer diagnostic record.
+    pub fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let mut bytes = [0; Self::ENCODED_LEN];
+        bytes[..8].copy_from_slice(b"B03CHN1\0");
+        bytes[8..12].copy_from_slice(&self.chunk_position.x.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.chunk_position.z.to_le_bytes());
+        bytes[16] = self.section_y;
+        bytes[17] = match self.lifecycle {
+            ChunkLifecycle::Requested => 0,
+            ChunkLifecycle::Generating => 1,
+            ChunkLifecycle::AwaitingPopulation => 2,
+            ChunkLifecycle::Lighting => 3,
+            ChunkLifecycle::MeshPending => 4,
+            ChunkLifecycle::Ready => 5,
+            ChunkLifecycle::EvictPending => 6,
+            ChunkLifecycle::Saving => 7,
+            ChunkLifecycle::Failed => 8,
+        };
+        bytes[18..20].copy_from_slice(&self.occupied_blocks.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.vertex_count.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.block_revision.to_le_bytes());
+        bytes[32] = u8::from(self.mesh_stale);
+        bytes
+    }
+}
+
+/// Small synthetic renderer fixture stored and meshed through the real ChunkStore.
+///
+/// This is diagnostic geometry, not Minecraft terrain generation or a release world.
+pub struct ChunkBackedDebugScene {
+    chunks: ChunkStore,
+    chunk: ChunkHandle,
+    mesh: ChunkMesh,
+    occupied_blocks: u16,
+}
+
+impl ChunkBackedDebugScene {
+    const VERTEX_BUDGET: usize = 640;
+    const OCCUPIED_BLOCKS: u16 = 10;
+
+    pub fn build() -> Result<Self, ChunkBackedDebugSceneError> {
+        let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1))?;
+        let chunk = chunks.request_chunk(ChunkPos::new(0, 0))?;
+
+        // A 3×3 pad and one raised center block make a compact, inspectable mesh.
+        for z in 6..9 {
+            for x in 6..9 {
+                chunks.set_block(BlockPos::new(x, 0, z), SYNTHETIC_STONE)?;
+            }
+        }
+        chunks.set_block(BlockPos::new(7, 1, 7), SYNTHETIC_STONE)?;
+
+        chunks.enqueue_generation(chunk)?;
+        let job = chunks
+            .take_generation_job()
+            .ok_or(ChunkBackedDebugSceneError::GenerationQueueEmpty)?;
+        chunks.finish_generation_job(job, GenerationOutcome::Succeeded)?;
+        for state in [
+            ChunkLifecycle::Lighting,
+            ChunkLifecycle::MeshPending,
+            ChunkLifecycle::Ready,
+        ] {
+            chunks.advance_lifecycle(chunk, state)?;
+        }
+
+        let mesh = ChunkMesh::build(&chunks, chunk, 0, Self::VERTEX_BUDGET)?;
+        Ok(Self {
+            chunks,
+            chunk,
+            mesh,
+            occupied_blocks: Self::OCCUPIED_BLOCKS,
+        })
+    }
+
+    pub const fn mesh(&self) -> &ChunkMesh {
+        &self.mesh
+    }
+
+    /// Edits resident fixture data and reports whether the current section mesh became stale.
+    pub fn set_block(
+        &mut self,
+        position: BlockPos,
+        state: BlockState,
+    ) -> Result<bool, ChunkBackedDebugSceneError> {
+        let previous = match self.chunks.resident_block(self.chunk, position)? {
+            ResidentBlockQuery::Loaded(state) => state,
+            _ => return Err(ChunkBackedDebugSceneError::UnexpectedBlockQuery),
+        };
+        let was_occupied = previous != SYNTHETIC_AIR;
+        let is_occupied = state != SYNTHETIC_AIR;
+        let next_count = match (was_occupied, is_occupied) {
+            (false, true) => self
+                .occupied_blocks
+                .checked_add(1)
+                .ok_or(ChunkBackedDebugSceneError::BlockCountOverflow)?,
+            (true, false) => self
+                .occupied_blocks
+                .checked_sub(1)
+                .ok_or(ChunkBackedDebugSceneError::UnexpectedBlockQuery)?,
+            _ => self.occupied_blocks,
+        };
+        self.chunks.set_block(position, state)?;
+        self.occupied_blocks = next_count;
+        Ok(self.mesh.is_stale(&self.chunks))
+    }
+
+    /// Rebuilds only when the source chunk or a mesh-relevant neighbor changed.
+    pub fn refresh_mesh_if_stale(&mut self) -> Result<bool, ChunkBackedDebugSceneError> {
+        if !self.mesh.is_stale(&self.chunks) {
+            return Ok(false);
+        }
+        let mesh = ChunkMesh::build(&self.chunks, self.chunk, 0, Self::VERTEX_BUDGET)?;
+        self.mesh = mesh;
+        Ok(true)
+    }
+
+    pub fn record(&self) -> Result<ChunkBackedSceneRecord, ChunkBackedDebugSceneError> {
+        let vertex_count = u32::try_from(self.mesh.vertices().len())
+            .map_err(|_| ChunkBackedDebugSceneError::VertexCountOverflow)?;
+        Ok(ChunkBackedSceneRecord {
+            chunk_position: self.chunks.position(self.chunk)?,
+            section_y: self.mesh.section_y(),
+            lifecycle: self.chunks.lifecycle(self.chunk)?,
+            block_revision: self.chunks.revision(self.chunk)?,
+            occupied_blocks: self.occupied_blocks,
+            vertex_count,
+            mesh_stale: self.mesh.is_stale(&self.chunks),
+        })
+    }
 }
 
 /// Fixed-size 8×4×8 fixture with a synthetic flat opaque floor.

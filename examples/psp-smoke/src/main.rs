@@ -7,8 +7,8 @@ use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, SemanticButton, TICK_DURATION_MICROS, TickClock,
     TickClockError, TickProgress,
     debug_world::{
-        MeshBuildError, SYNTHETIC_STONE, SyntheticFlatWorld, WorldMesh, break_block,
-        place_adjacent, select_block,
+        ChunkBackedDebugScene, MeshBuildError, SYNTHETIC_STONE, SyntheticFlatWorld, WorldMesh,
+        break_block, place_adjacent, select_block,
     },
     java_compat::{d01_random_replay_digest, d01_semantics_replay_digest},
     math::{DVec3, Ray, RayError},
@@ -32,6 +32,7 @@ const PROBE: &[u8] = b"RustCraft PSP A04 platform probe\n";
 const PASS_MARKER: &[u8] = b"A04_DIAGNOSTIC_PASS\n";
 const B03_PASS_MARKER: &[u8] = b"B03_DIAGNOSTIC_PASS\n";
 const D01_PASS_MARKER: &[u8] = b"D01_DIAGNOSTIC_PASS\n";
+const B03_CHUNK_SCENE_PASS_MARKER: &[u8] = b"B03_CHUNK_SCENE_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
 const D01_RANDOM_EXPECTED: u64 = 0x18f3_b04f_5852_141b;
@@ -92,7 +93,7 @@ fn run_diagnostic() -> PlatformResult<()> {
     let mut input = InputTracker::new(PspInput::initialize()?);
     let mut lifecycle = PspLifecycle::register()?;
 
-    let mut renderer = PspRenderer::<3, B03_VERTEX_BUDGET, 1, 1024>::new()?;
+    let mut renderer = PspRenderer::<4, B03_VERTEX_BUDGET, 1, 1024>::new()?;
     let mut diagnostic_pixels = AlignedPixels([0; 16 * 16 * 4]);
     for y in 0..16 {
         for x in 0..16 {
@@ -118,6 +119,10 @@ fn run_diagnostic() -> PlatformResult<()> {
         RenderPass::Opaque,
     )?)?;
     let (world_mesh, b03_record) = prepare_b03_mesh(&mut renderer)?;
+    let mut chunk_scene = ChunkBackedDebugScene::build().map_err(chunk_scene_error)?;
+    let initial_chunk_scene_record = chunk_scene.record().map_err(chunk_scene_error)?;
+    let mut chunk_scene_record = initial_chunk_scene_record;
+    let mut chunk_scene_mesh = upload_chunk_scene(&mut renderer, &chunk_scene)?;
 
     let mut audio = PspAudio::new()?;
     let mut tone = [0_i16; AUDIO_TEST_FRAMES * 2];
@@ -388,7 +393,82 @@ fn run_diagnostic() -> PlatformResult<()> {
             b03_record.broken.y,
             b03_record.broken.z,
         );
+        let chunk_scene_transform = Matrix4::translation(-8.0, 0.0, -8.0)?;
+        renderer.begin_frame(&debug_camera, rgba(38, 56, 78, 255))?;
+        renderer.draw_mesh(chunk_scene_mesh, &chunk_scene_transform)?;
+        let initial_chunk_scene_frame = renderer.submit_frame()?;
+        let expected_frame = b03_frame
+            .frame_count()
+            .checked_add(1)
+            .ok_or_else(|| PlatformError::new(Operation::Render, ErrorKind::Overflow, 0))?;
+        if initial_chunk_scene_frame.frame_count() != expected_frame
+            || initial_chunk_scene_record.lifecycle
+                != rustcraft_core::chunks::ChunkLifecycle::Ready
+            || initial_chunk_scene_record.mesh_stale
+        {
+            return Err(PlatformError::new(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+                0,
+            ));
+        }
+        psp::dprintln!(
+            "B03_CHUNK_SCENE_INITIAL_PASS chunk=({}, {}) section={} lifecycle=Ready revision={} blocks={} vertices={} stale={} frames={}",
+            initial_chunk_scene_record.chunk_position.x,
+            initial_chunk_scene_record.chunk_position.z,
+            initial_chunk_scene_record.section_y,
+            initial_chunk_scene_record.block_revision,
+            initial_chunk_scene_record.occupied_blocks,
+            initial_chunk_scene_record.vertex_count,
+            initial_chunk_scene_record.mesh_stale,
+            initial_chunk_scene_frame.frame_count(),
+        );
+
+        if !chunk_scene
+            .set_block(BlockPos::new(7, 2, 7), SYNTHETIC_STONE)
+            .map_err(chunk_scene_error)?
+            || !chunk_scene.refresh_mesh_if_stale().map_err(chunk_scene_error)?
+        {
+            return Err(PlatformError::new(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+                0,
+            ));
+        }
+        // submit_frame waits for the GE fence, so the old renderer slot is no longer in use.
+        renderer.release_mesh(chunk_scene_mesh)?;
+        chunk_scene_mesh = upload_chunk_scene(&mut renderer, &chunk_scene)?;
+        chunk_scene_record = chunk_scene.record().map_err(chunk_scene_error)?;
+        renderer.begin_frame(&debug_camera, rgba(38, 56, 78, 255))?;
+        renderer.draw_mesh(chunk_scene_mesh, &chunk_scene_transform)?;
+        let chunk_scene_frame = renderer.submit_frame()?;
+        let expected_frame = initial_chunk_scene_frame
+            .frame_count()
+            .checked_add(1)
+            .ok_or_else(|| PlatformError::new(Operation::Render, ErrorKind::Overflow, 0))?;
+        if chunk_scene_frame.frame_count() != expected_frame
+            || chunk_scene_record.lifecycle != rustcraft_core::chunks::ChunkLifecycle::Ready
+            || chunk_scene_record.block_revision != 11
+            || chunk_scene_record.occupied_blocks != 11
+            || chunk_scene_record.vertex_count != 174
+            || chunk_scene_record.mesh_stale
+        {
+            return Err(PlatformError::new(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+                0,
+            ));
+        }
+        psp::dprintln!(
+            "B03_CHUNK_SCENE_PASS revision={} blocks={} vertices={} stale=false rebuilt_stale_mesh=true old_handle_released_after_fence=true frames={} average_us={:?}",
+            chunk_scene_record.block_revision,
+            chunk_scene_record.occupied_blocks,
+            chunk_scene_record.vertex_count,
+            chunk_scene_frame.frame_count(),
+            chunk_scene_frame.average_frame_micros(),
+        );
         renderer.release_mesh(world_mesh)?;
+        renderer.release_mesh(chunk_scene_mesh)?;
         renderer.release_mesh(cube)?;
         renderer.release_mesh(triangle)?;
         renderer.release_texture(texture)?;
@@ -423,8 +503,10 @@ fn run_diagnostic() -> PlatformResult<()> {
         core_record[28..32].copy_from_slice(&(TICK_DURATION_MICROS as u32).to_le_bytes());
         write_all(&mut storage, file, &core_record)?;
         write_all(&mut storage, file, &b03_record.encode())?;
+        write_all(&mut storage, file, &chunk_scene_record.encode())?;
         write_all(&mut storage, file, &d01_record.encode())?;
         write_all(&mut storage, file, B03_PASS_MARKER)?;
+        write_all(&mut storage, file, B03_CHUNK_SCENE_PASS_MARKER)?;
         write_all(&mut storage, file, D01_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
     });
@@ -556,7 +638,7 @@ impl D01Record {
 }
 
 fn prepare_b03_mesh(
-    renderer: &mut PspRenderer<3, B03_VERTEX_BUDGET, 1, 1024>,
+    renderer: &mut PspRenderer<4, B03_VERTEX_BUDGET, 1, 1024>,
 ) -> PlatformResult<(rustcraft_platform_api::MeshHandle, B03Record)> {
     let mut world = SyntheticFlatWorld::new();
     let selected = BlockPos::new(0, 1, 0);
@@ -634,6 +716,45 @@ fn prepare_b03_mesh(
         broken,
     };
     Ok((mesh, record))
+}
+
+fn upload_chunk_scene(
+    renderer: &mut PspRenderer<4, B03_VERTEX_BUDGET, 1, 1024>,
+    scene: &ChunkBackedDebugScene,
+) -> PlatformResult<rustcraft_platform_api::MeshHandle> {
+    let view = scene.mesh().draw_command().mesh;
+    if view.vertices.len() > B03_VERTEX_BUDGET {
+        return Err(PlatformError::new(
+            Operation::Render,
+            ErrorKind::BudgetExceeded,
+            0,
+        ));
+    }
+    let mut vertices = [RenderVertex::default(); B03_VERTEX_BUDGET];
+    for (destination, source) in vertices.iter_mut().zip(view.vertices) {
+        *destination = RenderVertex::new(source.uv, source.color, source.position);
+    }
+    renderer.upload_mesh(MeshData::new(
+        &vertices[..view.vertices.len()],
+        None,
+        RenderPass::Opaque,
+    )?)
+}
+
+fn chunk_scene_error(error: rustcraft_core::debug_world::ChunkBackedDebugSceneError) -> PlatformError {
+    let (operation, kind) = match error {
+        rustcraft_core::debug_world::ChunkBackedDebugSceneError::Chunk(
+            rustcraft_core::chunks::ChunkError::AllocationFailed,
+        )
+        | rustcraft_core::debug_world::ChunkBackedDebugSceneError::Mesh(
+            rustcraft_core::chunk_mesh::ChunkMeshError::AllocationFailed,
+        ) => (Operation::Memory, ErrorKind::BudgetExceeded),
+        rustcraft_core::debug_world::ChunkBackedDebugSceneError::Mesh(
+            rustcraft_core::chunk_mesh::ChunkMeshError::VertexBudgetExceeded,
+        ) => (Operation::Render, ErrorKind::BudgetExceeded),
+        _ => (Operation::Render, ErrorKind::InvalidValue),
+    };
+    PlatformError::new(operation, kind, 0)
 }
 
 fn drain_core_actions(stream: &mut ActionStream<2>, progress: TickProgress) -> u32 {
