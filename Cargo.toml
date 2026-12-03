@@ -3,6 +3,7 @@ members = [
     "tools/xtask",
     "crates/platform-api",
     "crates/game-core",
+    "crates/save-anvil",
     "crates/desktop-runner",
 ]
 resolver = "2"

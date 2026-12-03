@@ -4,6 +4,8 @@
 
 The repository is being prepared for a clean-room, native Rust implementation targeting PSP-3000. A host-only `xtask` workspace, task-ledger/bootstrap validator, and high-memory PSP packaging step are implemented. The SDK diagnostic EBOOT, B01 scheduler smoke, and B03 synthetic fixture are build/runtime evidence only. No complete Minecraft gameplay subsystem or compatibility claim is implemented.
 
+D02 has started with a portable bounded NBT document codec for the legacy tag families, big-endian values, and Java modified UTF-8 behavior verified against the local 1.5.2 client. Region files, gzip/zlib, chunk schemas, and transactional writes are not implemented; this does not yet provide world save/load.
+
 The supplied final-release client and server reference artifacts, Java runtime, declared libraries/assets, and generated baseline worlds are stored privately. The client and dedicated server each created and saved a seed-1522013 world and exited cleanly; validation covered `level.dat`, Anvil region tables/chunks, and client player data. MCP mapping data were excluded after license review. The selected behavioral-research mapping is OrnitheMC Feather Gen2 1.5.2, CC0-1.0, verified against the original client and server JARs; Rigmarole was checked as a CC0 alternative. Detailed revisions, artifact hashes, and commands are private. The previous NTFS-only filename mapping was removed after exact-name verification on ext4. No original binaries, assets, saves, decompiled source, or private notes belong in public repository history.
 
 ## Current evidence
