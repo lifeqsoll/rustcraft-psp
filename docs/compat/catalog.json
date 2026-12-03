@@ -13677,17 +13677,252 @@
     },
     {
       "behavior_sheet": "docs/compat/features/biomes.md",
-      "entries": [],
+      "entries": [
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:0",
+          "key": "ocean",
+          "kind": "biome",
+          "numeric_id": 0,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:1",
+          "key": "plains",
+          "kind": "biome",
+          "numeric_id": 1,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:10",
+          "key": "frozenocean",
+          "kind": "biome",
+          "numeric_id": 10,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:11",
+          "key": "frozenriver",
+          "kind": "biome",
+          "numeric_id": 11,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:12",
+          "key": "ice_plains",
+          "kind": "biome",
+          "numeric_id": 12,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:13",
+          "key": "ice_mountains",
+          "kind": "biome",
+          "numeric_id": 13,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:14",
+          "key": "mushroomisland",
+          "kind": "biome",
+          "numeric_id": 14,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:15",
+          "key": "mushroomislandshore",
+          "kind": "biome",
+          "numeric_id": 15,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:16",
+          "key": "beach",
+          "kind": "biome",
+          "numeric_id": 16,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:17",
+          "key": "deserthills",
+          "kind": "biome",
+          "numeric_id": 17,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:18",
+          "key": "foresthills",
+          "kind": "biome",
+          "numeric_id": 18,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:19",
+          "key": "taigahills",
+          "kind": "biome",
+          "numeric_id": 19,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:2",
+          "key": "desert",
+          "kind": "biome",
+          "numeric_id": 2,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:20",
+          "key": "extreme_hills_edge",
+          "kind": "biome",
+          "numeric_id": 20,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:21",
+          "key": "jungle",
+          "kind": "biome",
+          "numeric_id": 21,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:22",
+          "key": "junglehills",
+          "kind": "biome",
+          "numeric_id": 22,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:3",
+          "key": "extreme_hills",
+          "kind": "biome",
+          "numeric_id": 3,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:4",
+          "key": "forest",
+          "kind": "biome",
+          "numeric_id": 4,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:5",
+          "key": "taiga",
+          "kind": "biome",
+          "numeric_id": 5,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:6",
+          "key": "swampland",
+          "kind": "biome",
+          "numeric_id": 6,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:7",
+          "key": "river",
+          "kind": "biome",
+          "numeric_id": 7,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:8",
+          "key": "hell",
+          "kind": "biome",
+          "numeric_id": 8,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/biomes.md",
+          "id": "biome:9",
+          "key": "sky",
+          "kind": "biome",
+          "numeric_id": 9,
+          "source_sides": [
+            "server"
+          ]
+        }
+      ],
       "id": "biomes",
       "inventory": {
-        "observation_keys": [],
-        "observed_count": 0,
-        "scope": "not_observed",
-        "source_sides": [],
-        "state": "not_observed"
+        "observation_keys": [
+          "biome_registry"
+        ],
+        "observed_count": 23,
+        "scope": "partial",
+        "source_sides": [
+          "server"
+        ],
+        "state": "observed"
       },
       "required": true,
-      "status": "NOT_STARTED",
+      "status": "INVENTORIED",
       "unresolved_questions": [
         "Enumerate biome IDs, climate, terrain, surface rules, mobs, decoration, and generation interactions."
       ]

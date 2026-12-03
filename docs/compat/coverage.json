@@ -13181,6 +13181,213 @@
       "tests": []
     },
     {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:0",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:1",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:10",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:11",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:12",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:13",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:14",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:15",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:16",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:17",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:18",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:19",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:2",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:20",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:21",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:22",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:3",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:4",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:5",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:6",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:7",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:8",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/biomes.md",
+      "id": "biome:9",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
       "behavior_sheet": "docs/compat/features/packets.md",
       "id": "packet:0",
       "oracle_evidence": [
@@ -14103,8 +14310,10 @@
     {
       "behavior_sheet": "docs/compat/features/biomes.md",
       "id": "biomes",
-      "oracle_evidence": [],
-      "status": "NOT_STARTED",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
       "tests": []
     },
     {

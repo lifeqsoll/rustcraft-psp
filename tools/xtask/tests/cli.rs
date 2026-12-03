@@ -234,7 +234,7 @@ fn export_classification() -> Value {
         ("statistics", vec![]),
         ("achievements", vec![]),
         ("game_rules", vec![]),
-        ("biomes", vec![]),
+        ("biomes", vec!["biome_registry"]),
         ("world_types", vec![]),
         ("structures", vec![]),
         ("dimensions", vec![]),
@@ -270,6 +270,15 @@ fn export_input() -> Value {
                     "numeric_id": 1,
                     "name": "stone",
                     "source_sides": ["client", "server"]
+                }]
+            },
+            "biome_registry": {
+                "kind": "numeric_key_registry",
+                "source_sides": ["server"],
+                "entries": [{
+                    "numeric_id": 1,
+                    "key": "plains",
+                    "source_sides": ["server"]
                 }]
             }
         }
@@ -413,6 +422,92 @@ fn catalog_export_writes_deterministic_sanitized_inventory() {
     );
     assert!(String::from_utf8_lossy(&complete.stderr)
         .contains("required catalog group block_states status NOT_STARTED is not PASS"));
+}
+
+#[test]
+fn catalog_export_includes_server_side_biome_registry_with_source_evidence() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+    let input = repo.join("input.json");
+    let classification = repo.join("classification.json");
+    fs::write(&input, serde_json::to_vec(&export_input()).unwrap()).unwrap();
+    fs::write(
+        &classification,
+        serde_json::to_vec(&export_classification()).unwrap(),
+    )
+    .unwrap();
+    let catalog_path = repo.join("catalog.json");
+    let coverage_path = repo.join("coverage.json");
+
+    let output = run_catalog_export(repo, &input, &classification, &catalog_path, &coverage_path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let catalog: Value = serde_json::from_slice(&fs::read(catalog_path).unwrap()).unwrap();
+    let coverage: Value = serde_json::from_slice(&fs::read(coverage_path).unwrap()).unwrap();
+    let biomes = catalog["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["id"] == "biomes")
+        .unwrap();
+    assert_eq!(biomes["status"], "INVENTORIED");
+    assert_eq!(biomes["inventory"]["scope"], "partial");
+    assert_eq!(biomes["inventory"]["source_sides"], json!(["server"]));
+    assert_eq!(biomes["entries"][0]["id"], "biome:1");
+    assert_eq!(biomes["entries"][0]["key"], "plains");
+    assert_eq!(biomes["entries"][0]["source_sides"], json!(["server"]));
+    let evidence = coverage["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["id"] == "biomes")
+        .unwrap();
+    assert_eq!(
+        evidence["oracle_evidence"],
+        json!(["A07-SERVER-REGISTRY-CENSUS"])
+    );
+    let entry_evidence = coverage["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "biome:1")
+        .unwrap();
+    assert_eq!(
+        entry_evidence["oracle_evidence"],
+        json!(["A07-SERVER-REGISTRY-CENSUS"])
+    );
+}
+
+#[test]
+fn catalog_export_rejects_unsafe_biome_registry_keys() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+    let mut input_value = export_input();
+    input_value["observations"]["biome_registry"]["entries"][0]["key"] = json!("../unsafe");
+    let input = repo.join("input.json");
+    let classification = repo.join("classification.json");
+    fs::write(&input, serde_json::to_vec(&input_value).unwrap()).unwrap();
+    fs::write(
+        &classification,
+        serde_json::to_vec(&export_classification()).unwrap(),
+    )
+    .unwrap();
+    let output = run_catalog_export(
+        repo,
+        &input,
+        &classification,
+        &repo.join("catalog.json"),
+        &repo.join("coverage.json"),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("observation biome_registry entries[0] key is not a safe registry key"));
 }
 
 #[test]

@@ -6,9 +6,35 @@
 
 ## Reference observation
 
-No biome registry or biome behavior was captured.
+The read-only server census captured 23 registry entries at numeric IDs 0–22. The array slot and each entry's numeric ID matched for every row. The client census ran at the main menu and did not load this registry, so client-side parity remains unobserved. These normalized keys are labels made from the captured display names by lowercasing and replacing non-alphanumeric runs with underscores; they are not claimed as internal registry keys.
 
-The local read-only census used the final verified client and server artifacts. Raw captures and internal Java symbols remain under `.agent-private/`. The public catalog contains only allowlisted identifiers and source-side presence.
+The local read-only census used the final verified client and server artifacts. Raw captures and internal Java symbols remain under `.agent-private/`. The public catalog contains only allowlisted numeric IDs, normalized labels, and source-side presence. All rows remain inventory-only; no generation or gameplay behavior has been tested.
+
+| ID | Catalog key |
+| ---: | --- |
+| 0 | `ocean` |
+| 1 | `plains` |
+| 2 | `desert` |
+| 3 | `extreme_hills` |
+| 4 | `forest` |
+| 5 | `taiga` |
+| 6 | `swampland` |
+| 7 | `river` |
+| 8 | `hell` |
+| 9 | `sky` |
+| 10 | `frozenocean` |
+| 11 | `frozenriver` |
+| 12 | `ice_plains` |
+| 13 | `ice_mountains` |
+| 14 | `mushroomisland` |
+| 15 | `mushroomislandshore` |
+| 16 | `beach` |
+| 17 | `deserthills` |
+| 18 | `foresthills` |
+| 19 | `taigahills` |
+| 20 | `extreme_hills_edge` |
+| 21 | `jungle` |
+| 22 | `junglehills` |
 
 ## Inputs and preconditions
 

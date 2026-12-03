@@ -135,6 +135,13 @@ const OBSERVATIONS: &[ObservationSpec] = &[
         id_prefix: "entity_metadata_type",
         entry_kind: "entity_metadata_type",
     },
+    ObservationSpec {
+        key: "biome_registry",
+        group: "biomes",
+        kind: ObservationKind::NumericKeyed,
+        id_prefix: "biome",
+        entry_kind: "biome",
+    },
 ];
 
 struct Source {
@@ -225,7 +232,7 @@ pub fn export_catalog(
             "not_observed"
         } else if has_count_only {
             "count_only"
-        } else if group.id == "ui" || group.id == "entities" {
+        } else if group.id == "ui" || group.id == "entities" || group.id == "biomes" {
             "partial"
         } else {
             "enumerated"
