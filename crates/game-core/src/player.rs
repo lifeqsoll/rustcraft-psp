@@ -3,8 +3,8 @@
 //! The step distance and free-motion default are diagnostic, not Minecraft 1.5.2
 //! physics. An optional AABB clipping path handles supplied shapes only; gravity,
 //! jump, sprint, sneak, horizontal acceleration, and full vanilla movement parity
-//! remain unimplemented. The vertical-only path is checked against a private 1.5.2
-//! falling fixture.
+//! remain unimplemented. Normal stone-floor walking, air movement, and a controlled
+//! fall are checked against private 1.5.2 reference runs.
 
 use crate::math::{Aabb, AabbMotion, DVec3, clip_aabb_movement};
 use crate::world::BlockPos;
@@ -19,6 +19,12 @@ const RADIANS_PER_ANGLE_UNIT: f64 = core::f64::consts::PI / (180.0 * ANGLE_UNITS
 const PLAYER_WIDTH: f64 = 0.6000000238418579;
 const PLAYER_HEIGHT: f64 = 1.7999999523162842;
 const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
+const WALK_SPEED: f32 = 0.1;
+const AIR_SPEED: f32 = 0.02;
+const MOVEMENT_INPUT_DAMPING: f32 = 0.98;
+const AIR_FRICTION: f32 = 0.91;
+const STONE_SLIPPERINESS: f32 = 0.6;
+const GROUND_ACCELERATION_FACTOR: f32 = 0.16277136;
 const GRAVITY_PER_TICK: f64 = 0.08_f32 as f64;
 const AIR_DRAG_PER_TICK: f64 = 0.98_f32 as f64;
 
@@ -117,7 +123,7 @@ impl PlayerSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerController {
     position: DVec3,
-    vertical_velocity: f64,
+    velocity: DVec3,
     on_ground: bool,
     yaw_units: i32,
     pitch_units: i32,
@@ -135,15 +141,24 @@ impl PlayerController {
         vertical_velocity: f64,
         on_ground: bool,
     ) -> Result<Self, PlayerError> {
+        Self::new_with_state(position, DVec3::new(0.0, vertical_velocity, 0.0), on_ground)
+    }
+
+    /// Creates a controller with an exact initial velocity and grounded state.
+    pub fn new_with_state(
+        position: DVec3,
+        velocity: DVec3,
+        on_ground: bool,
+    ) -> Result<Self, PlayerError> {
         if !finite_vec(position) {
             return Err(PlayerError::NonFinitePosition);
         }
-        if !vertical_velocity.is_finite() {
+        if !finite_vec(velocity) {
             return Err(PlayerError::PositionOverflow);
         }
         Ok(Self {
             position,
-            vertical_velocity,
+            velocity,
             on_ground,
             yaw_units: 0,
             pitch_units: 0,
@@ -194,13 +209,12 @@ impl PlayerController {
         Ok(collision)
     }
 
-    /// Applies diagnostic horizontal movement and the verified 1.5.2 vertical fall step.
+    /// Applies normal forward/strafe movement and the verified 1.5.2 vertical step.
     ///
-    /// The vertical sequence moves by the prior velocity, clips against supplied shapes,
-    /// resets velocity after a vertical collision, then applies gravity and drag. Horizontal
-    /// velocity, jumping, sprinting, sneaking, fluids, and block-specific movement are not
-    /// modeled by this method.
-    pub fn tick_with_vertical_physics(
+    /// Horizontal parity currently covers the captured flat stone floor: movement input
+    /// damping, ground acceleration, air speed, and friction. Other block slipperiness,
+    /// yaw parity, jumping, sprinting, sneaking, fluids, and ladders remain unmodeled.
+    pub fn tick_with_movement_physics(
         &mut self,
         input: PlayerInput,
         collision_shapes: &[Aabb],
@@ -213,8 +227,13 @@ impl PlayerController {
             .rem_euclid(FULL_TURN_UNITS) as i32;
         let pitch_units = (self.pitch_units + i32::from(input.pitch_delta))
             .clamp(-PLAYER_PITCH_LIMIT_UNITS, PLAYER_PITCH_LIMIT_UNITS);
-        let mut requested = horizontal_displacement(input, yaw_units);
-        requested.y = self.vertical_velocity;
+        let (acceleration_x, acceleration_z, horizontal_friction) =
+            self.horizontal_acceleration(input, yaw_units);
+        let requested = DVec3::new(
+            self.velocity.x + acceleration_x,
+            self.velocity.y,
+            self.velocity.z + acceleration_z,
+        );
         let collision =
             clip_aabb_movement(player_bounds(self.position)?, collision_shapes, requested)
                 .map_err(|_| PlayerError::PositionOverflow)?;
@@ -227,12 +246,24 @@ impl PlayerController {
             return Err(PlayerError::PositionOverflow);
         }
 
-        let velocity_after_collision = if collision.collided_y {
-            0.0
-        } else {
-            self.vertical_velocity
-        };
-        self.vertical_velocity = (velocity_after_collision - GRAVITY_PER_TICK) * AIR_DRAG_PER_TICK;
+        self.velocity = DVec3::new(
+            if collision.collided_x {
+                0.0
+            } else {
+                requested.x
+            } * f64::from(horizontal_friction),
+            (if collision.collided_y {
+                0.0
+            } else {
+                requested.y
+            } - GRAVITY_PER_TICK)
+                * AIR_DRAG_PER_TICK,
+            if collision.collided_z {
+                0.0
+            } else {
+                requested.z
+            } * f64::from(horizontal_friction),
+        );
         self.on_ground = collision.on_ground;
         self.position = position;
         self.yaw_units = yaw_units;
@@ -245,9 +276,9 @@ impl PlayerController {
         self.position
     }
 
-    /// The current modeled velocity; only its vertical component is simulated so far.
+    /// Current modeled velocity; horizontal parity is scoped to normal flat walking.
     pub const fn velocity(&self) -> DVec3 {
-        DVec3::new(0.0, self.vertical_velocity, 0.0)
+        self.velocity
     }
 
     pub const fn on_ground(&self) -> bool {
@@ -278,15 +309,58 @@ impl PlayerController {
             .map_err(|_| PlayerError::PositionOverflow)
     }
 
-    /// Returns the next swept bounds including the current vertical velocity.
-    pub fn swept_vertical_collision_bounds(&self, input: PlayerInput) -> Result<Aabb, PlayerError> {
+    /// Returns the next swept bounds including current velocity and normal walking input.
+    pub fn swept_movement_collision_bounds(&self, input: PlayerInput) -> Result<Aabb, PlayerError> {
         let yaw_units = (i64::from(self.yaw_units) + i64::from(input.yaw_delta))
             .rem_euclid(FULL_TURN_UNITS) as i32;
-        let mut displacement = horizontal_displacement(input, yaw_units);
-        displacement.y = self.vertical_velocity;
+        let (acceleration_x, acceleration_z, _) = self.horizontal_acceleration(input, yaw_units);
+        let displacement = DVec3::new(
+            self.velocity.x + acceleration_x,
+            self.velocity.y,
+            self.velocity.z + acceleration_z,
+        );
         player_bounds(self.position)?
             .swept(displacement)
             .map_err(|_| PlayerError::PositionOverflow)
+    }
+
+    fn horizontal_acceleration(&self, input: PlayerInput, yaw_units: i32) -> (f64, f64, f32) {
+        let horizontal_friction = if self.on_ground {
+            STONE_SLIPPERINESS * AIR_FRICTION
+        } else {
+            AIR_FRICTION
+        };
+        let base_speed = if self.on_ground {
+            let friction_squared = horizontal_friction * horizontal_friction;
+            let friction_cubed = friction_squared * horizontal_friction;
+            WALK_SPEED * (GROUND_ACCELERATION_FACTOR / friction_cubed)
+        } else {
+            AIR_SPEED
+        };
+        let mut strafe = movement_axis(input.strafe) * MOVEMENT_INPUT_DAMPING;
+        let mut forward = movement_axis(input.forward) * MOVEMENT_INPUT_DAMPING;
+        let magnitude_squared = strafe * strafe + forward * forward;
+        if magnitude_squared < 1.0e-4 {
+            return (0.0, 0.0, horizontal_friction);
+        }
+        let mut magnitude = libm::sqrtf(magnitude_squared);
+        if magnitude < 1.0 {
+            magnitude = 1.0;
+        }
+        let scale = base_speed / magnitude;
+        strafe *= scale;
+        forward *= scale;
+
+        let yaw_radians = yaw_units as f32 * (core::f32::consts::PI / (180.0 * 256.0));
+        let sin_yaw = libm::sinf(yaw_radians);
+        let cos_yaw = libm::cosf(yaw_radians);
+        let acceleration_x = strafe * cos_yaw - forward * sin_yaw;
+        let acceleration_z = forward * cos_yaw + strafe * sin_yaw;
+        (
+            f64::from(acceleration_x),
+            f64::from(acceleration_z),
+            horizontal_friction,
+        )
     }
 
     /// Produces a camera whose nearby coordinates remain small at large positions.
@@ -337,6 +411,10 @@ impl PlayerController {
 
 fn axis(value: i8) -> f64 {
     f64::from(i16::from(value).clamp(-127, 127)) / 127.0
+}
+
+fn movement_axis(value: i8) -> f32 {
+    f32::from(value.clamp(-127, 127)) / 127.0
 }
 
 fn horizontal_displacement(input: PlayerInput, yaw_units: i32) -> DVec3 {

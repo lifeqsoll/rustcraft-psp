@@ -123,7 +123,7 @@ fn vertical_sweep_queries_the_floor_after_gravity_starts() {
 
     for tick in 1..=200 {
         let input = PlayerInput::default();
-        let query = player.swept_vertical_collision_bounds(input).unwrap();
+        let query = player.swept_movement_collision_bounds(input).unwrap();
         let count = scene.collision_shapes_in(query, &mut shapes).unwrap();
         if query.min().y < 1.0 {
             assert!(
@@ -135,7 +135,7 @@ fn vertical_sweep_queries_the_floor_after_gravity_starts() {
             assert!(shapes[..count].iter().any(|shape| shape.max().y == 1.0));
         }
         let motion = player
-            .tick_with_vertical_physics(input, &shapes[..count])
+            .tick_with_movement_physics(input, &shapes[..count])
             .unwrap();
         if first_ground_tick == 0 && motion.on_ground {
             first_ground_tick = tick;

@@ -38,6 +38,7 @@ const B03_CHUNK_SCENE_PASS_MARKER: &[u8] = b"B03_CHUNK_SCENE_PASS\n";
 const B03_PLAYER_PASS_MARKER: &[u8] = b"B03_PLAYER_PASS\n";
 const B03_COLLISION_PASS_MARKER: &[u8] = b"B03_COLLISION_PASS\n";
 const B03_VERTICAL_PASS_MARKER: &[u8] = b"B03_VERTICAL_PASS\n";
+const B03_WALK_PASS_MARKER: &[u8] = b"B03_WALK_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
 const D01_RANDOM_EXPECTED: u64 = 0x18f3_b04f_5852_141b;
@@ -96,8 +97,8 @@ fn run_diagnostic() -> PlatformResult<()> {
         .map_err(core_action_error)?;
     let mut core_actions_processed = 0_u32;
     let mut input = InputTracker::new(PspInput::initialize()?);
-    let mut player = PlayerController::new(DVec3::new(6.5, 2.6200000047683716, 7.5))
-        .map_err(player_error)?;
+    let mut player =
+        PlayerController::new(DVec3::new(6.5, 2.6200000047683716, 7.5)).map_err(player_error)?;
     let mut lifecycle = PspLifecycle::register()?;
 
     let mut renderer = PspRenderer::<4, B03_VERTEX_BUDGET, 1, 1024>::new()?;
@@ -130,6 +131,7 @@ fn run_diagnostic() -> PlatformResult<()> {
     let mut collision_shape_buffer = [Aabb::EMPTY; 8];
     verify_chunk_collision_path(&chunk_scene, &mut collision_shape_buffer)?;
     verify_chunk_vertical_path(&chunk_scene, &mut collision_shape_buffer)?;
+    verify_chunk_walk_path(&chunk_scene, &mut collision_shape_buffer)?;
     let initial_chunk_scene_record = chunk_scene.record().map_err(chunk_scene_error)?;
     let mut chunk_scene_record = initial_chunk_scene_record;
     let mut chunk_scene_mesh = upload_chunk_scene(&mut renderer, &chunk_scene)?;
@@ -324,7 +326,7 @@ fn run_diagnostic() -> PlatformResult<()> {
             for _ in 0..tick_progress.executed_ticks {
                 lifecycle_stage = b"vertical-sweep";
                 let query = player
-                    .swept_vertical_collision_bounds(player_input)
+                    .swept_movement_collision_bounds(player_input)
                     .map_err(player_error)?;
                 lifecycle_stage = b"vertical-query";
                 let shape_count = chunk_scene
@@ -332,7 +334,7 @@ fn run_diagnostic() -> PlatformResult<()> {
                     .map_err(collision_query_error)?;
                 lifecycle_stage = b"vertical-tick";
                 player
-                    .tick_with_vertical_physics(
+                    .tick_with_movement_physics(
                         player_input,
                         &collision_shape_buffer[..shape_count],
                     )
@@ -457,8 +459,7 @@ fn run_diagnostic() -> PlatformResult<()> {
             .checked_add(1)
             .ok_or_else(|| PlatformError::new(Operation::Render, ErrorKind::Overflow, 0))?;
         if initial_chunk_scene_frame.frame_count() != expected_frame
-            || initial_chunk_scene_record.lifecycle
-                != rustcraft_core::chunks::ChunkLifecycle::Ready
+            || initial_chunk_scene_record.lifecycle != rustcraft_core::chunks::ChunkLifecycle::Ready
             || initial_chunk_scene_record.mesh_stale
         {
             return Err(PlatformError::new(
@@ -482,7 +483,9 @@ fn run_diagnostic() -> PlatformResult<()> {
         if !chunk_scene
             .set_block(BlockPos::new(7, 2, 7), SYNTHETIC_STONE)
             .map_err(chunk_scene_error)?
-            || !chunk_scene.refresh_mesh_if_stale().map_err(chunk_scene_error)?
+            || !chunk_scene
+                .refresh_mesh_if_stale()
+                .map_err(chunk_scene_error)?
         {
             return Err(PlatformError::new(
                 Operation::Render,
@@ -583,12 +586,17 @@ fn run_diagnostic() -> PlatformResult<()> {
         write_all(&mut storage, file, &core_record)?;
         write_all(&mut storage, file, &b03_record.encode())?;
         write_all(&mut storage, file, &chunk_scene_record.encode())?;
-        write_all(&mut storage, file, &player.snapshot().map_err(player_error)?.encode())?;
+        write_all(
+            &mut storage,
+            file,
+            &player.snapshot().map_err(player_error)?.encode(),
+        )?;
         write_all(&mut storage, file, &d01_record.encode())?;
         write_all(&mut storage, file, B03_PASS_MARKER)?;
         write_all(&mut storage, file, B03_CHUNK_SCENE_PASS_MARKER)?;
         write_all(&mut storage, file, B03_COLLISION_PASS_MARKER)?;
         write_all(&mut storage, file, B03_VERTICAL_PASS_MARKER)?;
+        write_all(&mut storage, file, B03_WALK_PASS_MARKER)?;
         write_all(&mut storage, file, B03_PLAYER_PASS_MARKER)?;
         write_all(&mut storage, file, D01_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
@@ -873,8 +881,8 @@ fn verify_chunk_collision_path(
     scene: &ChunkBackedDebugScene,
     shape_buffer: &mut [Aabb],
 ) -> PlatformResult<()> {
-    let mut probe = PlayerController::new(DVec3::new(7.5, 2.6200000047683716, 4.5))
-        .map_err(player_error)?;
+    let mut probe =
+        PlayerController::new(DVec3::new(7.5, 2.6200000047683716, 4.5)).map_err(player_error)?;
     let input = PlayerInput::new(127, 0, 0, 0);
     let mut hit_wall = false;
     for _ in 0..30 {
@@ -918,13 +926,13 @@ fn verify_chunk_vertical_path(
     for tick in 1..=20 {
         let input = PlayerInput::default();
         let query = probe
-            .swept_vertical_collision_bounds(input)
+            .swept_movement_collision_bounds(input)
             .map_err(player_error)?;
         let shape_count = scene
             .collision_shapes_in(query, shape_buffer)
             .map_err(collision_query_error)?;
         let motion = probe
-            .tick_with_vertical_physics(input, &shape_buffer[..shape_count])
+            .tick_with_movement_physics(input, &shape_buffer[..shape_count])
             .map_err(player_error)?;
         if first_ground_tick == 0 && motion.on_ground {
             first_ground_tick = tick;
@@ -958,9 +966,65 @@ fn verify_chunk_vertical_path(
     Ok(())
 }
 
-fn collision_query_error(
-    error: rustcraft_core::debug_world::CollisionQueryError,
-) -> PlatformError {
+fn verify_chunk_walk_path(
+    scene: &ChunkBackedDebugScene,
+    shape_buffer: &mut [Aabb],
+) -> PlatformResult<()> {
+    let mut probe = PlayerController::new_with_state(
+        DVec3::new(6.5, 2.6200000047683716, 6.5),
+        DVec3::new(0.0, 0.0, 0.0),
+        true,
+    )
+    .map_err(player_error)?;
+    let input = PlayerInput::new(127, 0, 0, 0);
+    let mut last_motion = None;
+    for _ in 0..5 {
+        let query = probe
+            .swept_movement_collision_bounds(input)
+            .map_err(player_error)?;
+        let shape_count = scene
+            .collision_shapes_in(query, shape_buffer)
+            .map_err(collision_query_error)?;
+        let motion = probe
+            .tick_with_movement_physics(input, &shape_buffer[..shape_count])
+            .map_err(player_error)?;
+        if motion.collided_x || motion.collided_z {
+            return Err(PlatformError::new(
+                Operation::Input,
+                ErrorKind::InvalidValue,
+                0,
+            ));
+        }
+        last_motion = Some(motion);
+    }
+    let motion = last_motion.ok_or(PlatformError::new(
+        Operation::Input,
+        ErrorKind::InvalidValue,
+        0,
+    ))?;
+    if probe.tick_index() != 5
+        || !probe.on_ground()
+        || !motion.collided_y
+        || (probe.position().z - 7.224025213830457).abs() > 1.0e-6
+        || (probe.velocity().z - 0.10950386865395455).abs() > 1.0e-6
+    {
+        return Err(PlatformError::new(
+            Operation::Input,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    psp::dprintln!(
+        "B03_WALK_PASS ticks={} z={:.9} vz={:.9} on_ground={}",
+        probe.tick_index(),
+        probe.position().z,
+        probe.velocity().z,
+        probe.on_ground()
+    );
+    Ok(())
+}
+
+fn collision_query_error(error: rustcraft_core::debug_world::CollisionQueryError) -> PlatformError {
     match error {
         rustcraft_core::debug_world::CollisionQueryError::OutputCapacityExceeded
         | rustcraft_core::debug_world::CollisionQueryError::QueryTooLarge => {
@@ -970,7 +1034,9 @@ fn collision_query_error(
     }
 }
 
-fn chunk_scene_error(error: rustcraft_core::debug_world::ChunkBackedDebugSceneError) -> PlatformError {
+fn chunk_scene_error(
+    error: rustcraft_core::debug_world::ChunkBackedDebugSceneError,
+) -> PlatformError {
     let (operation, kind) = match error {
         rustcraft_core::debug_world::ChunkBackedDebugSceneError::Chunk(
             rustcraft_core::chunks::ChunkError::AllocationFailed,

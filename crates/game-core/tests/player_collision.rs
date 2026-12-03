@@ -115,7 +115,7 @@ fn vertical_player_state_matches_every_tick_of_the_152_fall_fixture() {
             .map(|field| field.parse().unwrap())
             .collect();
         let motion = player
-            .tick_with_vertical_physics(PlayerInput::default(), &floor)
+            .tick_with_movement_physics(PlayerInput::default(), &floor)
             .unwrap();
         let position = player.position();
         let velocity = player.velocity();
@@ -140,5 +140,57 @@ fn vertical_player_state_matches_every_tick_of_the_152_fall_fixture() {
         assert_eq!(motion.on_ground, fields[13] == "true");
         assert_eq!(motion.collided_y, fields[14] == "true");
         assert_eq!(player.on_ground(), fields[13] == "true");
+    }
+}
+
+#[test]
+fn ground_walk_matches_every_tick_of_the_152_oracle_fixture() {
+    let floor: Vec<_> = (0..=5)
+        .map(|z| bounds([0.0, 0.0, f64::from(z)], [1.0, 1.0, f64::from(z + 1)]))
+        .collect();
+    let mut player = PlayerController::new_with_vertical_state(
+        DVec3::new(0.5, 2.6200000047683716, 0.5),
+        0.0,
+        true,
+    )
+    .unwrap();
+
+    for line in include_str!("fixtures/mc152-flat-walk-20ticks.csv")
+        .lines()
+        .skip(1)
+    {
+        let fields: Vec<_> = line.split(',').collect();
+        assert_eq!(fields.len(), 16);
+        let expected: Vec<f64> = fields[1..13]
+            .iter()
+            .map(|field| field.parse().unwrap())
+            .collect();
+        let motion = player
+            .tick_with_movement_physics(PlayerInput::new(127, 0, 0, 0), &floor)
+            .unwrap();
+        let position = player.position();
+        let velocity = player.velocity();
+        let actual = [
+            position.x,
+            position.y,
+            position.z,
+            velocity.x,
+            velocity.y,
+            velocity.z,
+            motion.bounds.min().x,
+            motion.bounds.min().y,
+            motion.bounds.min().z,
+            motion.bounds.max().x,
+            motion.bounds.max().y,
+            motion.bounds.max().z,
+        ];
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            close(actual, expected);
+        }
+        assert_eq!(player.tick_index(), fields[0].parse::<u64>().unwrap());
+        assert_eq!(player.on_ground(), fields[13] == "true");
+        assert_eq!(motion.on_ground, fields[13] == "true");
+        assert_eq!(motion.collided_x || motion.collided_z, fields[14] == "true");
+        assert_eq!(motion.collided_y, fields[15] == "true");
     }
 }
