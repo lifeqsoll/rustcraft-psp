@@ -6,6 +6,12 @@ psp::module!("rustcraft_smoke", 1, 0);
 use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, SemanticButton, TICK_DURATION_MICROS, TickClock,
     TickClockError, TickProgress,
+    debug_world::{
+        MeshBuildError, SYNTHETIC_STONE, SyntheticFlatWorld, WorldMesh, break_block,
+        place_adjacent, select_block,
+    },
+    math::{DVec3, Ray, RayError},
+    world::BlockPos,
 };
 use rustcraft_platform_api::{
     Audio, AudioChannels, Camera, Clock, Diagnostics, DirectoryEntry, ErrorKind, FrameMetrics,
@@ -23,7 +29,10 @@ const FINAL_FILE: &str = "ms0:/PSP/SAVEDATA/RUSTCRAFT_A04/platform-probe.bin";
 const FINAL_NAME: &[u8] = b"platform-probe.bin";
 const PROBE: &[u8] = b"RustCraft PSP A04 platform probe\n";
 const PASS_MARKER: &[u8] = b"A04_DIAGNOSTIC_PASS\n";
+const B03_PASS_MARKER: &[u8] = b"B03_DIAGNOSTIC_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
+const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
+const B03_VERTEX_BUDGET: usize = 640;
 const RUN_WINDOW_MICROS: u64 = 10_000_000;
 const AUDIO_TEST_FRAMES: usize = 2048;
 const AUDIO_TEST_BLOCKS: usize = 11;
@@ -78,7 +87,7 @@ fn run_diagnostic() -> PlatformResult<()> {
     let mut input = InputTracker::new(PspInput::initialize()?);
     let mut lifecycle = PspLifecycle::register()?;
 
-    let mut renderer = PspRenderer::<2, 36, 1, 1024>::new()?;
+    let mut renderer = PspRenderer::<3, B03_VERTEX_BUDGET, 1, 1024>::new()?;
     let mut diagnostic_pixels = AlignedPixels([0; 16 * 16 * 4]);
     for y in 0..16 {
         for x in 0..16 {
@@ -103,6 +112,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         Some(texture),
         RenderPass::Opaque,
     )?)?;
+    let (world_mesh, b03_record) = prepare_b03_mesh(&mut renderer)?;
 
     let mut audio = PspAudio::new()?;
     let mut tone = [0_i16; AUDIO_TEST_FRAMES * 2];
@@ -327,6 +337,53 @@ fn run_diagnostic() -> PlatformResult<()> {
             core_actions_processed,
             tick_clock.backlog_micros()
         );
+        let debug_camera = Camera::new(
+            62.0,
+            480.0 / 272.0,
+            0.1,
+            100.0,
+            [0.0, 8.0, 12.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        )?;
+        let world_transform = Matrix4::translation(-4.0, 0.0, -4.0)?;
+        renderer.begin_frame(&debug_camera, rgba(38, 56, 78, 255))?;
+        renderer.draw_mesh(world_mesh, &world_transform)?;
+        let b03_frame = renderer.submit_frame()?;
+        if frame_metrics
+            .frame_count()
+            .checked_add(1)
+            .is_none_or(|expected| b03_frame.frame_count() != expected)
+        {
+            return Err(PlatformError::new(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+                0,
+            ));
+        }
+        psp::dprintln!(
+            "B03_RENDER_PASS vertices={} frames={} average_us={:?}",
+            b03_record.vertex_count,
+            b03_frame.frame_count(),
+            b03_frame.average_frame_micros()
+        );
+        psp::dprintln!(
+            "B03_WORLD_PASS revision={} initial_vertices={} placed_vertices={} final_vertices={} selected=({},{},{}) placed=({},{},{}) broken=({},{},{}) stale_mesh_rebuilt=true",
+            b03_record.revision,
+            b03_record.initial_vertices,
+            b03_record.placed_vertices,
+            b03_record.vertex_count,
+            b03_record.selected.x,
+            b03_record.selected.y,
+            b03_record.selected.z,
+            b03_record.placed.x,
+            b03_record.placed.y,
+            b03_record.placed.z,
+            b03_record.broken.x,
+            b03_record.broken.y,
+            b03_record.broken.z,
+        );
+        renderer.release_mesh(world_mesh)?;
         renderer.release_mesh(cube)?;
         renderer.release_mesh(triangle)?;
         renderer.release_texture(texture)?;
@@ -360,6 +417,8 @@ fn run_diagnostic() -> PlatformResult<()> {
         core_record[20..28].copy_from_slice(&tick_clock.backlog_micros().to_le_bytes());
         core_record[28..32].copy_from_slice(&(TICK_DURATION_MICROS as u32).to_le_bytes());
         write_all(&mut storage, file, &core_record)?;
+        write_all(&mut storage, file, &b03_record.encode())?;
+        write_all(&mut storage, file, B03_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
     });
     let flush_result = storage.flush(file);
@@ -386,6 +445,143 @@ fn core_action_error(error: ActionStreamError) -> PlatformError {
         | ActionStreamError::SequenceExhausted => ErrorKind::InvalidValue,
     };
     PlatformError::new(Operation::Input, kind, 0)
+}
+
+fn b03_ray_error(_error: RayError) -> PlatformError {
+    PlatformError::new(Operation::Input, ErrorKind::InvalidValue, 0)
+}
+
+fn b03_world_error(error: rustcraft_core::debug_world::DebugWorldError) -> PlatformError {
+    let kind = match error {
+        rustcraft_core::debug_world::DebugWorldError::ArithmeticOverflow
+        | rustcraft_core::debug_world::DebugWorldError::RevisionOverflow => ErrorKind::Overflow,
+        rustcraft_core::debug_world::DebugWorldError::Unloaded
+        | rustcraft_core::debug_world::DebugWorldError::OutOfBounds
+        | rustcraft_core::debug_world::DebugWorldError::StaleSelection
+        | rustcraft_core::debug_world::DebugWorldError::MissingFace
+        | rustcraft_core::debug_world::DebugWorldError::Occupied
+        | rustcraft_core::debug_world::DebugWorldError::AirPlacement => ErrorKind::InvalidValue,
+    };
+    PlatformError::new(Operation::Input, kind, 0)
+}
+
+fn b03_mesh_error(error: MeshBuildError) -> PlatformError {
+    let kind = match error {
+        MeshBuildError::VertexBudgetTooLarge
+        | MeshBuildError::VertexBudgetExceeded
+        | MeshBuildError::AllocationFailed => ErrorKind::BudgetExceeded,
+        MeshBuildError::ArithmeticOverflow => ErrorKind::Overflow,
+    };
+    PlatformError::new(Operation::Render, kind, 0)
+}
+
+#[derive(Clone, Copy)]
+struct B03Record {
+    revision: u64,
+    initial_vertices: u32,
+    placed_vertices: u32,
+    vertex_count: u32,
+    selected: BlockPos,
+    placed: BlockPos,
+    broken: BlockPos,
+}
+
+impl B03Record {
+    fn encode(self) -> [u8; 64] {
+        let mut bytes = [0_u8; 64];
+        bytes[..8].copy_from_slice(B03_RECORD_MAGIC);
+        bytes[8..16].copy_from_slice(&self.revision.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.initial_vertices.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.placed_vertices.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.vertex_count.to_le_bytes());
+        for (offset, position) in [(28, self.selected), (40, self.placed), (52, self.broken)] {
+            bytes[offset..offset + 4].copy_from_slice(&position.x.to_le_bytes());
+            bytes[offset + 4..offset + 8].copy_from_slice(&position.y.to_le_bytes());
+            bytes[offset + 8..offset + 12].copy_from_slice(&position.z.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+fn prepare_b03_mesh(
+    renderer: &mut PspRenderer<3, B03_VERTEX_BUDGET, 1, 1024>,
+) -> PlatformResult<(rustcraft_platform_api::MeshHandle, B03Record)> {
+    let mut world = SyntheticFlatWorld::new();
+    let selected = BlockPos::new(0, 1, 0);
+    world
+        .set_block(selected, SYNTHETIC_STONE)
+        .map_err(b03_world_error)?;
+
+    let original_mesh = WorldMesh::build(&world, B03_VERTEX_BUDGET).map_err(b03_mesh_error)?;
+    let initial_vertices = original_mesh.vertices().len();
+    let view_ray =
+        Ray::new(DVec3::new(0.5, 1.5, 2.0), DVec3::new(0.0, 0.0, -1.0)).map_err(b03_ray_error)?;
+    let hit = select_block(&world, view_ray, 8.0)
+        .map_err(b03_ray_error)?
+        .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::InvalidValue, 0))?;
+    if hit.block != selected {
+        return Err(PlatformError::new(
+            Operation::Input,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    let placed = place_adjacent(&mut world, hit, SYNTHETIC_STONE).map_err(b03_world_error)?;
+    let after_place = WorldMesh::build(&world, B03_VERTEX_BUDGET).map_err(b03_mesh_error)?;
+    let placed_vertices = after_place.vertices().len();
+    drop(after_place);
+
+    let placed_hit = select_block(&world, view_ray, 8.0)
+        .map_err(b03_ray_error)?
+        .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::InvalidValue, 0))?;
+    if placed_hit.block != placed || !original_mesh.is_stale(&world) {
+        return Err(PlatformError::new(
+            Operation::Render,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    break_block(&mut world, placed_hit).map_err(b03_world_error)?;
+    let broken = placed_hit.block;
+    let final_mesh = WorldMesh::build(&world, B03_VERTEX_BUDGET).map_err(b03_mesh_error)?;
+    if final_mesh.is_stale(&world) {
+        return Err(PlatformError::new(
+            Operation::Render,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    let view = final_mesh.draw_command().mesh;
+    if view.vertices.len() > B03_VERTEX_BUDGET {
+        return Err(PlatformError::new(
+            Operation::Render,
+            ErrorKind::BudgetExceeded,
+            0,
+        ));
+    }
+    let mut vertices = [RenderVertex::default(); B03_VERTEX_BUDGET];
+    for (destination, source) in vertices.iter_mut().zip(view.vertices) {
+        *destination = RenderVertex::new(source.uv, source.color, source.position);
+    }
+    let mesh = renderer.upload_mesh(MeshData::new(
+        &vertices[..view.vertices.len()],
+        None,
+        RenderPass::Opaque,
+    )?)?;
+    let count = u32::try_from(view.vertices.len())
+        .map_err(|_| PlatformError::new(Operation::Render, ErrorKind::Overflow, 0))?;
+    let record = B03Record {
+        revision: world.revision(),
+        initial_vertices: u32::try_from(initial_vertices)
+            .map_err(|_| PlatformError::new(Operation::Render, ErrorKind::Overflow, 0))?,
+        placed_vertices: u32::try_from(placed_vertices)
+            .map_err(|_| PlatformError::new(Operation::Render, ErrorKind::Overflow, 0))?,
+        vertex_count: count,
+        selected,
+        placed,
+        broken,
+    };
+    Ok((mesh, record))
 }
 
 fn drain_core_actions(stream: &mut ActionStream<2>, progress: TickProgress) -> u32 {
