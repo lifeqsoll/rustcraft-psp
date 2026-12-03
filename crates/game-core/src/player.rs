@@ -2,7 +2,9 @@
 //!
 //! The step distance and free-motion default are diagnostic, not Minecraft 1.5.2
 //! physics. An optional AABB clipping path handles supplied shapes only; gravity,
-//! jump, sprint, sneak, and full vanilla movement parity remain unimplemented.
+//! jump, sprint, sneak, horizontal acceleration, and full vanilla movement parity
+//! remain unimplemented. The vertical-only path is checked against a private 1.5.2
+//! falling fixture.
 
 use crate::math::{Aabb, AabbMotion, DVec3, clip_aabb_movement};
 use crate::world::BlockPos;
@@ -17,6 +19,8 @@ const RADIANS_PER_ANGLE_UNIT: f64 = core::f64::consts::PI / (180.0 * ANGLE_UNITS
 const PLAYER_WIDTH: f64 = 0.6000000238418579;
 const PLAYER_HEIGHT: f64 = 1.7999999523162842;
 const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
+const GRAVITY_PER_TICK: f64 = 0.08_f32 as f64;
+const AIR_DRAG_PER_TICK: f64 = 0.98_f32 as f64;
 
 /// Device-independent movement and look intent applied for one fixed tick.
 ///
@@ -113,6 +117,8 @@ impl PlayerSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayerController {
     position: DVec3,
+    vertical_velocity: f64,
+    on_ground: bool,
     yaw_units: i32,
     pitch_units: i32,
     tick_index: u64,
@@ -120,11 +126,25 @@ pub struct PlayerController {
 
 impl PlayerController {
     pub fn new(position: DVec3) -> Result<Self, PlayerError> {
+        Self::new_with_vertical_state(position, 0.0, false)
+    }
+
+    /// Creates a controller with exact initial vertical velocity and grounded state.
+    pub fn new_with_vertical_state(
+        position: DVec3,
+        vertical_velocity: f64,
+        on_ground: bool,
+    ) -> Result<Self, PlayerError> {
         if !finite_vec(position) {
             return Err(PlayerError::NonFinitePosition);
         }
+        if !vertical_velocity.is_finite() {
+            return Err(PlayerError::PositionOverflow);
+        }
         Ok(Self {
             position,
+            vertical_velocity,
+            on_ground,
             yaw_units: 0,
             pitch_units: 0,
             tick_index: 0,
@@ -174,8 +194,64 @@ impl PlayerController {
         Ok(collision)
     }
 
+    /// Applies diagnostic horizontal movement and the verified 1.5.2 vertical fall step.
+    ///
+    /// The vertical sequence moves by the prior velocity, clips against supplied shapes,
+    /// resets velocity after a vertical collision, then applies gravity and drag. Horizontal
+    /// velocity, jumping, sprinting, sneaking, fluids, and block-specific movement are not
+    /// modeled by this method.
+    pub fn tick_with_vertical_physics(
+        &mut self,
+        input: PlayerInput,
+        collision_shapes: &[Aabb],
+    ) -> Result<AabbMotion, PlayerError> {
+        let next_tick = self
+            .tick_index
+            .checked_add(1)
+            .ok_or(PlayerError::TickIndexExhausted)?;
+        let yaw_units = (i64::from(self.yaw_units) + i64::from(input.yaw_delta))
+            .rem_euclid(FULL_TURN_UNITS) as i32;
+        let pitch_units = (self.pitch_units + i32::from(input.pitch_delta))
+            .clamp(-PLAYER_PITCH_LIMIT_UNITS, PLAYER_PITCH_LIMIT_UNITS);
+        let mut requested = horizontal_displacement(input, yaw_units);
+        requested.y = self.vertical_velocity;
+        let collision =
+            clip_aabb_movement(player_bounds(self.position)?, collision_shapes, requested)
+                .map_err(|_| PlayerError::PositionOverflow)?;
+        let position = DVec3::new(
+            self.position.x + collision.displacement.x,
+            self.position.y + collision.displacement.y,
+            self.position.z + collision.displacement.z,
+        );
+        if !finite_vec(position) {
+            return Err(PlayerError::PositionOverflow);
+        }
+
+        let velocity_after_collision = if collision.collided_y {
+            0.0
+        } else {
+            self.vertical_velocity
+        };
+        self.vertical_velocity = (velocity_after_collision - GRAVITY_PER_TICK) * AIR_DRAG_PER_TICK;
+        self.on_ground = collision.on_ground;
+        self.position = position;
+        self.yaw_units = yaw_units;
+        self.pitch_units = pitch_units;
+        self.tick_index = next_tick;
+        Ok(collision)
+    }
+
     pub const fn position(&self) -> DVec3 {
         self.position
+    }
+
+    /// The current modeled velocity; only its vertical component is simulated so far.
+    pub const fn velocity(&self) -> DVec3 {
+        DVec3::new(0.0, self.vertical_velocity, 0.0)
+    }
+
+    pub const fn on_ground(&self) -> bool {
+        self.on_ground
     }
 
     pub const fn yaw_units(&self) -> i32 {
@@ -199,6 +275,17 @@ impl PlayerController {
             .rem_euclid(FULL_TURN_UNITS) as i32;
         player_bounds(self.position)?
             .swept(horizontal_displacement(input, yaw_units))
+            .map_err(|_| PlayerError::PositionOverflow)
+    }
+
+    /// Returns the next swept bounds including the current vertical velocity.
+    pub fn swept_vertical_collision_bounds(&self, input: PlayerInput) -> Result<Aabb, PlayerError> {
+        let yaw_units = (i64::from(self.yaw_units) + i64::from(input.yaw_delta))
+            .rem_euclid(FULL_TURN_UNITS) as i32;
+        let mut displacement = horizontal_displacement(input, yaw_units);
+        displacement.y = self.vertical_velocity;
+        player_bounds(self.position)?
+            .swept(displacement)
             .map_err(|_| PlayerError::PositionOverflow)
     }
 

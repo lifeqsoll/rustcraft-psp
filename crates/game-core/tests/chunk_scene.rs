@@ -109,6 +109,47 @@ fn chunk_scene_collision_query_rejects_oversized_and_underprovisioned_queries() 
 }
 
 #[test]
+fn vertical_sweep_queries_the_floor_after_gravity_starts() {
+    let scene = ChunkBackedDebugScene::build().unwrap();
+    let mut player = PlayerController::new_with_vertical_state(
+        DVec3::new(6.5, 5.0 + 1.6200000047683716, 7.5),
+        0.0,
+        false,
+    )
+    .unwrap();
+    let mut shapes = [Aabb::EMPTY; 8];
+    let mut first_ground_tick = 0;
+    let mut last_motion = None;
+
+    for tick in 1..=200 {
+        let input = PlayerInput::default();
+        let query = player.swept_vertical_collision_bounds(input).unwrap();
+        let count = scene.collision_shapes_in(query, &mut shapes).unwrap();
+        if query.min().y < 1.0 {
+            assert!(
+                count > 0,
+                "tick {tick}: downward sweep {:?}..{:?} must include the floor",
+                query.min(),
+                query.max()
+            );
+            assert!(shapes[..count].iter().any(|shape| shape.max().y == 1.0));
+        }
+        let motion = player
+            .tick_with_vertical_physics(input, &shapes[..count])
+            .unwrap();
+        if first_ground_tick == 0 && motion.on_ground {
+            first_ground_tick = tick;
+        }
+        last_motion = Some(motion);
+    }
+
+    assert_eq!(first_ground_tick, 11);
+    assert!(player.on_ground());
+    assert!(last_motion.unwrap().collided_y);
+    assert!((player.position().y - 2.6200000047683716).abs() < 1.0e-6);
+}
+
+#[test]
 fn chunk_backed_shapes_stop_the_player_before_the_raised_block() {
     let scene = ChunkBackedDebugScene::build().unwrap();
     let mut shapes = [Aabb::EMPTY; 8];

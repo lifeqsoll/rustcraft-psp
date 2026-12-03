@@ -37,6 +37,7 @@ const D01_PASS_MARKER: &[u8] = b"D01_DIAGNOSTIC_PASS\n";
 const B03_CHUNK_SCENE_PASS_MARKER: &[u8] = b"B03_CHUNK_SCENE_PASS\n";
 const B03_PLAYER_PASS_MARKER: &[u8] = b"B03_PLAYER_PASS\n";
 const B03_COLLISION_PASS_MARKER: &[u8] = b"B03_COLLISION_PASS\n";
+const B03_VERTICAL_PASS_MARKER: &[u8] = b"B03_VERTICAL_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
 const D01_RANDOM_EXPECTED: u64 = 0x18f3_b04f_5852_141b;
@@ -95,7 +96,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         .map_err(core_action_error)?;
     let mut core_actions_processed = 0_u32;
     let mut input = InputTracker::new(PspInput::initialize()?);
-    let mut player = PlayerController::new(DVec3::new(7.5, 2.6200000047683716, 4.5))
+    let mut player = PlayerController::new(DVec3::new(6.5, 2.6200000047683716, 7.5))
         .map_err(player_error)?;
     let mut lifecycle = PspLifecycle::register()?;
 
@@ -128,6 +129,7 @@ fn run_diagnostic() -> PlatformResult<()> {
     let mut chunk_scene = ChunkBackedDebugScene::build().map_err(chunk_scene_error)?;
     let mut collision_shape_buffer = [Aabb::EMPTY; 8];
     verify_chunk_collision_path(&chunk_scene, &mut collision_shape_buffer)?;
+    verify_chunk_vertical_path(&chunk_scene, &mut collision_shape_buffer)?;
     let initial_chunk_scene_record = chunk_scene.record().map_err(chunk_scene_error)?;
     let mut chunk_scene_record = initial_chunk_scene_record;
     let mut chunk_scene_mesh = upload_chunk_scene(&mut renderer, &chunk_scene)?;
@@ -257,7 +259,9 @@ fn run_diagnostic() -> PlatformResult<()> {
     psp::dprintln!("A04_STORAGE_PASS read_write_seek_flush_directory_rename");
 
     let mut frame_metrics = FrameMetrics::default();
+    let mut lifecycle_stage: &[u8] = b"camera";
     let lifecycle_result = (|| {
+        lifecycle_stage = b"camera";
         let camera = Camera::new(
             70.0,
             480.0 / 272.0,
@@ -270,6 +274,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         let identity = Matrix4::identity();
         let cube_transform = cube_model();
         loop {
+            lifecycle_stage = b"lifecycle";
             let events = lifecycle.poll_events()?;
             if events.contains(LifecycleEvents::SUSPENDED) {
                 storage.flush(file)?;
@@ -284,6 +289,7 @@ fn run_diagnostic() -> PlatformResult<()> {
                 break;
             }
 
+            lifecycle_stage = b"draw";
             renderer.begin_frame(&camera, rgba(112, 163, 213, 255))?;
             renderer.draw_mesh(triangle, &identity)?;
             renderer.draw_mesh(cube, &cube_transform)?;
@@ -297,6 +303,7 @@ fn run_diagnostic() -> PlatformResult<()> {
                 );
             }
 
+            lifecycle_stage = b"input";
             let state = input.sample()?;
             if !state.pressed.is_empty() || !state.released.is_empty() {
                 psp::dprintln!(
@@ -310,18 +317,22 @@ fn run_diagnostic() -> PlatformResult<()> {
             }
             let player_input = player_input_from_state(state);
 
+            lifecycle_stage = b"clock";
             let now = clock.now_micros()?;
             let tick_progress = tick_clock.advance_to(now, 4).map_err(core_clock_error)?;
             core_actions_processed += drain_core_actions(&mut core_actions, tick_progress);
             for _ in 0..tick_progress.executed_ticks {
+                lifecycle_stage = b"vertical-sweep";
                 let query = player
-                    .swept_collision_bounds(player_input)
+                    .swept_vertical_collision_bounds(player_input)
                     .map_err(player_error)?;
+                lifecycle_stage = b"vertical-query";
                 let shape_count = chunk_scene
                     .collision_shapes_in(query, &mut collision_shape_buffer)
                     .map_err(collision_query_error)?;
+                lifecycle_stage = b"vertical-tick";
                 player
-                    .tick_with_collisions(
+                    .tick_with_vertical_physics(
                         player_input,
                         &collision_shape_buffer[..shape_count],
                     )
@@ -340,6 +351,7 @@ fn run_diagnostic() -> PlatformResult<()> {
                 ));
             }
         }
+        lifecycle_stage = b"after-loop";
         psp::dprintln!(
             "A04_GU_PASS width={} height={} stride={} front={} back={} depth={} bytes={} vram_remaining={}",
             renderer.framebuffer_layout().width(),
@@ -419,6 +431,7 @@ fn run_diagnostic() -> PlatformResult<()> {
             b03_record.broken.y,
             b03_record.broken.z,
         );
+        lifecycle_stage = b"player-camera";
         let player_view = player.view().map_err(player_error)?;
         let player_camera = Camera::new(
             62.0,
@@ -435,6 +448,7 @@ fn run_diagnostic() -> PlatformResult<()> {
             (i64::from(mesh_origin.y) - i64::from(player_view.render_origin.y)) as f32,
             (i64::from(mesh_origin.z) - i64::from(player_view.render_origin.z)) as f32,
         )?;
+        lifecycle_stage = b"chunk-camera-draw";
         renderer.begin_frame(&player_camera, rgba(38, 56, 78, 255))?;
         renderer.draw_mesh(chunk_scene_mesh, &chunk_scene_transform)?;
         let initial_chunk_scene_frame = renderer.submit_frame()?;
@@ -508,6 +522,7 @@ fn run_diagnostic() -> PlatformResult<()> {
             chunk_scene_frame.frame_count(),
             chunk_scene_frame.average_frame_micros(),
         );
+        lifecycle_stage = b"player-snapshot";
         let player_snapshot = player.snapshot().map_err(player_error)?;
         psp::dprintln!(
             "B03_PLAYER_PASS ticks={} position=({:.5},{:.5},{:.5}) yaw_units={} pitch_units={} render_origin=({},{},{}) controller_mapping=psp_analog_dpad_face_buttons",
@@ -526,8 +541,18 @@ fn run_diagnostic() -> PlatformResult<()> {
         renderer.release_mesh(cube)?;
         renderer.release_mesh(triangle)?;
         renderer.release_texture(texture)?;
+        lifecycle_stage = b"cleanup";
         Ok(())
     })();
+
+    if lifecycle_result.is_err() {
+        let _ = storage.seek(file, 0, SeekFrom::End);
+        let _ = write_all(&mut storage, file, b"A04_FAIL_STAGE:");
+        let _ = write_all(&mut storage, file, lifecycle_stage);
+        let _ = write_all(&mut storage, file, b":tick=");
+        let _ = write_all(&mut storage, file, &tick_clock.tick_index().to_le_bytes());
+        let _ = storage.flush(file);
+    }
 
     let completion_result = lifecycle_result.and_then(|()| {
         storage.seek(file, 0, SeekFrom::End)?;
@@ -563,6 +588,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         write_all(&mut storage, file, B03_PASS_MARKER)?;
         write_all(&mut storage, file, B03_CHUNK_SCENE_PASS_MARKER)?;
         write_all(&mut storage, file, B03_COLLISION_PASS_MARKER)?;
+        write_all(&mut storage, file, B03_VERTICAL_PASS_MARKER)?;
         write_all(&mut storage, file, B03_PLAYER_PASS_MARKER)?;
         write_all(&mut storage, file, D01_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
@@ -873,6 +899,61 @@ fn verify_chunk_collision_path(
         probe.tick_index(),
         probe.position().z,
         hit_wall
+    );
+    Ok(())
+}
+
+fn verify_chunk_vertical_path(
+    scene: &ChunkBackedDebugScene,
+    shape_buffer: &mut [Aabb],
+) -> PlatformResult<()> {
+    let mut probe = PlayerController::new_with_vertical_state(
+        DVec3::new(6.5, 5.0 + 1.6200000047683716, 7.5),
+        0.0,
+        false,
+    )
+    .map_err(player_error)?;
+    let mut first_ground_tick = 0;
+    let mut last_motion = None;
+    for tick in 1..=20 {
+        let input = PlayerInput::default();
+        let query = probe
+            .swept_vertical_collision_bounds(input)
+            .map_err(player_error)?;
+        let shape_count = scene
+            .collision_shapes_in(query, shape_buffer)
+            .map_err(collision_query_error)?;
+        let motion = probe
+            .tick_with_vertical_physics(input, &shape_buffer[..shape_count])
+            .map_err(player_error)?;
+        if first_ground_tick == 0 && motion.on_ground {
+            first_ground_tick = tick;
+        }
+        last_motion = Some(motion);
+    }
+    let motion = last_motion.ok_or(PlatformError::new(
+        Operation::Input,
+        ErrorKind::InvalidValue,
+        0,
+    ))?;
+    if first_ground_tick != 11
+        || !probe.on_ground()
+        || !motion.collided_y
+        || (probe.position().y - 2.6200000047683716).abs() > 1.0e-6
+    {
+        return Err(PlatformError::new(
+            Operation::Input,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    psp::dprintln!(
+        "B03_VERTICAL_PASS ticks={} landing_tick={} y={:.9} vy={:.9} on_ground={}",
+        probe.tick_index(),
+        first_ground_tick,
+        probe.position().y,
+        probe.velocity().y,
+        probe.on_ground()
     );
     Ok(())
 }
