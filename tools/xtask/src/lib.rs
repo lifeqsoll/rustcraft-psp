@@ -3,9 +3,11 @@ use std::path::Path;
 use std::process::Command;
 
 mod catalog;
+mod catalog_export;
 mod psp;
 
 pub use catalog::{validate_catalog, validate_catalog_with_level, CatalogSummary, ValidationLevel};
+pub use catalog_export::export_catalog_files;
 pub use psp::package_psp_eboot;
 
 const LEDGER_SCHEMA: u64 = 1;

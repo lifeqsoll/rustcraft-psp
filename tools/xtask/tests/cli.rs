@@ -93,22 +93,82 @@ fn write_catalog_fixture(
     let groups = required_groups
         .iter()
         .map(|id| {
-            if *id == "blocks" {
-                json!({
-                    "id": id,
-                    "required": true,
-                    "entries": [{
-                        "id": "block:1",
-                        "source_sides": ["client", "server"],
-                        "behavior_sheet": sheet
-                    }]
-                })
+            let status = if entry_status == "PASS" && test_status == "PASS" && evidence_status == "PASS" {
+                "PASS"
             } else {
-                json!({ "id": id, "required": true, "entries": [] })
-            }
+                "INVENTORIED"
+            };
+            let entry_id = if *id == "blocks" { "block:1".to_owned() } else { format!("{id}:fixture") };
+            let group_sheet = if *id == "blocks" { sheet.to_owned() } else { format!("docs/compat/features/{id}.md") };
+            fs::create_dir_all(repo.join("docs/compat/features")).expect("create feature directory");
+            fs::write(repo.join(&group_sheet), format!("# {id}\n")).expect("write group sheet");
+            json!({
+                "id": id,
+                "required": true,
+                "status": status,
+                "behavior_sheet": group_sheet,
+                "inventory": {"state": "observed", "scope": "enumerated", "observed_count": 1, "source_sides": ["client", "server"], "observation_keys": [format!("{id}_fixture")]},
+                "entries": [{
+                    "id": entry_id,
+                    "source_sides": ["client", "server"],
+                    "behavior_sheet": group_sheet
+                }]
+            })
         })
         .collect::<Vec<_>>();
     let catalog = json!({"schema": 1, "version": "1.5.2", "groups": groups});
+    let coverage_groups = required_groups.iter().map(|id| {
+        let status = if entry_status == "PASS" && test_status == "PASS" && evidence_status == "PASS" {
+            "PASS"
+        } else {
+            "INVENTORIED"
+        };
+        json!({
+            "id": id,
+            "status": status,
+            "behavior_sheet": if *id == "blocks" { sheet.to_owned() } else { format!("docs/compat/features/{id}.md") },
+            "tests": [],
+            "oracle_evidence": ["A06-reference-workspace-2026-12-03"]
+        })
+    }).collect::<Vec<_>>();
+    let entry_rows = required_groups
+        .iter()
+        .map(|id| {
+            let entry_id = if *id == "blocks" {
+                "block:1".to_owned()
+            } else {
+                format!("{id}:fixture")
+            };
+            let group_sheet = if *id == "blocks" {
+                sheet.to_owned()
+            } else {
+                format!("docs/compat/features/{id}.md")
+            };
+            let test_id = format!("{id}-BEHAVIOR");
+            json!({
+                "id": entry_id,
+                "status": entry_status,
+                "behavior_sheet": group_sheet,
+                "tests": [test_id],
+                "oracle_evidence": ["A06-reference-workspace-2026-12-03"]
+            })
+        })
+        .collect::<Vec<_>>();
+    let test_registry = required_groups
+        .iter()
+        .map(|id| {
+            let entry_id = if *id == "blocks" {
+                "block:1".to_owned()
+            } else {
+                format!("{id}:fixture")
+            };
+            json!({
+                "id": format!("{id}-BEHAVIOR"),
+                "catalog_ids": [entry_id],
+                "status": test_status
+            })
+        })
+        .collect::<Vec<_>>();
     let coverage = json!({
         "schema": 1,
         "version": "1.5.2",
@@ -118,18 +178,9 @@ fn write_catalog_fixture(
             "scope": "ORACLE",
             "status": evidence_status
         }],
-        "test_registry": [{
-            "id": "BLOCK-001-BEHAVIOR",
-            "catalog_ids": ["block:1"],
-            "status": test_status
-        }],
-        "entries": [{
-            "id": "block:1",
-            "status": entry_status,
-            "behavior_sheet": sheet,
-            "tests": ["BLOCK-001-BEHAVIOR"],
-            "oracle_evidence": ["A06-reference-workspace-2026-12-03"]
-        }]
+        "test_registry": test_registry,
+        "groups": coverage_groups,
+        "entries": entry_rows
     });
     let catalog_path = repo.join("catalog.json");
     let coverage_path = repo.join("coverage.json");
@@ -164,6 +215,394 @@ fn run_catalog(
         command.args(["--level", level]);
     }
     command.output().expect("run verify-catalog")
+}
+
+fn export_classification() -> Value {
+    let groups = [
+        ("blocks", vec!["block_registry"]),
+        ("block_states", vec![]),
+        ("items", vec![]),
+        ("recipes", vec![]),
+        ("smelting", vec![]),
+        ("entities", vec![]),
+        ("tile_entities", vec![]),
+        ("effects", vec![]),
+        ("enchantments", vec![]),
+        ("commands", vec![]),
+        ("ui", vec![]),
+        ("asset_families", vec![]),
+        ("statistics", vec![]),
+        ("achievements", vec![]),
+        ("game_rules", vec![]),
+        ("biomes", vec![]),
+        ("world_types", vec![]),
+        ("structures", vec![]),
+        ("dimensions", vec![]),
+        ("packets", vec![]),
+        ("options", vec![]),
+    ];
+    json!({
+        "schema": 1,
+        "version": "1.5.2",
+        "groups": groups.into_iter().map(|(id, observations)| json!({
+            "id": id,
+            "required": true,
+            "behavior_sheet": format!("docs/compat/features/{id}.md"),
+            "observation_keys": observations,
+            "unresolved_questions": [format!("What behavior remains to verify for {id}?")]
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn export_input() -> Value {
+    json!({
+        "schema": 1,
+        "version": "1.5.2",
+        "sources": {
+            "client": {"jar_sha256": "a".repeat(64), "capture_sha256": "c".repeat(64)},
+            "server": {"jar_sha256": "b".repeat(64), "capture_sha256": "d".repeat(64)}
+        },
+        "observations": {
+            "block_registry": {
+                "kind": "numeric_named_registry",
+                "source_sides": ["client", "server"],
+                "entries": [{
+                    "numeric_id": 1,
+                    "name": "stone",
+                    "source_sides": ["client", "server"]
+                }]
+            }
+        }
+    })
+}
+
+fn prepare_export_repo(root: &std::path::Path) {
+    fs::create_dir_all(root.join("docs/compat/features")).expect("create feature sheets");
+    fs::write(root.join("SPEC.md"), "# fixture\n").expect("write SPEC fixture");
+    fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=[]\n").expect("write Cargo fixture");
+    for group in [
+        "blocks",
+        "block_states",
+        "items",
+        "recipes",
+        "smelting",
+        "entities",
+        "tile_entities",
+        "effects",
+        "enchantments",
+        "commands",
+        "ui",
+        "asset_families",
+        "statistics",
+        "achievements",
+        "game_rules",
+        "biomes",
+        "world_types",
+        "structures",
+        "dimensions",
+        "packets",
+        "options",
+    ] {
+        fs::write(
+            root.join(format!("docs/compat/features/{group}.md")),
+            format!("# {group}\n"),
+        )
+        .expect("write feature sheet");
+    }
+}
+
+fn run_catalog_export(
+    repo: &std::path::Path,
+    input: &std::path::Path,
+    classification: &std::path::Path,
+    catalog: &std::path::Path,
+    coverage: &std::path::Path,
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo)
+        .args(["catalog", "--input"])
+        .arg(input)
+        .args(["--classification"])
+        .arg(classification)
+        .args(["--catalog"])
+        .arg(catalog)
+        .args(["--coverage"])
+        .arg(coverage)
+        .output()
+        .expect("run catalog exporter")
+}
+
+#[test]
+fn catalog_export_cli_help_and_argument_errors_are_actionable() {
+    let help = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["catalog", "--help"])
+        .output()
+        .expect("run catalog help");
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout)
+        .contains("--input PATH --classification PATH --catalog PATH --coverage PATH"));
+
+    let duplicate = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["catalog", "--input", "first.json", "--input", "second.json"])
+        .output()
+        .expect("run duplicate catalog option");
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("duplicate catalog option --input"));
+
+    let unknown = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["catalog", "--unknown", "value"])
+        .output()
+        .expect("run unknown catalog option");
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown catalog option --unknown"));
+}
+
+#[test]
+fn catalog_export_writes_deterministic_sanitized_inventory() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+    let input = repo.join("input.json");
+    let classification = repo.join("classification.json");
+    fs::write(&input, serde_json::to_vec(&export_input()).unwrap()).unwrap();
+    fs::write(
+        &classification,
+        serde_json::to_vec(&export_classification()).unwrap(),
+    )
+    .unwrap();
+
+    let catalog_a = repo.join("catalog-a.json");
+    let coverage_a = repo.join("coverage-a.json");
+    let first = run_catalog_export(repo, &input, &classification, &catalog_a, &coverage_a);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let catalog_bytes = fs::read(&catalog_a).unwrap();
+    let coverage_bytes = fs::read(&coverage_a).unwrap();
+
+    let catalog_b = repo.join("catalog-b.json");
+    let coverage_b = repo.join("coverage-b.json");
+    let second = run_catalog_export(repo, &input, &classification, &catalog_b, &coverage_b);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(catalog_bytes, fs::read(catalog_b).unwrap());
+    assert_eq!(coverage_bytes, fs::read(coverage_b).unwrap());
+
+    let catalog: Value = serde_json::from_slice(&catalog_bytes).unwrap();
+    assert_eq!(catalog["groups"].as_array().unwrap().len(), 21);
+    assert_eq!(catalog["groups"][0]["status"], "INVENTORIED");
+    assert_eq!(catalog["groups"][0]["entries"][0]["id"], "block:1");
+    assert_eq!(catalog["groups"][1]["status"], "NOT_STARTED");
+    let exported = format!(
+        "{}{}",
+        String::from_utf8_lossy(&catalog_bytes),
+        String::from_utf8_lossy(&coverage_bytes)
+    );
+    assert!(!exported.contains("class_name"));
+    assert!(!exported.contains("obfuscated_symbol"));
+
+    let complete = run_catalog(repo, &catalog_a, &coverage_a, Some("complete"));
+    assert!(
+        !complete.status.success(),
+        "unobserved required groups passed complete mode"
+    );
+    assert!(String::from_utf8_lossy(&complete.stderr)
+        .contains("required catalog group block_states status NOT_STARTED is not PASS"));
+}
+
+#[test]
+fn catalog_export_rejects_private_or_unknown_input_fields() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+    let input = repo.join("input.json");
+    let mut value = export_input();
+    value["private_class_name"] = json!("must never be exported");
+    let classification = repo.join("classification.json");
+    fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
+    fs::write(
+        &classification,
+        serde_json::to_vec(&export_classification()).unwrap(),
+    )
+    .unwrap();
+    let output = run_catalog_export(
+        repo,
+        &input,
+        &classification,
+        &repo.join("catalog.json"),
+        &repo.join("coverage.json"),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown input field"));
+    assert!(!repo.join("catalog.json").exists());
+    assert!(!repo.join("coverage.json").exists());
+}
+
+#[test]
+fn catalog_export_rejects_invalid_source_hashes() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+    let input = repo.join("input.json");
+    let mut value = export_input();
+    value["sources"]["client"]["jar_sha256"] = json!("not-a-hash");
+    let classification = repo.join("classification.json");
+    fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
+    fs::write(
+        &classification,
+        serde_json::to_vec(&export_classification()).unwrap(),
+    )
+    .unwrap();
+    let catalog_path = repo.join("catalog.json");
+    let output = run_catalog_export(
+        repo,
+        &input,
+        &classification,
+        &catalog_path,
+        &repo.join("coverage.json"),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid SHA-256"));
+    assert!(!catalog_path.exists());
+}
+
+#[test]
+fn catalog_export_rejects_output_collision_and_existing_files() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+    let input = repo.join("input.json");
+    let classification = repo.join("classification.json");
+    fs::write(&input, serde_json::to_vec(&export_input()).unwrap()).unwrap();
+    fs::write(
+        &classification,
+        serde_json::to_vec(&export_classification()).unwrap(),
+    )
+    .unwrap();
+    let same = repo.join("same.json");
+    let collision = run_catalog_export(repo, &input, &classification, &same, &same);
+    assert!(!collision.status.success());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("must be different"));
+
+    let catalog = repo.join("existing.json");
+    fs::write(&catalog, "keep me").unwrap();
+    let existing = run_catalog_export(
+        repo,
+        &input,
+        &classification,
+        &catalog,
+        &repo.join("coverage.json"),
+    );
+    assert!(!existing.status.success());
+    assert_eq!(fs::read_to_string(catalog).unwrap(), "keep me");
+}
+
+#[test]
+fn catalog_export_preserves_count_only_evidence_without_inventing_rows() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+    let input = repo.join("input.json");
+    let classification = repo.join("classification.json");
+    let mut input_value = export_input();
+    input_value["sources"]["server"]["startup_log_sha256"] = json!("e".repeat(64));
+    input_value["observations"]["recipe_count"] = json!({
+        "kind": "count_only",
+        "source_sides": ["server"],
+        "count": 229
+    });
+    let mut classification_value = export_classification();
+    let groups = classification_value["groups"].as_array_mut().unwrap();
+    let recipes = groups
+        .iter_mut()
+        .find(|group| group["id"] == "recipes")
+        .unwrap();
+    recipes["observation_keys"] = json!(["recipe_count"]);
+    fs::write(&input, serde_json::to_vec(&input_value).unwrap()).unwrap();
+    fs::write(
+        &classification,
+        serde_json::to_vec(&classification_value).unwrap(),
+    )
+    .unwrap();
+    let catalog_path = repo.join("catalog.json");
+    let coverage_path = repo.join("coverage.json");
+
+    let output = run_catalog_export(repo, &input, &classification, &catalog_path, &coverage_path);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let catalog: Value = serde_json::from_slice(&fs::read(catalog_path).unwrap()).unwrap();
+    let coverage: Value = serde_json::from_slice(&fs::read(coverage_path).unwrap()).unwrap();
+    let recipes = catalog["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["id"] == "recipes")
+        .unwrap();
+    assert_eq!(recipes["inventory"]["scope"], "count_only");
+    assert_eq!(recipes["inventory"]["observed_count"], 229);
+    assert_eq!(recipes["entries"].as_array().unwrap().len(), 0);
+    let recipe_coverage = coverage["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["id"] == "recipes")
+        .unwrap();
+    assert_eq!(
+        recipe_coverage["oracle_evidence"],
+        json!(["A06-SERVER-STARTUP-COUNTS"])
+    );
+    assert_eq!(
+        coverage["oracle_evidence_registry"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "A06-SERVER-STARTUP-COUNTS")
+            .unwrap()["log_sha256"],
+        "e".repeat(64)
+    );
+}
+
+#[test]
+fn catalog_export_rejects_count_only_observation_without_log_hash() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+    let input = repo.join("input.json");
+    let classification = repo.join("classification.json");
+    let mut input_value = export_input();
+    input_value["observations"]["recipe_count"] =
+        json!({"kind": "count_only", "source_sides": ["server"], "count": 229});
+    let mut classification_value = export_classification();
+    classification_value["groups"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|group| group["id"] == "recipes")
+        .unwrap()["observation_keys"] = json!(["recipe_count"]);
+    fs::write(&input, serde_json::to_vec(&input_value).unwrap()).unwrap();
+    fs::write(
+        &classification,
+        serde_json::to_vec(&classification_value).unwrap(),
+    )
+    .unwrap();
+    let output = run_catalog_export(
+        repo,
+        &input,
+        &classification,
+        &repo.join("catalog.json"),
+        &repo.join("coverage.json"),
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("require a hashed startup log"));
+    assert!(!repo.join("catalog.json").exists());
 }
 
 #[test]
@@ -247,7 +686,7 @@ fn verify_catalog_cli_defaults_to_inventory_and_accepts_unresolved_rows() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout)
-        .contains("PASS catalog: level=inventory version=1.5.2 entries=1 groups=21"));
+        .contains("PASS catalog: level=inventory version=1.5.2 entries=21 groups=21"));
 }
 
 #[test]
@@ -284,7 +723,7 @@ fn verify_catalog_complete_rejects_nonpassing_test_and_evidence() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("test BLOCK-001-BEHAVIOR has status NOT_RUN"),
+        stderr.contains("test blocks-BEHAVIOR has status NOT_RUN"),
         "{stderr}"
     );
     assert!(
@@ -306,7 +745,7 @@ fn verify_catalog_complete_accepts_fully_verified_entry() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout)
-        .contains("PASS catalog: level=complete version=1.5.2 entries=1 groups=21"));
+        .contains("PASS catalog: level=complete version=1.5.2 entries=21 groups=21"));
 }
 
 #[test]

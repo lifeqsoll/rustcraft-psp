@@ -2,8 +2,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use xtask::{
-    package_psp_eboot, validate_catalog_with_level, validate_ledger, verify_bootstrap,
-    ValidationLevel,
+    export_catalog_files, package_psp_eboot, validate_catalog_with_level, validate_ledger,
+    verify_bootstrap, ValidationLevel,
 };
 
 fn main() -> ExitCode {
@@ -26,11 +26,57 @@ fn run(args: Vec<String>) -> Result<String, String> {
     match command {
         "verify-ledger" => verify_ledger_command(&args[1..]),
         "verify-bootstrap" => verify_bootstrap_command(&args[1..]),
+        "catalog" => catalog_command(&args[1..]),
         "verify-catalog" => verify_catalog_command(&args[1..]),
         "package-psp" => package_psp_command(&args[1..]),
         "help" | "--help" | "-h" => Ok(usage().to_owned()),
         unknown => Err(format!("unknown command {unknown}\n{}", usage())),
     }
+}
+
+fn catalog_command(args: &[String]) -> Result<String, String> {
+    if args == ["--help"] || args == ["-h"] {
+        return Ok("Usage:\n  xtask catalog --input PATH --classification PATH --catalog PATH --coverage PATH".to_owned());
+    }
+    let mut input = None;
+    let mut classification = None;
+    let mut catalog = None;
+    let mut coverage = None;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut index = 0;
+    while index < args.len() {
+        let flag = &args[index];
+        if !seen.insert(flag.as_str()) {
+            return Err(format!("duplicate catalog option {flag}\n{}", usage()));
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value after {flag}\n{}", usage()))?;
+        let slot = match flag.as_str() {
+            "--input" => &mut input,
+            "--classification" => &mut classification,
+            "--catalog" => &mut catalog,
+            "--coverage" => &mut coverage,
+            _ => return Err(format!("unknown catalog option {flag}\n{}", usage())),
+        };
+        *slot = Some(value.clone());
+        index += 2;
+    }
+    let required = |value: Option<String>, flag: &str| {
+        value.ok_or_else(|| format!("missing {flag}\n{}", usage()))
+    };
+    let root = discover_root(None)?;
+    let input = resolve_path(&root, &required(input, "--input")?);
+    let classification = resolve_path(&root, &required(classification, "--classification")?);
+    let catalog = resolve_path(&root, &required(catalog, "--catalog")?);
+    let coverage = resolve_path(&root, &required(coverage, "--coverage")?);
+    let (entries, groups) =
+        export_catalog_files(&input, &classification, &catalog, &coverage, &root)?;
+    Ok(format!(
+        "PASS catalog export: entries={entries} groups={groups} output={} coverage={}",
+        catalog.display(),
+        coverage.display()
+    ))
 }
 
 fn verify_catalog_command(args: &[String]) -> Result<String, String> {
@@ -206,5 +252,5 @@ fn discover_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  xtask verify-ledger [--path PATH]\n  xtask verify-bootstrap [--repo DIR]\n  xtask verify-catalog [--catalog PATH] [--coverage PATH] [--repo DIR] [--level inventory|complete]\n  xtask package-psp --prx PATH --output PATH --title TEXT --disc-id ID --pack-pbp PATH\n  xtask help"
+    "Usage:\n  xtask verify-ledger [--path PATH]\n  xtask verify-bootstrap [--repo DIR]\n  xtask catalog --input PATH --classification PATH --catalog PATH --coverage PATH\n  xtask verify-catalog [--catalog PATH] [--coverage PATH] [--repo DIR] [--level inventory|complete]\n  xtask package-psp --prx PATH --output PATH --title TEXT --disc-id ID --pack-pbp PATH\n  xtask help"
 }

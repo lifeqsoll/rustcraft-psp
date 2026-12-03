@@ -99,6 +99,9 @@ pub fn validate_catalog_with_level(
     let mut entry_count = 0;
     let mut group_counts = BTreeMap::new();
     let mut group_ids = BTreeSet::new();
+    let mut group_statuses = BTreeMap::<String, String>::new();
+    let mut group_inventories = BTreeMap::<String, (String, String, usize)>::new();
+    let mut group_sheets = BTreeMap::<String, String>::new();
     let mut required_ids = BTreeSet::new();
     let mut catalog_sheets = BTreeMap::new();
     let canonical_root = repo_root.canonicalize().ok();
@@ -114,7 +117,9 @@ pub fn validate_catalog_with_level(
             continue;
         };
         let group_id = group.get("id").and_then(Value::as_str).unwrap_or_default();
-        group_ids.insert(group_id.to_owned());
+        if !group_ids.insert(group_id.to_owned()) {
+            errors.push(format!("duplicate catalog group ID {group_id}"));
+        }
         if !KNOWN_GROUPS.contains(&group_id) {
             errors.push(format!("unknown catalog group {group_id}"));
         }
@@ -122,11 +127,159 @@ pub fn validate_catalog_with_level(
             .get("required")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if KNOWN_GROUPS.contains(&group_id) && !required {
+            errors.push(format!("catalog group {group_id} must be required"));
+        }
+        let group_status = group
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !COVERAGE_STATUSES.contains(&group_status) {
+            errors.push(format!(
+                "catalog group {group_id} has unknown status {group_status}"
+            ));
+        }
+        group_statuses.insert(group_id.to_owned(), group_status.to_owned());
+        let group_sheet = group
+            .get("behavior_sheet")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        group_sheets.insert(group_id.to_owned(), group_sheet.to_owned());
+        validate_behavior_sheet(
+            group_sheet,
+            canonical_root.as_deref(),
+            group_id,
+            &mut errors,
+        );
+        match group.get("inventory").and_then(Value::as_object) {
+            Some(inventory) => {
+                let state = inventory
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let scope = inventory
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let observed_count = inventory
+                    .get("observed_count")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize);
+                let source_sides = inventory.get("source_sides").and_then(Value::as_array);
+                let observation_keys = inventory.get("observation_keys").and_then(Value::as_array);
+                if !["observed", "not_observed"].contains(&state) {
+                    errors.push(format!(
+                        "catalog group {group_id} has unknown inventory state {state}"
+                    ));
+                }
+                if !["enumerated", "partial", "count_only", "not_observed"].contains(&scope) {
+                    errors.push(format!(
+                        "catalog group {group_id} has unknown inventory scope {scope}"
+                    ));
+                }
+                if source_sides.is_none() || observation_keys.is_none() || observed_count.is_none()
+                {
+                    errors.push(format!(
+                        "catalog group {group_id} has incomplete inventory metadata"
+                    ));
+                }
+                let mut seen_sides = BTreeSet::new();
+                if let Some(source_sides) = source_sides {
+                    for side in source_sides {
+                        match side.as_str() {
+                            Some(side) if ["client", "server"].contains(&side) => {
+                                if !seen_sides.insert(side.to_owned()) {
+                                    errors.push(format!(
+                                        "catalog group {group_id} duplicates source side {side}"
+                                    ));
+                                }
+                            }
+                            _ => errors.push(format!(
+                                "catalog group {group_id} has an invalid source side"
+                            )),
+                        }
+                    }
+                }
+                if let Some(keys) = observation_keys {
+                    let mut seen = BTreeSet::new();
+                    for key in keys {
+                        match key.as_str().filter(|key| !key.is_empty()) {
+                            Some(key) if !seen.insert(key.to_owned()) => errors.push(format!(
+                                "catalog group {group_id} duplicates observation {key}"
+                            )),
+                            Some(_) => {}
+                            None => errors.push(format!(
+                                "catalog group {group_id} has an invalid observation key"
+                            )),
+                        }
+                    }
+                }
+                if group_status == "NOT_STARTED" && state != "not_observed" {
+                    errors.push(format!(
+                        "catalog group {group_id} status does not match its inventory state"
+                    ));
+                }
+                if state == "not_observed"
+                    && ["INVENTORIED", "RESEARCHED", "IMPLEMENTED", "PASS"].contains(&group_status)
+                {
+                    errors.push(format!(
+                        "catalog group {group_id} status does not match its inventory state"
+                    ));
+                }
+                if state == "not_observed"
+                    && (scope != "not_observed"
+                        || observed_count != Some(0)
+                        || !seen_sides.is_empty()
+                        || observation_keys.is_some_and(|keys| !keys.is_empty()))
+                {
+                    errors.push(format!(
+                        "catalog group {group_id} has inconsistent not-observed inventory metadata"
+                    ));
+                }
+                if state == "observed"
+                    && (scope == "not_observed"
+                        || seen_sides.is_empty()
+                        || observation_keys.is_some_and(Vec::is_empty))
+                {
+                    errors.push(format!(
+                        "catalog group {group_id} has inconsistent observed inventory metadata"
+                    ));
+                }
+                group_inventories.insert(
+                    group_id.to_owned(),
+                    (
+                        state.to_owned(),
+                        scope.to_owned(),
+                        observed_count.unwrap_or(0),
+                    ),
+                );
+            }
+            None => {
+                errors.push(format!(
+                    "catalog group {group_id} inventory must be an object"
+                ));
+                group_inventories.insert(group_id.to_owned(), (String::new(), String::new(), 0));
+            }
+        }
         let Some(entries) = group.get("entries").and_then(Value::as_array) else {
             errors.push(format!("catalog group {group_id} entries must be an array"));
             continue;
         };
         group_counts.insert(group_id.to_owned(), entries.len());
+        if let Some((_, scope, observed_count)) = group_inventories.get(group_id) {
+            if ["enumerated", "partial"].contains(&scope.as_str())
+                && *observed_count != entries.len()
+            {
+                errors.push(format!(
+                    "catalog group {group_id} observed count does not match its entries"
+                ));
+            }
+            if scope == "count_only" && !entries.is_empty() {
+                errors.push(format!(
+                    "catalog group {group_id} count-only inventory must not include entries"
+                ));
+            }
+        }
         for entry in entries {
             let Some(entry) = entry.as_object() else {
                 errors.push(format!("catalog group {group_id} entry must be an object"));
@@ -192,6 +345,133 @@ pub fn validate_catalog_with_level(
             }
         }
         None => errors.push("coverage oracle_evidence_registry must be an array".to_owned()),
+    }
+
+    let mut coverage_group_ids = BTreeSet::new();
+    match coverage.get("groups").and_then(Value::as_array) {
+        Some(coverage_groups) => {
+            for group in coverage_groups {
+                let Some(group) = group.as_object() else {
+                    errors.push("coverage group must be an object".to_owned());
+                    continue;
+                };
+                let id = group.get("id").and_then(Value::as_str).unwrap_or_default();
+                if !group_ids.contains(id) {
+                    errors.push(format!("coverage references unknown catalog group {id}"));
+                }
+                if !coverage_group_ids.insert(id.to_owned()) {
+                    errors.push(format!("duplicate coverage group ID {id}"));
+                }
+                let status = group
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !COVERAGE_STATUSES.contains(&status) {
+                    errors.push(format!("coverage group {id} has unknown status {status}"));
+                }
+                if group_statuses
+                    .get(id)
+                    .is_some_and(|catalog_status| catalog_status != status)
+                {
+                    errors.push(format!("coverage group {id} status mismatch"));
+                }
+                let sheet = group
+                    .get("behavior_sheet")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if group_sheets
+                    .get(id)
+                    .is_some_and(|catalog_sheet| catalog_sheet != sheet)
+                {
+                    errors.push(format!("coverage group {id} behavior sheet mismatch"));
+                }
+                if group.get("tests").and_then(Value::as_array).is_none() {
+                    errors.push(format!("coverage group {id} tests must be an array"));
+                }
+                let evidence = group.get("oracle_evidence").and_then(Value::as_array);
+                if evidence.is_none() {
+                    errors.push(format!(
+                        "coverage group {id} oracle_evidence must be an array"
+                    ));
+                    continue;
+                }
+                let evidence = evidence.expect("checked array");
+                let required = groups
+                    .iter()
+                    .find_map(|catalog_group| {
+                        let catalog_group = catalog_group.as_object()?;
+                        (catalog_group.get("id").and_then(Value::as_str) == Some(id)).then(|| {
+                            catalog_group
+                                .get("required")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                let inventory_state = group_inventories
+                    .get(id)
+                    .map(|inventory| inventory.0.as_str())
+                    .unwrap_or("");
+                if required && inventory_state == "observed" && evidence.is_empty() {
+                    errors.push(format!(
+                        "observed required catalog group {id} has no oracle evidence"
+                    ));
+                }
+                if level == ValidationLevel::Complete && required {
+                    if status != "PASS" {
+                        errors.push(format!(
+                            "required catalog group {id} status {status} is not PASS"
+                        ));
+                    }
+                    let (state, scope, count) = group_inventories
+                        .get(id)
+                        .map(|(state, scope, count)| (state.as_str(), scope.as_str(), *count))
+                        .unwrap_or(("", "", 0));
+                    if state != "observed" || scope != "enumerated" || count == 0 {
+                        errors.push(format!(
+                            "required catalog group {id} inventory is not fully enumerated"
+                        ));
+                    }
+                    if evidence.is_empty() {
+                        errors.push(format!(
+                            "required catalog group {id} has no oracle evidence"
+                        ));
+                    }
+                }
+                let mut seen_evidence = BTreeSet::new();
+                for evidence_id in evidence {
+                    let evidence_id = evidence_id.as_str().unwrap_or_default();
+                    if !seen_evidence.insert(evidence_id.to_owned()) {
+                        errors.push(format!(
+                            "coverage group {id} duplicates oracle evidence {evidence_id}"
+                        ));
+                    }
+                    match oracle_evidence_statuses.get(evidence_id) {
+                        None => errors.push(format!(
+                            "coverage group {id} references unknown oracle evidence {evidence_id}"
+                        )),
+                        Some(evidence_status)
+                            if level == ValidationLevel::Complete
+                                && required
+                                && evidence_status != "PASS" =>
+                        {
+                            errors.push(format!(
+                                "oracle evidence {evidence_id} has status {evidence_status}"
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        None => errors.push("coverage groups must be an array".to_owned()),
+    }
+    for id in &group_ids {
+        if !coverage_group_ids.contains(id) {
+            errors.push(format!(
+                "catalog group {id} is missing from coverage groups"
+            ));
+        }
     }
 
     let mut test_registry = BTreeMap::<String, (BTreeSet<String>, String)>::new();
@@ -439,7 +719,7 @@ fn validate_behavior_sheet(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_catalog;
+    use super::{validate_catalog, validate_catalog_with_level, ValidationLevel};
     use serde_json::{json, Value};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -620,6 +900,9 @@ mod tests {
                     json!({
                         "id": id,
                         "required": true,
+                        "status": "INVENTORIED",
+                        "behavior_sheet": sheet,
+                        "inventory": {"state": "observed", "scope": "enumerated", "observed_count": 1, "source_sides": ["client", "server"], "observation_keys": ["block_registry"]},
                         "entries": [{
                             "id": "block:1",
                             "source_sides": ["client", "server"],
@@ -627,11 +910,25 @@ mod tests {
                         }]
                     })
                 } else {
-                    json!({ "id": id, "required": true, "entries": [] })
+                    json!({
+                        "id": id,
+                        "required": true,
+                        "status": "NOT_STARTED",
+                        "behavior_sheet": sheet,
+                        "inventory": {"state": "not_observed", "scope": "not_observed", "observed_count": 0, "source_sides": [], "observation_keys": []},
+                        "entries": []
+                    })
                 }
             })
             .collect::<Vec<_>>();
         let catalog = json!({ "version": "1.5.2", "groups": groups });
+        let coverage_groups = super::KNOWN_GROUPS.iter().map(|id| {
+            if *id == "blocks" {
+                json!({"id": id, "status": "INVENTORIED", "behavior_sheet": sheet, "tests": [], "oracle_evidence": ["A06-reference-workspace-2026-12-03"]})
+            } else {
+                json!({"id": id, "status": "NOT_STARTED", "behavior_sheet": sheet, "tests": [], "oracle_evidence": []})
+            }
+        }).collect::<Vec<_>>();
         let coverage = json!({
             "version": "1.5.2",
             "oracle_evidence_registry": [{
@@ -641,6 +938,7 @@ mod tests {
                 "status": "PASS"
             }],
             "test_registry": [],
+            "groups": coverage_groups,
             "entries": [{
                 "id": "block:1",
                 "status": "INVENTORIED",
@@ -680,6 +978,40 @@ mod tests {
 
         assert_eq!(summary.entry_count, 1);
         assert_eq!(summary.group_count, super::KNOWN_GROUPS.len());
+    }
+
+    #[test]
+    fn complete_level_rejects_unobserved_required_group() {
+        let repo = TestRepo::new();
+        let sheet = "docs/compat/features/BLOCK-001.md";
+        write_behavior_sheet(&repo, sheet);
+        let (catalog, coverage) = catalog_with_block_sheet(sheet);
+        let errors =
+            validate_catalog_with_level(&catalog, &coverage, &repo.root, ValidationLevel::Complete)
+                .expect_err("unobserved required groups must not pass complete mode");
+        assert!(
+            errors.iter().any(|error| {
+                error == "required catalog group block_states status NOT_STARTED is not PASS"
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn inventory_level_rejects_downgraded_required_group() {
+        let repo = TestRepo::new();
+        let sheet = "docs/compat/features/BLOCK-001.md";
+        write_behavior_sheet(&repo, sheet);
+        let (mut catalog, coverage) = catalog_with_block_sheet(sheet);
+        catalog["groups"][0]["required"] = json!(false);
+        let errors = validate_catalog(&catalog, &coverage, &repo.root)
+            .expect_err("required group cannot be downgraded");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error == "catalog group blocks must be required"),
+            "{errors:?}"
+        );
     }
 
     #[cfg(unix)]
