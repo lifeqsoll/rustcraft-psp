@@ -324,8 +324,8 @@ pub(crate) fn shape_for_state(
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
-        0 if state.metadata() == 0 => BlockShape::EMPTY,
-        1 | 43 => BlockShape::FULL,
+        0 | 8..=11 => BlockShape::EMPTY,
+        1 | 2 | 3 | 7 | 12..=16 | 21 | 24 | 43 | 56 | 73 | 82 => BlockShape::FULL,
         44 if state.metadata() & 0x08 == 0 => BlockShape::LOWER_SLAB,
         44 => BlockShape::UPPER_SLAB,
         id if is_stair_id(id) => stair_shape(chunks, position, state)?,

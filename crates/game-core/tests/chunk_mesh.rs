@@ -5,6 +5,8 @@ use rustcraft_core::chunk_mesh::{ChunkMesh, ChunkMeshError, MAX_SECTION_MESH_VER
 use rustcraft_core::chunks::{
     ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
 };
+use rustcraft_core::debug_world::ChunkBackedDebugScene;
+use rustcraft_core::math::{Aabb, DVec3};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
 fn store(chunks: usize, sections: usize, section_bytes: usize) -> ChunkStore {
@@ -318,6 +320,91 @@ fn chunk_mesh_treats_the_legacy_double_stone_slab_as_a_full_cube() {
 }
 
 #[test]
+fn saved_world_cube_and_fluid_shapes_match_the_152_collision_oracle() {
+    let fixture = include_str!("fixtures/mc152-saved-world-collision-shapes.csv");
+    let rows: Vec<_> = fixture
+        .lines()
+        .skip(1)
+        .map(|line| line.split(',').collect::<Vec<_>>())
+        .collect();
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let mut blocks = Vec::new();
+    let mut full_cube_count = 0;
+
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.len(), 8);
+        let legacy_id = row[0].parse::<u16>().unwrap();
+        let position = BlockPos::new(1 + (index as i32 % 4) * 3, 1, 1 + (index as i32 / 4) * 3);
+        chunks
+            .set_block(position, BlockState::from_raw(legacy_id))
+            .unwrap();
+        blocks.push((position, row));
+        if row[1] == "full_cube" {
+            full_cube_count += 1;
+        }
+    }
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, full_cube_count * 36).unwrap();
+    assert_eq!(mesh.vertices().len(), full_cube_count * 36);
+    let mut collision_shapes = [Aabb::EMPTY; 2];
+    for (position, row) in blocks {
+        let query = Aabb::new(
+            DVec3::new(
+                f64::from(position.x) + 0.1,
+                f64::from(position.y) + 0.1,
+                f64::from(position.z) + 0.1,
+            ),
+            DVec3::new(
+                f64::from(position.x) + 0.9,
+                f64::from(position.y) + 0.9,
+                f64::from(position.z) + 0.9,
+            ),
+        )
+        .unwrap();
+        let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(
+            &chunks,
+            query,
+            &mut collision_shapes,
+        )
+        .unwrap();
+        if row[1] == "null" {
+            assert_eq!(count, 0, "legacy block ID {}", row[0]);
+            continue;
+        }
+
+        assert_eq!(count, 1, "legacy block ID {}", row[0]);
+        let expected: Vec<f64> = row[2..8]
+            .iter()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        let shape = collision_shapes[0];
+        let actual = [
+            shape.min().x,
+            shape.min().y,
+            shape.min().z,
+            shape.max().x,
+            shape.max().y,
+            shape.max().z,
+        ];
+        let origin = [
+            f64::from(position.x),
+            f64::from(position.y),
+            f64::from(position.z),
+        ];
+        for axis in 0..6 {
+            let expected_world = expected[axis] + origin[axis % 3];
+            assert_eq!(
+                actual[axis], expected_world,
+                "legacy block ID {} axis {axis}",
+                row[0]
+            );
+        }
+    }
+}
+
+#[test]
 fn chunk_mesh_matches_original_stair_masks_for_all_directions_and_stair_ids() {
     let stair_ids = [53, 67, 108, 109, 114, 128, 134, 135, 136, 156];
     let expected_direction_masks = [0xaf, 0x5f, 0xcf, 0x3f, 0xfa, 0xf5, 0xfc, 0xf3];
@@ -510,14 +597,15 @@ fn chunk_mesh_rejects_block_states_without_a_verified_shape() {
     let mut chunks = store(1, 1, 8192);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
     chunks
-        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(2))
+        // Leaves have a non-cube shape that this verified set does not cover.
+        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(18))
         .unwrap();
     make_ready(&mut chunks, handle);
 
     assert_eq!(
         ChunkMesh::build(&chunks, handle, 0, 128),
         Err(ChunkMeshError::UnsupportedBlockState(BlockState::from_raw(
-            2
+            18
         )))
     );
 }

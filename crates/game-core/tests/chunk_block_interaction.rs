@@ -163,8 +163,10 @@ fn chunk_ray_trace_fails_explicitly_on_missing_invalid_or_unsupported_data() {
         Err(BlockInteractionError::Ray(RayError::InvalidRange))
     );
 
+    // Leaves have a non-cube historical collision shape and are not part of
+    // the currently verified cube/slab/stair shape set.
     chunks
-        .set_block(BlockPos::new(1, 33, 0), BlockState::from_raw(2))
+        .set_block(BlockPos::new(1, 33, 0), BlockState::from_raw(18))
         .unwrap();
     let unsupported = Ray::new(DVec3::new(1.5, 33.5, 0.5), DVec3::new(-1.0, 0.0, 0.0)).unwrap();
     assert_eq!(

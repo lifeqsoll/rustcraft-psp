@@ -14,7 +14,8 @@ use rustcraft_core::{
     blocks::BlockState,
     chunk_mesh::{ChunkMesh, ChunkMeshError},
     chunks::{
-        ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
+        BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
+        GenerationOutcome,
     },
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     math::{Aabb, DVec3},
@@ -27,15 +28,17 @@ use rustcraft_platform_api::{
     PlatformError, PlatformResult, RenderPass, RenderVertex, Renderer, SeekFrom, Storage,
     TextureData, TextureFormat,
     input_mapper::{ControllerMapper, InputContext},
-    write_all,
+    read_exact, write_all,
 };
 use rustcraft_platform_psp::{
     PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
 };
+use rustcraft_save_anvil::{RegionLimits, import_region_chunk};
 
 const CHUNK_COUNT: usize = 4;
-const CHUNK_MESH_VERTEX_BUDGET: usize = 4096;
-const RENDERER_MESHES: usize = CHUNK_COUNT + 2;
+const SAVED_WORLD_MESHES: usize = 18;
+const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
+const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 2;
 const RENDERER_VERTICES: usize = 8192;
 const RENDERER_TEXTURE_BYTES: usize = 16 * 16 * 4;
 const COLLISION_SHAPES: usize = 256;
@@ -44,21 +47,75 @@ const LOG_INTERVAL_MICROS: u64 = 5_000_000;
 const LOG_MAX_BYTES: u64 = 256 * 1024;
 const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
 const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
+const SAVED_REGION_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/r.-1.-1.mca";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
 
 type HardwareRenderer = PspRenderer<RENDERER_MESHES, RENDERER_VERTICES, 1, RENDERER_TEXTURE_BYTES>;
 
+struct WorldMesh {
+    handle: rustcraft_platform_api::MeshHandle,
+    chunk: ChunkHandle,
+    section_y: u8,
+    vertices: usize,
+}
+
 struct InteractiveWorld {
     chunks: ChunkStore,
     chunk_handles: Vec<ChunkHandle>,
-    mesh_handles: [Option<rustcraft_platform_api::MeshHandle>; CHUNK_COUNT],
-    vertices: [usize; CHUNK_COUNT],
+    meshes: Vec<WorldMesh>,
 }
 
 impl InteractiveWorld {
-    fn build() -> PlatformResult<Self> {
+    fn build_saved(storage: &mut PspStorage) -> PlatformResult<(Self, DVec3)> {
+        let region_bytes = read_saved_region(storage)?;
+        let positions = [
+            ChunkPos::new(-25, -22),
+            ChunkPos::new(-24, -22),
+            ChunkPos::new(-25, -21),
+            ChunkPos::new(-24, -21),
+        ];
+        let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
+            CHUNK_COUNT,
+            64,
+            64 * 8192,
+            CHUNK_COUNT,
+        ))
+        .map_err(chunk_error)?;
+        let mut chunk_handles = Vec::new();
+        chunk_handles
+            .try_reserve_exact(CHUNK_COUNT)
+            .map_err(|_| allocation_error())?;
+        for position in positions {
+            let report = import_region_chunk(&region_bytes, position, &mut chunks)
+                .map_err(|_| invalid_error(Operation::Read))?;
+            chunks
+                .advance_lifecycle(report.handle, ChunkLifecycle::MeshPending)
+                .map_err(chunk_error)?;
+            chunks
+                .advance_lifecycle(report.handle, ChunkLifecycle::Ready)
+                .map_err(chunk_error)?;
+            chunk_handles.push(report.handle);
+        }
+        drop(region_bytes);
+
+        let spawn = find_saved_world_spawn(&chunks)?;
+        let mut meshes = Vec::new();
+        meshes
+            .try_reserve_exact(SAVED_WORLD_MESHES)
+            .map_err(|_| allocation_error())?;
+        Ok((
+            Self {
+                chunks,
+                chunk_handles,
+                meshes,
+            },
+            spawn,
+        ))
+    }
+
+    fn build_synthetic() -> PlatformResult<Self> {
         let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
             CHUNK_COUNT,
             CHUNK_COUNT,
@@ -170,8 +227,7 @@ impl InteractiveWorld {
         Ok(Self {
             chunks,
             chunk_handles,
-            mesh_handles: [None; CHUNK_COUNT],
-            vertices: [0; CHUNK_COUNT],
+            meshes: Vec::new(),
         })
     }
 
@@ -180,36 +236,120 @@ impl InteractiveWorld {
         renderer: &mut HardwareRenderer,
         texture: rustcraft_platform_api::TextureHandle,
     ) -> PlatformResult<()> {
-        for handle in self.mesh_handles.iter_mut().flatten() {
-            renderer.release_mesh(*handle)?;
+        for mesh in &self.meshes {
+            renderer.release_mesh(mesh.handle)?;
         }
-        self.mesh_handles = [None; CHUNK_COUNT];
-        self.vertices = [0; CHUNK_COUNT];
+        self.meshes.clear();
 
-        for index in 0..CHUNK_COUNT {
-            let handle = self.chunk_handles[index];
-            let mesh = ChunkMesh::build(&self.chunks, handle, 0, CHUNK_MESH_VERTEX_BUDGET)
-                .map_err(mesh_error)?;
-            let mut vertices = Vec::new();
-            vertices
-                .try_reserve_exact(mesh.vertices().len())
-                .map_err(|_| allocation_error())?;
-            vertices.extend(
-                mesh.vertices()
-                    .iter()
-                    .map(|vertex| RenderVertex::new(vertex.uv, vertex.color, vertex.position)),
-            );
-            let vertex_count = vertices.len();
-            let data = MeshData::new(&vertices, Some(texture), RenderPass::Opaque)?;
-            self.mesh_handles[index] = Some(renderer.upload_mesh(data)?);
-            self.vertices[index] = vertex_count;
+        for &chunk in &self.chunk_handles {
+            for section_y in 0..16 {
+                if self
+                    .chunks
+                    .section_storage_kind(chunk, section_y)
+                    .map_err(chunk_error)?
+                    .is_none()
+                {
+                    continue;
+                }
+                let mesh =
+                    ChunkMesh::build(&self.chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
+                        .map_err(mesh_error)?;
+                if mesh.vertices().is_empty() {
+                    continue;
+                }
+                if self.meshes.len() == SAVED_WORLD_MESHES {
+                    return Err(allocation_error());
+                }
+                let mut vertices = Vec::new();
+                vertices
+                    .try_reserve_exact(mesh.vertices().len())
+                    .map_err(|_| allocation_error())?;
+                vertices.extend(
+                    mesh.vertices()
+                        .iter()
+                        .map(|vertex| RenderVertex::new(vertex.uv, vertex.color, vertex.position)),
+                );
+                let vertex_count = vertices.len();
+                let data = MeshData::new(&vertices, Some(texture), RenderPass::Opaque)?;
+                let handle = renderer.upload_mesh(data)?;
+                self.meshes.push(WorldMesh {
+                    handle,
+                    chunk,
+                    section_y,
+                    vertices: vertex_count,
+                });
+            }
         }
         Ok(())
     }
 
     fn vertex_count(&self) -> usize {
-        self.vertices.iter().sum()
+        self.meshes.iter().map(|mesh| mesh.vertices).sum()
     }
+}
+
+fn read_saved_region(storage: &mut PspStorage) -> PlatformResult<Vec<u8>> {
+    let file = storage.open(SAVED_REGION_PATH, OpenOptions::READ)?;
+    let result = (|| {
+        let length = storage.seek(file, 0, SeekFrom::End)?;
+        if length < 8192 || length > RegionLimits::DEFAULT.max_file_bytes as u64 {
+            return Err(invalid_error(Operation::Read));
+        }
+        storage.seek(file, 0, SeekFrom::Start)?;
+        let length = usize::try_from(length).map_err(|_| invalid_error(Operation::Read))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| allocation_error())?;
+        bytes.resize(length, 0);
+        read_exact(storage, file, &mut bytes)?;
+        Ok(bytes)
+    })();
+    let close = storage.close(file);
+    match (result, close) {
+        (Ok(bytes), Ok(())) => Ok(bytes),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+fn find_saved_world_spawn(chunks: &ChunkStore) -> PlatformResult<DVec3> {
+    const CENTER_X: i32 = -384;
+    const CENTER_Z: i32 = -336;
+    for radius in 0..=16_i32 {
+        for offset_z in -radius..=radius {
+            for offset_x in -radius..=radius {
+                if offset_x.abs().max(offset_z.abs()) != radius {
+                    continue;
+                }
+                let x = CENTER_X + offset_x;
+                let z = CENTER_Z + offset_z;
+                for ground_y in (0..254).rev() {
+                    let BlockQuery::Loaded(ground) = chunks.block(BlockPos::new(x, ground_y, z))
+                    else {
+                        continue;
+                    };
+                    let ground_id = ground.legacy_id().raw();
+                    if ground.raw() == 0 || matches!(ground_id, 8..=11) {
+                        continue;
+                    }
+                    if chunks.block(BlockPos::new(x, ground_y + 1, z))
+                        != BlockQuery::Loaded(BlockState::from_raw(0))
+                        || chunks.block(BlockPos::new(x, ground_y + 2, z))
+                            != BlockQuery::Loaded(BlockState::from_raw(0))
+                    {
+                        continue;
+                    }
+                    return Ok(DVec3::new(
+                        f64::from(x) + 0.5,
+                        f64::from(ground_y + 1),
+                        f64::from(z) + 0.5,
+                    ));
+                }
+            }
+        }
+    }
+    Err(invalid_error(Operation::Read))
 }
 
 struct RuntimeStats {
@@ -312,7 +452,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     log.line(
         storage,
         format_args!(
-            "session,build={},config=interactive_synthetic_2x2,profile=1.5.2-target,firmware=0x{:08x},model=not_exposed,started_us={},free_ram={},largest_block={},edram={}",
+            "session,build={},config=interactive_saved_2x2,profile=1.5.2-target,firmware=0x{:08x},model=not_exposed,started_us={},free_ram={},largest_block={},edram={}",
             BUILD_ID,
             unsafe { psp::sys::sceKernelDevkitVersion() },
             started,
@@ -329,9 +469,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut initial_diagnostics = PspDiagnostics::new(&heap);
     let initial_memory = initial_diagnostics.memory_snapshot()?;
     let mut stats = RuntimeStats::new(started, initial_memory);
+    let (mut world, saved_spawn) = InteractiveWorld::build_saved(storage)?;
     let mut renderer = Box::try_new(HardwareRenderer::new()?).map_err(|_| allocation_error())?;
     let renderer_bytes = size_of::<HardwareRenderer>() as u64;
-    let mut world = InteractiveWorld::build()?;
     let mut texture_pixels = AlignedTexture([0; RENDERER_TEXTURE_BYTES]);
     make_stone_texture(&mut texture_pixels.0);
     let texture = renderer.upload_texture(TextureData::new(
@@ -363,12 +503,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         .map_err(tick_clock_error)?;
     let mut input = InputTracker::new(PspInput::initialize()?);
     let mut lifecycle = PspLifecycle::register()?;
-    let mut player = PlayerController::new_with_vertical_state(
-        DVec3::new(0.5, 2.6200000047683716, 0.5),
-        0.0,
-        true,
-    )
-    .map_err(player_error)?;
+    let mut player =
+        PlayerController::new_with_vertical_state(saved_spawn, 0.0, true).map_err(player_error)?;
     let mut collision_buffer = [Aabb::EMPTY; COLLISION_SHAPES];
     let mut target = None;
     let mut show_diagnostics = true;
@@ -737,21 +873,21 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
         let hud_transform = hud_model(&player_view)?;
         renderer.begin_frame(&camera, rgba(119, 171, 221, 255))?;
-        for index in 0..CHUNK_COUNT {
-            let mesh = world.mesh_handles[index].ok_or_else(|| invalid_error(Operation::Render))?;
+        for mesh in &world.meshes {
             let chunk_position = world
                 .chunks
-                .position(world.chunk_handles[index])
+                .position(mesh.chunk)
                 .map_err(|_| invalid_error(Operation::Render))?;
             let chunk_origin = chunk_position
                 .block_origin()
                 .map_err(|_| invalid_error(Operation::Render))?;
             let transform = Matrix4::translation(
                 (i64::from(chunk_origin.x) - i64::from(player_view.render_origin.x)) as f32,
-                (i64::from(chunk_origin.y) - i64::from(player_view.render_origin.y)) as f32,
+                (i64::from(chunk_origin.y + i32::from(mesh.section_y) * 16)
+                    - i64::from(player_view.render_origin.y)) as f32,
                 (i64::from(chunk_origin.z) - i64::from(player_view.render_origin.z)) as f32,
             )?;
-            renderer.draw_mesh(mesh, &transform)?;
+            renderer.draw_mesh(mesh.handle, &transform)?;
         }
         if let Some(hit) = target {
             let origin = player_view.render_origin;

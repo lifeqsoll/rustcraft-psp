@@ -10,6 +10,7 @@ psp = { git = "https://github.com/AndrewAltimit/rust-psp", rev = "e4cc06f6fa50fa
 rustcraft-platform-api = { path = "../../crates/platform-api" }
 rustcraft-platform-psp = { path = "../../crates/platform-psp" }
 rustcraft-core = { path = "../../crates/game-core" }
+rustcraft-save-anvil = { path = "../../crates/save-anvil" }
 libm = "=0.2.16"
 
 [features]

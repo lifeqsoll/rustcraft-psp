@@ -43,6 +43,11 @@ hotbar selection, pause/quick actions, trigger chords, and provisional
 double-forward sprint-request recognition; the sprint request is logged because
 sprint physics and oracle-verified timing are still incomplete. See
 [`docs/hardware/interactive-test-build.md`](../../docs/hardware/interactive-test-build.md).
+The current interactive profile reads a copied Minecraft 1.5.2 `r.-1.-1.mca`
+from `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` and renders four fixed adjacent
+chunks around `(-25,-22)`. The verified view contains 18 populated sections.
+The profile is a saved-world vertical slice; it still uses the synthetic stone
+texture and does not stream, write edits back to Anvil, or load player data.
 `TickClock` controls when movement steps occur. The fixed-tick action queue
 retains short jump and block-action presses until the next simulation step.
 Sneak physics, sprint gesture/physics, historical 1.5.2 movement beyond the

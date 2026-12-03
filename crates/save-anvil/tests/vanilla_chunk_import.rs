@@ -1,4 +1,5 @@
 use rustcraft_core::blocks::BlockState;
+use rustcraft_core::chunk_mesh::ChunkMesh;
 use rustcraft_core::chunks::{BlockQuery, ChunkLifecycle, ChunkStore, ChunkStoreConfig};
 use rustcraft_core::world::{BlockPos, ChunkPos, RegionChunkPos, RegionPos};
 use rustcraft_save_anvil::{RegionFile, RegionLimits, import_region_chunk};
@@ -91,10 +92,62 @@ fn imports_a_verified_vanilla_chunk_into_world_ready_chunk_store() {
                 let (sample_pos, sample_state) = sample.unwrap();
                 assert_eq!(chunks.block(sample_pos), BlockQuery::Loaded(sample_state));
                 assert_ne!(sample_state, BlockState::from_raw(0));
+                let mut mesh_vertices = 0;
+                let mut section_vertices = Vec::new();
+                for section_y in 0..16 {
+                    if chunks
+                        .section_storage_kind(report.handle, section_y)
+                        .unwrap()
+                        .is_some()
+                    {
+                        let mesh = ChunkMesh::build(&chunks, report.handle, section_y, 32_768)
+                            .expect("mesh imported saved section with oracle-backed shapes");
+                        mesh_vertices += mesh.vertices().len();
+                        section_vertices.push((section_y, mesh.vertices().len()));
+                    }
+                }
+                assert!(mesh_vertices > 0);
                 println!(
-                    "imported saved chunk {position:?}: {} sections, {} non-air block states, {} Add arrays, source {path:?}",
-                    report.section_count, report.non_air_blocks, report.sections_with_add
+                    "imported and meshed saved chunk {position:?}: {} sections, {} non-air block states, {} Add arrays, {mesh_vertices} vertices per_section={section_vertices:?}, source {path:?}",
+                    report.section_count, report.non_air_blocks, report.sections_with_add,
                 );
+
+                let mut nearby =
+                    ChunkStore::new(ChunkStoreConfig::new(4, 64, 64 * 8192, 4)).unwrap();
+                let mut nearby_chunks = Vec::new();
+                for dz in 0..2 {
+                    for dx in 0..2 {
+                        let nearby_position = ChunkPos::new(position.x + dx, position.z + dz);
+                        let nearby_report =
+                            import_region_chunk(&bytes, nearby_position, &mut nearby)
+                                .expect("import adjacent saved chunk for the world view");
+                        nearby_chunks.push((nearby_report.handle, nearby_report.section_count));
+                    }
+                }
+                for (handle, _) in &nearby_chunks {
+                    for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+                        nearby.advance_lifecycle(*handle, next).unwrap();
+                    }
+                }
+                let mut nearby_sections = 0;
+                let mut nearby_vertices = 0;
+                for (handle, _) in nearby_chunks {
+                    for section_y in 0..16 {
+                        if nearby
+                            .section_storage_kind(handle, section_y)
+                            .unwrap()
+                            .is_some()
+                        {
+                            let mesh = ChunkMesh::build(&nearby, handle, section_y, 8192)
+                                .expect("mesh adjacent saved section within the runtime budget");
+                            nearby_sections += 1;
+                            nearby_vertices += mesh.vertices().len();
+                        }
+                    }
+                }
+                assert_eq!(nearby_sections, 18);
+                assert!(nearby_vertices > mesh_vertices);
+                println!("saved 2x2 view: {nearby_sections} sections, {nearby_vertices} vertices");
                 return;
             }
         }

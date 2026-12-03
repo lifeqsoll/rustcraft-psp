@@ -85,7 +85,8 @@ fn chunk_scene_collision_query_preserves_unloaded_and_unsupported_states() {
     scene
         .set_block(
             BlockPos::new(7, 2, 7),
-            rustcraft_core::blocks::BlockState::from_raw(2),
+            // Leaves are outside the current oracle-verified shape set.
+            rustcraft_core::blocks::BlockState::from_raw(18),
         )
         .unwrap();
     let unsupported = Aabb::new(DVec3::new(6.9, 1.9, 6.9), DVec3::new(8.1, 3.1, 8.1)).unwrap();
