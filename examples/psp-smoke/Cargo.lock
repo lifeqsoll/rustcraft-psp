@@ -81,6 +81,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustcraft-core"
+version = "0.1.0"
+
+[[package]]
 name = "rustcraft-platform-api"
 version = "0.1.0"
 
@@ -97,6 +101,7 @@ name = "rustcraft-psp-smoke"
 version = "0.1.0"
 dependencies = [
  "psp",
+ "rustcraft-core",
  "rustcraft-platform-api",
  "rustcraft-platform-psp",
 ]

@@ -3,6 +3,10 @@
 
 psp::module!("rustcraft_smoke", 1, 0);
 
+use rustcraft_core::{
+    ActionStream, ActionStreamError, InputAction, SemanticButton, TICK_DURATION_MICROS, TickClock,
+    TickClockError, TickProgress,
+};
 use rustcraft_platform_api::{
     Audio, AudioChannels, Camera, Clock, Diagnostics, DirectoryEntry, ErrorKind, FrameMetrics,
     HeapAccounting, InputTracker, Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock,
@@ -19,6 +23,7 @@ const FINAL_FILE: &str = "ms0:/PSP/SAVEDATA/RUSTCRAFT_A04/platform-probe.bin";
 const FINAL_NAME: &[u8] = b"platform-probe.bin";
 const PROBE: &[u8] = b"RustCraft PSP A04 platform probe\n";
 const PASS_MARKER: &[u8] = b"A04_DIAGNOSTIC_PASS\n";
+const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const RUN_WINDOW_MICROS: u64 = 10_000_000;
 const AUDIO_TEST_FRAMES: usize = 2048;
 const AUDIO_TEST_BLOCKS: usize = 11;
@@ -55,6 +60,21 @@ fn run_diagnostic() -> PlatformResult<()> {
 
     let mut clock = MonotonicClock::new(PspClock);
     let started = clock.now_micros()?;
+    let mut tick_clock = TickClock::new();
+    tick_clock
+        .advance_to(started, 0)
+        .map_err(core_clock_error)?;
+    let mut core_actions = ActionStream::<2>::new();
+    core_actions
+        .enqueue(
+            1,
+            InputAction::SetButton {
+                button: SemanticButton::Jump,
+                pressed: true,
+            },
+        )
+        .map_err(core_action_error)?;
+    let mut core_actions_processed = 0_u32;
     let mut input = InputTracker::new(PspInput::initialize()?);
     let mut lifecycle = PspLifecycle::register()?;
 
@@ -228,6 +248,7 @@ fn run_diagnostic() -> PlatformResult<()> {
                 psp::dprintln!("A04_LIFECYCLE_SUSPEND_FLUSHED");
             }
             if events.contains(LifecycleEvents::RESUMED) {
+                tick_clock.resync_after_suspend(clock.now_micros()?);
                 psp::dprintln!("A04_LIFECYCLE_RESUMED");
             }
             if events.contains(LifecycleEvents::EXIT_REQUESTED) {
@@ -261,6 +282,8 @@ fn run_diagnostic() -> PlatformResult<()> {
             }
 
             let now = clock.now_micros()?;
+            let tick_progress = tick_clock.advance_to(now, 4).map_err(core_clock_error)?;
+            core_actions_processed += drain_core_actions(&mut core_actions, tick_progress);
             if now.saturating_sub(started) >= RUN_WINDOW_MICROS {
                 break;
             }
@@ -291,6 +314,19 @@ fn run_diagnostic() -> PlatformResult<()> {
             frame_metrics.average_frame_micros(),
             frame_metrics.worst_frame_micros()
         );
+        if core_actions_processed != 1 || tick_clock.tick_index() == 0 {
+            return Err(PlatformError::new(
+                Operation::Input,
+                ErrorKind::InvalidValue,
+                0,
+            ));
+        }
+        psp::dprintln!(
+            "B01_CORE_PASS ticks={} actions={} backlog_us={}",
+            tick_clock.tick_index(),
+            core_actions_processed,
+            tick_clock.backlog_micros()
+        );
         renderer.release_mesh(cube)?;
         renderer.release_mesh(triangle)?;
         renderer.release_texture(texture)?;
@@ -317,6 +353,13 @@ fn run_diagnostic() -> PlatformResult<()> {
         render_record[52..56].copy_from_slice(&layout.total_bytes().to_le_bytes());
         render_record[56..60].copy_from_slice(&layout.remaining_bytes().to_le_bytes());
         write_all(&mut storage, file, &render_record)?;
+        let mut core_record = [0_u8; 32];
+        core_record[..8].copy_from_slice(CORE_RECORD_MAGIC);
+        core_record[8..16].copy_from_slice(&tick_clock.tick_index().to_le_bytes());
+        core_record[16..20].copy_from_slice(&core_actions_processed.to_le_bytes());
+        core_record[20..28].copy_from_slice(&tick_clock.backlog_micros().to_le_bytes());
+        core_record[28..32].copy_from_slice(&(TICK_DURATION_MICROS as u32).to_le_bytes());
+        write_all(&mut storage, file, &core_record)?;
         write_all(&mut storage, file, PASS_MARKER)
     });
     let flush_result = storage.flush(file);
@@ -325,6 +368,43 @@ fn run_diagnostic() -> PlatformResult<()> {
     flush_result?;
     close_result?;
     Ok(())
+}
+
+fn core_clock_error(error: TickClockError) -> PlatformError {
+    let kind = match error {
+        TickClockError::TimeRegression => ErrorKind::ClockRegression,
+        TickClockError::AccumulatorOverflow | TickClockError::TickOverflow => ErrorKind::Overflow,
+    };
+    PlatformError::new(Operation::Clock, kind, 0)
+}
+
+fn core_action_error(error: ActionStreamError) -> PlatformError {
+    let kind = match error {
+        ActionStreamError::Full => ErrorKind::BudgetExceeded,
+        ActionStreamError::InvalidTick
+        | ActionStreamError::TickOrder
+        | ActionStreamError::SequenceExhausted => ErrorKind::InvalidValue,
+    };
+    PlatformError::new(Operation::Input, kind, 0)
+}
+
+fn drain_core_actions(stream: &mut ActionStream<2>, progress: TickProgress) -> u32 {
+    let mut count = 0;
+    if let Some(first_tick) = progress.first_tick {
+        for offset in 0..progress.executed_ticks {
+            let tick = first_tick + u64::from(offset);
+            while let Some(event) = stream.pop_due(tick) {
+                psp::dprintln!(
+                    "B01_ACTION sequence={} tick={} action={:?}",
+                    event.sequence,
+                    event.tick,
+                    event.action
+                );
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 fn remove_if_present(storage: &mut PspStorage, path: &str) -> PlatformResult<()> {

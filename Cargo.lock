@@ -33,6 +33,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustcraft-core"
+version = "0.1.0"
+
+[[package]]
+name = "rustcraft-desktop"
+version = "0.1.0"
+dependencies = [
+ "rustcraft-core",
+]
+
+[[package]]
 name = "rustcraft-platform-api"
 version = "0.1.0"
 
