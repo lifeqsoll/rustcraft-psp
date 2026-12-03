@@ -1,0 +1,12 @@
+[package]
+name = "rustcraft-platform-psp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+rustcraft-platform-api = { path = "../platform-api" }
+psp = { git = "https://github.com/AndrewAltimit/rust-psp", rev = "e4cc06f6fa50fa45dc3ae8b332e8a2b67625f588" }
+
+[workspace]

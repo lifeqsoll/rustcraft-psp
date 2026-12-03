@@ -43,3 +43,20 @@ Run the clean/build/package sequence twice and compare the SHA-256 output for th
 - The final PBP is 246,568 bytes, with a 336-byte PARAM.SFO; independent parsing found `MEMSIZE=1` and confirmed DATA.PSP is byte-identical to the built PRX.
 - Two clean builds produced identical SHA-256 values: final PBP `4b4ca48dfd9d0f0116f873e293938c99d3fc356de9dd5045f2ef46abb0cce05b`, PRX `661a01ab852f37b984a4dc62178bd5698d07d225c354f48cfb10df4d697b0d1d`, ELF `a5f6f6ccdbf36d7c8e445c697d97382313632bc6f05b7acf019f5998cf7f7671`.
 - No physical PSP or emulator run was performed. `MEMSIZE=1` is verified in the packaged metadata; available user memory, firmware behavior and allocator budget still require real PSP-3000 diagnostics under A05.
+
+## A03 platform diagnostic
+
+`examples/psp-smoke` now uses the portable `rustcraft-platform-api` and the
+separate `rustcraft-platform-psp` backend. The user-mode diagnostic samples
+monotonic time and controller state, registers exit/power callbacks, queries
+free RAM/largest RAM block/eDRAM, creates and lists a Memory Stick directory,
+checks file write/read/seek, renames the file, synchronizes `ms0:`, and writes
+an explicit pass marker. Its PPSSPP run and log are recorded privately in
+`.agent-private/runs/2026-12-03-a03-platform.json`; the emulator does not satisfy
+the physical-device gate in A05.
+
+The A03 run built a MIPS R3000 user-mode PRX and packaged it with
+`MEMSIZE=1`. Host mock tests cover partial and failing I/O, lifecycle flags,
+input transitions, clock regression, checked heap quotas, and separate memory
+metrics. The `tracked_heap_bytes` field reports RustCraft-managed quota usage;
+it does not claim to include SDK/runtime allocations.

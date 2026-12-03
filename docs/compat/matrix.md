@@ -14,6 +14,6 @@ This page reports evidence, not intended features. A07 now exports a sanitized s
 | World generation, simulation, redstone, saves | No implementation or compatibility evidence | B–G task stages |
 | Assets, rendering, audio, UI | No product implementation or device evidence | I/J task stages |
 | Protocol 61 / local LAN | No codec or device evidence | K task stage |
-| PSP-3000 build and runtime | Pinned cross-build, user-mode PRX, and `MEMSIZE=1` EBOOT package verified; PPSSPP 1.20.4 booted only the synthetic A02 memory-test PBP; no gameplay EBOOT or physical-device run | Runtime, usable memory and allocator budget remain A05/device gates |
+| PSP platform layer | A03 user-mode diagnostic EBOOT booted in PPSSPP 1.20.4; timer/input polling, callback registration/dispatch, Memory Stick read/write/seek/sync/directory/rename, and separate RAM/VRAM queries completed | Rendering/audio belong to A04; physical PSP-3000 and real suspend/resume remain A05/device gates |
 
 No gameplay compatibility is currently claimed. A host test, emulator run, or source inventory alone cannot satisfy PSP or full-release gates. See `SPEC.md` §§23–24 and the private ledger for dependencies and evidence status.
