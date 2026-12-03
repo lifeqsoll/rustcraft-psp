@@ -73,6 +73,69 @@ fn unloaded_chunks_are_not_air_and_signed_requests_are_idempotent() {
 }
 
 #[test]
+fn disk_loading_stays_unpublished_and_clean_until_ready() {
+    let mut chunks = store(1, 2, 16_384, 1);
+    let handle = chunks.request_chunk(ChunkPos::new(-1, 0)).unwrap();
+    let block = BlockPos::new(-1, 20, 3);
+    let state = BlockState::from_raw(0xa123);
+
+    chunks.begin_chunk_load(handle).unwrap();
+    assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Loading));
+    chunks.load_block(handle, block, state).unwrap();
+    assert!(!chunks.is_dirty(handle).unwrap());
+    assert_eq!(chunks.block(block), BlockQuery::Unloaded);
+    assert_eq!(
+        chunks.resident_block(handle, block),
+        Ok(BlockQuery::Loaded(state))
+    );
+
+    for next in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, next).unwrap();
+    }
+    assert_eq!(chunks.block(block), BlockQuery::Loaded(state));
+    assert!(!chunks.is_dirty(handle).unwrap());
+}
+
+#[test]
+fn retrying_a_failed_disk_load_discards_private_partial_sections() {
+    let mut chunks = store(1, 1, 8192, 1);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let old_block = BlockPos::new(1, 2, 3);
+    let new_block = BlockPos::new(4, 5, 6);
+
+    chunks.begin_chunk_load(handle).unwrap();
+    chunks
+        .load_block(handle, old_block, BlockState::from_raw(1))
+        .unwrap();
+    assert_eq!(chunks.section_count(), 1);
+    chunks.fail_chunk_load(handle).unwrap();
+    assert_eq!(chunks.block(old_block), BlockQuery::Unloaded);
+
+    chunks.begin_chunk_load(handle).unwrap();
+    assert_eq!(chunks.section_count(), 0);
+    assert_eq!(
+        chunks.resident_block(handle, old_block),
+        Ok(BlockQuery::Loaded(BlockState::from_raw(0)))
+    );
+    chunks
+        .load_block(handle, new_block, BlockState::from_raw(2))
+        .unwrap();
+    assert_eq!(
+        chunks.resident_block(handle, old_block),
+        Ok(BlockQuery::Loaded(BlockState::from_raw(0)))
+    );
+    assert_eq!(
+        chunks.resident_block(handle, new_block),
+        Ok(BlockQuery::Loaded(BlockState::from_raw(2)))
+    );
+    assert!(!chunks.is_dirty(handle).unwrap());
+}
+
+#[test]
 fn impossible_chunk_origins_and_out_of_bounds_writes_are_rejected() {
     let mut chunks = store(2, 1, 8192, 1);
     assert_eq!(

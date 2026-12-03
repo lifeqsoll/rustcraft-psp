@@ -47,6 +47,7 @@ impl ChunkStoreConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChunkLifecycle {
     Requested,
+    Loading,
     Generating,
     AwaitingPopulation,
     Lighting,
@@ -265,13 +266,92 @@ impl ChunkStore {
 
     /// Sets one resident block. A successful change marks its chunk dirty.
     pub fn set_block(&mut self, position: BlockPos, state: BlockState) -> Result<(), ChunkError> {
+        self.write_block(position, state, None)
+    }
+
+    /// Begins a synchronous disk load for a requested or failed chunk.
+    ///
+    /// Any sections left by a previously failed load are released before the
+    /// chunk enters `Loading`. The chunk remains invisible to world queries
+    /// until its normal lighting/mesh/ready transitions complete.
+    pub fn begin_chunk_load(&mut self, handle: ChunkHandle) -> Result<(), ChunkError> {
+        let chunk = self.chunk(handle)?;
+        if !matches!(
+            chunk.lifecycle,
+            ChunkLifecycle::Requested | ChunkLifecycle::Failed
+        ) {
+            return Err(ChunkError::InvalidTransition);
+        }
+        if chunk.pin_count != 0 {
+            return Err(ChunkError::ChunkPinned);
+        }
+        let sections = chunk.sections;
+        for section in sections.into_iter().flatten() {
+            self.sections.can_free(section)?;
+        }
+        for section in sections.into_iter().flatten() {
+            self.sections.free(section)?;
+        }
+        let chunk = self.chunk_mut(handle)?;
+        chunk.sections = [None; SECTIONS_PER_CHUNK];
+        chunk.lifecycle = ChunkLifecycle::Loading;
+        chunk.active_job = None;
+        chunk.last_failure = None;
+        chunk.dirty = false;
+        Ok(())
+    }
+
+    /// Stores a block decoded from disk without marking the chunk dirty.
+    pub fn load_block(
+        &mut self,
+        handle: ChunkHandle,
+        position: BlockPos,
+        state: BlockState,
+    ) -> Result<(), ChunkError> {
+        self.write_block(position, state, Some(handle))
+    }
+
+    /// Aborts a failed load. Partial section bytes stay private and are cleared
+    /// by the next `begin_chunk_load` call; they are never world-query visible.
+    pub fn fail_chunk_load(&mut self, handle: ChunkHandle) -> Result<(), ChunkError> {
+        let chunk = self.chunk_mut(handle)?;
+        if chunk.lifecycle != ChunkLifecycle::Loading {
+            return Err(ChunkError::InvalidTransition);
+        }
+        chunk.lifecycle = ChunkLifecycle::Failed;
+        chunk.dirty = false;
+        Ok(())
+    }
+
+    fn write_block(
+        &mut self,
+        position: BlockPos,
+        state: BlockState,
+        loading_handle: Option<ChunkHandle>,
+    ) -> Result<(), ChunkError> {
         if !(0..CHUNK_HEIGHT).contains(&position.y) {
             return Err(ChunkError::BlockOutOfBounds);
         }
-        let chunk_position = position.chunk();
-        let chunk_index = self
-            .find_chunk_slot(chunk_position)
-            .ok_or(ChunkError::ChunkNotResident)?;
+        let chunk_index = if let Some(handle) = loading_handle {
+            let chunk = self.chunk(handle)?;
+            if chunk.lifecycle != ChunkLifecycle::Loading || position.chunk() != chunk.position {
+                return Err(ChunkError::InvalidTransition);
+            }
+            handle.slot
+        } else {
+            let chunk_position = position.chunk();
+            let chunk_index = self
+                .find_chunk_slot(chunk_position)
+                .ok_or(ChunkError::ChunkNotResident)?;
+            if self.chunks[chunk_index]
+                .chunk
+                .as_ref()
+                .is_some_and(|chunk| chunk.lifecycle == ChunkLifecycle::Loading)
+            {
+                return Err(ChunkError::InvalidTransition);
+            }
+            chunk_index
+        };
         let section_y = (position.y / CHUNK_WIDTH) as usize;
         let local = position.local();
         let index = local.section_index();
@@ -335,7 +415,7 @@ impl ChunkStore {
                 .chunk
                 .as_mut()
                 .expect("resident chunk checked above");
-            chunk.dirty = true;
+            chunk.dirty = loading_handle.is_none();
             chunk.revision = next_revision;
         }
         Ok(())
@@ -388,6 +468,7 @@ impl ChunkStore {
         let valid = matches!(
             (chunk.lifecycle, next),
             (ChunkLifecycle::AwaitingPopulation, ChunkLifecycle::Lighting)
+                | (ChunkLifecycle::Loading, ChunkLifecycle::Lighting)
                 | (ChunkLifecycle::Lighting, ChunkLifecycle::MeshPending)
                 | (ChunkLifecycle::MeshPending, ChunkLifecycle::Ready)
                 | (ChunkLifecycle::Ready, ChunkLifecycle::EvictPending)

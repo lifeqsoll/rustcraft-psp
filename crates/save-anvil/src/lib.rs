@@ -8,9 +8,13 @@
 
 extern crate alloc;
 
+mod chunk_import;
 mod compression;
 mod region;
 
+pub use chunk_import::{
+    ChunkImportError, ChunkImportReport, ChunkSchemaError, SectionArrayField, import_region_chunk,
+};
 pub use compression::{CompressionError, CompressionKind, CompressionLimits, compress, decompress};
 pub use region::{RegionChunk, RegionError, RegionFile, RegionLimits};
 

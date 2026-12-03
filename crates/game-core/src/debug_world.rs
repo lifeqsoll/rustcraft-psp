@@ -121,6 +121,7 @@ impl ChunkBackedSceneRecord {
         bytes[16] = self.section_y;
         bytes[17] = match self.lifecycle {
             ChunkLifecycle::Requested => 0,
+            ChunkLifecycle::Loading => 9,
             ChunkLifecycle::Generating => 1,
             ChunkLifecycle::AwaitingPopulation => 2,
             ChunkLifecycle::Lighting => 3,
