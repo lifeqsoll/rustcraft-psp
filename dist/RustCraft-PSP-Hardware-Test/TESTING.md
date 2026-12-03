@@ -33,6 +33,12 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Hold Start for about one second | Exit to XMB; HOME also uses the PSP system exit flow |
 | HOME | Use the PSP system exit flow |
 
+The default camera rates are 180°/s horizontally and 120°/s vertically at the
+20 TPS simulation rate. The camera orientation is rebuilt from the absolute
+YAW and PITCH values each frame. The diagnostics HUD and CSV include both angle
+values. These settings are configurable in code and do not change the control
+layout.
+
 ### PPSSPP on a computer
 
 The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a single trigger held longer than that turns the camera, while a recognized L+R chord suppresses camera rotation for the chord cycle.
@@ -47,7 +53,7 @@ Short jump, attack, and use presses are retained in order until the next 20 TPS 
 
 The current view uses four adjacent saved chunks, with a blue sky and the temporary gray masonry texture. The original Minecraft texture atlas is not connected yet; the same texture is applied to all supported opaque blocks. Water/lava rendering and unsupported block families are still omitted. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts visible and Select toggles it.
 
-The overlay reports FPS, last frame time, measured simulation TPS, current free user RAM, largest contiguous user-memory block, tracked engine-pool usage and peak, framebuffer eDRAM usage/free space, chunk/section counts, vertices/triangles, player coordinates, CPU clock, active input and build ID. The tracked engine-pool number is a partial lower bound: it includes the fixed renderer object and `ChunkStore` section payload, not every small `alloc` allocation. eDRAM values describe the renderer's framebuffer allocation.
+The overlay reports FPS, last frame time, measured simulation TPS, current free user RAM, largest contiguous user-memory block, tracked engine-pool usage and peak, framebuffer eDRAM usage/free space, chunk/section counts, vertices/triangles, player coordinates, YAW, PITCH, CPU clock, active input and build ID. The tracked engine-pool number is a partial lower bound: it includes the fixed renderer object and `ChunkStore` section payload, not every small `alloc` allocation. eDRAM values describe the renderer's framebuffer allocation.
 
 The game appends a compact CSV report at:
 
