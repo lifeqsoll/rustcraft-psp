@@ -39,6 +39,7 @@ const B03_PLAYER_PASS_MARKER: &[u8] = b"B03_PLAYER_PASS\n";
 const B03_COLLISION_PASS_MARKER: &[u8] = b"B03_COLLISION_PASS\n";
 const B03_VERTICAL_PASS_MARKER: &[u8] = b"B03_VERTICAL_PASS\n";
 const B03_WALK_PASS_MARKER: &[u8] = b"B03_WALK_PASS\n";
+const B03_INTERACTION_PASS_MARKER: &[u8] = b"B03_INTERACTION_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
 const D01_RANDOM_EXPECTED: u64 = 0x18f3_b04f_5852_141b;
@@ -132,6 +133,7 @@ fn run_diagnostic() -> PlatformResult<()> {
     verify_chunk_collision_path(&chunk_scene, &mut collision_shape_buffer)?;
     verify_chunk_vertical_path(&chunk_scene, &mut collision_shape_buffer)?;
     verify_chunk_walk_path(&chunk_scene, &mut collision_shape_buffer)?;
+    verify_chunk_interaction_path(&mut chunk_scene)?;
     let initial_chunk_scene_record = chunk_scene.record().map_err(chunk_scene_error)?;
     let mut chunk_scene_record = initial_chunk_scene_record;
     let mut chunk_scene_mesh = upload_chunk_scene(&mut renderer, &chunk_scene)?;
@@ -506,7 +508,8 @@ fn run_diagnostic() -> PlatformResult<()> {
             .ok_or_else(|| PlatformError::new(Operation::Render, ErrorKind::Overflow, 0))?;
         if chunk_scene_frame.frame_count() != expected_frame
             || chunk_scene_record.lifecycle != rustcraft_core::chunks::ChunkLifecycle::Ready
-            || chunk_scene_record.block_revision != 11
+            || initial_chunk_scene_record.block_revision.checked_add(1)
+                != Some(chunk_scene_record.block_revision)
             || chunk_scene_record.occupied_blocks != 11
             || chunk_scene_record.vertex_count != 174
             || chunk_scene_record.mesh_stale
@@ -597,6 +600,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         write_all(&mut storage, file, B03_COLLISION_PASS_MARKER)?;
         write_all(&mut storage, file, B03_VERTICAL_PASS_MARKER)?;
         write_all(&mut storage, file, B03_WALK_PASS_MARKER)?;
+        write_all(&mut storage, file, B03_INTERACTION_PASS_MARKER)?;
         write_all(&mut storage, file, B03_PLAYER_PASS_MARKER)?;
         write_all(&mut storage, file, D01_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
@@ -1024,6 +1028,72 @@ fn verify_chunk_walk_path(
     Ok(())
 }
 
+fn verify_chunk_interaction_path(scene: &mut ChunkBackedDebugScene) -> PlatformResult<()> {
+    let ray = Ray::new(DVec3::new(7.5, 1.5, 4.0), DVec3::new(0.0, 0.0, 1.0))
+        .map_err(b03_ray_error)?;
+    let first = scene
+        .select_block(ray, 5.0)
+        .map_err(chunk_scene_error)?
+        .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::InvalidValue, 0))?;
+    if first.block != BlockPos::new(7, 1, 7)
+        || first.face != rustcraft_core::math::RayFace::North
+    {
+        return Err(PlatformError::new(
+            Operation::Input,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    let (placed, stale_after_place) = scene
+        .place_selected(first, SYNTHETIC_STONE)
+        .map_err(chunk_scene_error)?;
+    if placed != BlockPos::new(7, 1, 6)
+        || !stale_after_place
+        || !scene.refresh_mesh_if_stale().map_err(chunk_scene_error)?
+    {
+        return Err(PlatformError::new(
+            Operation::Render,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    let placed_hit = scene
+        .select_block(ray, 3.0)
+        .map_err(chunk_scene_error)?
+        .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::InvalidValue, 0))?;
+    if placed_hit.block != placed
+        || !scene.break_selected(placed_hit).map_err(chunk_scene_error)?
+        || !scene.refresh_mesh_if_stale().map_err(chunk_scene_error)?
+    {
+        return Err(PlatformError::new(
+            Operation::Render,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    let record = scene.record().map_err(chunk_scene_error)?;
+    if record.occupied_blocks != 10 || record.mesh_stale {
+        return Err(PlatformError::new(
+            Operation::Render,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    psp::dprintln!(
+        "B03_INTERACTION_PASS target=({},{},{}) placed=({},{},{}) broken=({},{},{}) mesh_refreshed=true",
+        first.block.x,
+        first.block.y,
+        first.block.z,
+        placed.x,
+        placed.y,
+        placed.z,
+        placed_hit.block.x,
+        placed_hit.block.y,
+        placed_hit.block.z
+    );
+    Ok(())
+}
+
 fn collision_query_error(error: rustcraft_core::debug_world::CollisionQueryError) -> PlatformError {
     match error {
         rustcraft_core::debug_world::CollisionQueryError::OutputCapacityExceeded
@@ -1047,6 +1117,9 @@ fn chunk_scene_error(
         rustcraft_core::debug_world::ChunkBackedDebugSceneError::Mesh(
             rustcraft_core::chunk_mesh::ChunkMeshError::VertexBudgetExceeded,
         ) => (Operation::Render, ErrorKind::BudgetExceeded),
+        rustcraft_core::debug_world::ChunkBackedDebugSceneError::Interaction(_) => {
+            (Operation::Input, ErrorKind::InvalidValue)
+        }
         _ => (Operation::Render, ErrorKind::InvalidValue),
     };
     PlatformError::new(operation, kind, 0)

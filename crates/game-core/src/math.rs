@@ -239,6 +239,30 @@ impl Ray {
         Ok(Self { origin, direction })
     }
 
+    pub const fn origin(self) -> DVec3 {
+        self.origin
+    }
+
+    pub const fn direction(self) -> DVec3 {
+        self.direction
+    }
+
+    /// Returns the segment endpoint for a ray parameter, rejecting invalid ranges.
+    pub fn segment_end(self, max_t: f64) -> Result<DVec3, RayError> {
+        if !max_t.is_finite() || max_t < 0.0 {
+            return Err(RayError::InvalidRange);
+        }
+        let end = DVec3::new(
+            self.origin.x + self.direction.x * max_t,
+            self.origin.y + self.direction.y * max_t,
+            self.origin.z + self.direction.z * max_t,
+        );
+        if !end.is_finite() {
+            return Err(RayError::NonFinite);
+        }
+        Ok(end)
+    }
+
     /// Intersects a box at `0 <= t <= max_t` using deterministic X/Y/Z ties.
     /// Since direction is not normalized, `t` is a ray parameter, not a world distance.
     pub fn intersect_aabb(self, bounds: Aabb, max_t: f64) -> Result<Option<RayHit>, RayError> {

@@ -1,6 +1,6 @@
 use rustcraft_core::chunks::ChunkLifecycle;
 use rustcraft_core::debug_world::ChunkBackedDebugScene;
-use rustcraft_core::math::{Aabb, DVec3};
+use rustcraft_core::math::{Aabb, DVec3, Ray, RayFace};
 use rustcraft_core::player::{PlayerController, PlayerInput};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
@@ -170,4 +170,32 @@ fn chunk_backed_shapes_stop_the_player_before_the_raised_block() {
     assert!((player.position().z - 6.7).abs() <= 1.0e-6);
     assert!(last_motion.unwrap().collided_z);
     assert_eq!(player.tick_index(), 30);
+}
+
+#[test]
+fn chunk_backed_selection_places_breaks_and_refreshes_the_mesh() {
+    let mut scene = ChunkBackedDebugScene::build().unwrap();
+    let ray = Ray::new(DVec3::new(7.5, 1.5, 4.0), DVec3::new(0.0, 0.0, 1.0)).unwrap();
+    let hit = scene.select_block(ray, 5.0).unwrap().unwrap();
+    assert_eq!(hit.block, BlockPos::new(7, 1, 7));
+    assert_eq!(hit.face, RayFace::North);
+
+    let (placed, stale) = scene
+        .place_selected(hit, rustcraft_core::blocks::BlockState::from_raw(1))
+        .unwrap();
+    assert_eq!(placed, BlockPos::new(7, 1, 6));
+    assert!(stale);
+    assert!(scene.record().unwrap().mesh_stale);
+    assert!(scene.refresh_mesh_if_stale().unwrap());
+
+    let placed_hit = scene.select_block(ray, 3.0).unwrap().unwrap();
+    assert_eq!(placed_hit.block, placed);
+    let stale = scene.break_selected(placed_hit).unwrap();
+    assert!(stale);
+    assert!(scene.record().unwrap().mesh_stale);
+    assert!(scene.refresh_mesh_if_stale().unwrap());
+
+    let record = scene.record().unwrap();
+    assert_eq!(record.occupied_blocks, 10);
+    assert!(!record.mesh_stale);
 }

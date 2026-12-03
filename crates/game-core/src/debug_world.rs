@@ -6,6 +6,10 @@
 use alloc::vec::Vec;
 
 use crate::{
+    block_interaction::{
+        BlockInteractionError, ChunkBlockHit, break_chunk_block, place_chunk_block,
+        ray_trace_chunk_blocks,
+    },
     blocks::BlockState,
     chunk_mesh::{ChunkMesh, ChunkMeshError},
     chunks::{
@@ -54,6 +58,7 @@ pub enum DebugWorldError {
 pub enum ChunkBackedDebugSceneError {
     Chunk(ChunkError),
     Mesh(ChunkMeshError),
+    Interaction(BlockInteractionError),
     GenerationQueueEmpty,
     VertexCountOverflow,
     BlockCountOverflow,
@@ -82,6 +87,12 @@ impl From<ChunkError> for ChunkBackedDebugSceneError {
 impl From<ChunkMeshError> for ChunkBackedDebugSceneError {
     fn from(error: ChunkMeshError) -> Self {
         Self::Mesh(error)
+    }
+}
+
+impl From<BlockInteractionError> for ChunkBackedDebugSceneError {
+    fn from(error: BlockInteractionError) -> Self {
+        Self::Interaction(error)
     }
 }
 
@@ -177,6 +188,44 @@ impl ChunkBackedDebugScene {
 
     pub const fn mesh(&self) -> &ChunkMesh {
         &self.mesh
+    }
+
+    /// Selects a supported block from this ready, chunk-backed diagnostic scene.
+    pub fn select_block(
+        &self,
+        ray: Ray,
+        max_t: f64,
+    ) -> Result<Option<ChunkBlockHit>, ChunkBackedDebugSceneError> {
+        Ok(ray_trace_chunk_blocks(&self.chunks, ray, max_t)?)
+    }
+
+    /// Breaks a current selection and reports whether its rendered mesh is stale.
+    pub fn break_selected(
+        &mut self,
+        hit: ChunkBlockHit,
+    ) -> Result<bool, ChunkBackedDebugSceneError> {
+        let next_count = self
+            .occupied_blocks
+            .checked_sub(1)
+            .ok_or(ChunkBackedDebugSceneError::UnexpectedBlockQuery)?;
+        break_chunk_block(&mut self.chunks, hit)?;
+        self.occupied_blocks = next_count;
+        Ok(self.mesh.is_stale(&self.chunks))
+    }
+
+    /// Places a supported block beside a current selection and reports mesh staleness.
+    pub fn place_selected(
+        &mut self,
+        hit: ChunkBlockHit,
+        state: BlockState,
+    ) -> Result<(BlockPos, bool), ChunkBackedDebugSceneError> {
+        let next_count = self
+            .occupied_blocks
+            .checked_add(1)
+            .ok_or(ChunkBackedDebugSceneError::BlockCountOverflow)?;
+        let target = place_chunk_block(&mut self.chunks, hit, state)?;
+        self.occupied_blocks = next_count;
+        Ok((target, self.mesh.is_stale(&self.chunks)))
     }
 
     /// Writes full-cube shapes intersecting `query` into a caller-owned fixed buffer.

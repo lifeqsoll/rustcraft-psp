@@ -365,6 +365,16 @@ impl ChunkStore {
         })
     }
 
+    /// Revision of a resident world-ready chunk, used to validate block interactions.
+    pub fn ready_revision(&self, position: ChunkPos) -> Option<u64> {
+        let index = self.find_chunk_slot(position)?;
+        let chunk = self.chunks[index]
+            .chunk
+            .as_ref()
+            .expect("slot lookup only returns resident chunks");
+        (chunk.lifecycle == ChunkLifecycle::Ready).then_some(chunk.revision)
+    }
+
     pub fn lifecycle(&self, handle: ChunkHandle) -> Result<ChunkLifecycle, ChunkError> {
         Ok(self.chunk(handle)?.lifecycle)
     }

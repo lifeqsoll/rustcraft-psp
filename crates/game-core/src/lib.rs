@@ -11,6 +11,7 @@ extern crate alloc;
 /// Historical fixed simulation cadence: twenty ticks per second.
 pub const TICK_DURATION_MICROS: u64 = 50_000;
 
+pub mod block_interaction;
 pub mod blocks;
 pub mod chunk_mesh;
 pub mod chunks;

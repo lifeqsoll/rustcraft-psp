@@ -1,0 +1,339 @@
+//! Bounded legacy block targeting and edits against world-ready chunk storage.
+//!
+//! The current profile resolves air and legacy full-cube stone only. Other
+//! non-air states fail explicitly until their 1.5.2 ray shapes are implemented.
+
+use crate::{
+    blocks::BlockState,
+    chunks::{BlockQuery, ChunkError, ChunkStore},
+    math::{DVec3, Ray, RayError, RayFace},
+    world::BlockPos,
+};
+
+const AIR_ID: u16 = 0;
+const STONE_ID: u16 = 1;
+const MAX_DDA_STEPS: usize = 200;
+const NO_CROSSING: f64 = 999.0;
+
+/// A targeting/edit failure that preserves missing, invalid and unsupported data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockInteractionError {
+    Ray(RayError),
+    CoordinateOutOfRange,
+    UnloadedChunk,
+    OutOfWorldBounds,
+    StorageError,
+    UnsupportedBlockState,
+    StaleSelection,
+    Occupied,
+    AirPlacement,
+    ArithmeticOverflow,
+    Chunk(ChunkError),
+}
+
+/// A ray hit tied to the observed chunk revision so old selections cannot edit newer data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChunkBlockHit {
+    pub block: BlockPos,
+    pub state: BlockState,
+    pub face: RayFace,
+    pub t: f64,
+    pub point: DVec3,
+    chunk_revision: u64,
+}
+
+/// Traverses at most the original 1.5.2 World ray's 200 voxel steps.
+///
+/// This port is verified for legacy full-cube stone and empty cells. Missing
+/// chunks and block states with unimplemented shapes are returned as errors.
+pub fn ray_trace_chunk_blocks(
+    chunks: &ChunkStore,
+    ray: Ray,
+    max_t: f64,
+) -> Result<Option<ChunkBlockHit>, BlockInteractionError> {
+    let end = ray.segment_end(max_t).map_err(BlockInteractionError::Ray)?;
+    let mut cell = BlockPos::new(
+        floor_block(ray.origin().x)?,
+        floor_block(ray.origin().y)?,
+        floor_block(ray.origin().z)?,
+    );
+    let target = BlockPos::new(
+        floor_block(end.x)?,
+        floor_block(end.y)?,
+        floor_block(end.z)?,
+    );
+    let mut point = ray.origin();
+
+    for step in 0..=MAX_DDA_STEPS {
+        let state = query_supported_state(chunks, cell)?;
+        if state.legacy_id().raw() != AIR_ID
+            && let Some((t, hit_point, face)) = intersect_full_cube(ray, max_t, cell)?
+        {
+            let revision = chunks
+                .ready_revision(cell.chunk())
+                .ok_or(BlockInteractionError::UnloadedChunk)?;
+            return Ok(Some(ChunkBlockHit {
+                block: cell,
+                state,
+                face,
+                t,
+                point: hit_point,
+                chunk_revision: revision,
+            }));
+        }
+        if cell == target || step == MAX_DDA_STEPS {
+            return Ok(None);
+        }
+
+        let delta = DVec3::new(end.x - point.x, end.y - point.y, end.z - point.z);
+        let x_boundary = crossing_boundary(cell.x, target.x);
+        let y_boundary = crossing_boundary(cell.y, target.y);
+        let z_boundary = crossing_boundary(cell.z, target.z);
+        let tx = crossing_fraction(x_boundary, point.x, delta.x)?;
+        let ty = crossing_fraction(y_boundary, point.y, delta.y)?;
+        let tz = crossing_fraction(z_boundary, point.z, delta.z)?;
+
+        // The original compares strictly: ties fall through to Z, then Y.
+        if tx < ty && tx < tz {
+            let boundary = x_boundary.ok_or(BlockInteractionError::ArithmeticOverflow)?;
+            point = interpolate(point, delta, tx, 0, f64::from(boundary));
+            (cell, point) = cell_after_crossing(point, 0, target.x < cell.x)?;
+        } else if ty < tz {
+            let boundary = y_boundary.ok_or(BlockInteractionError::ArithmeticOverflow)?;
+            point = interpolate(point, delta, ty, 1, f64::from(boundary));
+            (cell, point) = cell_after_crossing(point, 1, target.y < cell.y)?;
+        } else {
+            let boundary = z_boundary.ok_or(BlockInteractionError::ArithmeticOverflow)?;
+            point = interpolate(point, delta, tz, 2, f64::from(boundary));
+            (cell, point) = cell_after_crossing(point, 2, target.z < cell.z)?;
+        }
+    }
+
+    Ok(None)
+}
+
+/// Removes the selected block only while its source chunk revision is unchanged.
+pub fn break_chunk_block(
+    chunks: &mut ChunkStore,
+    hit: ChunkBlockHit,
+) -> Result<(), BlockInteractionError> {
+    validate_hit(chunks, hit)?;
+    chunks
+        .set_block(hit.block, BlockState::from_raw(0))
+        .map_err(map_chunk_error)
+}
+
+/// Places the supported stone state against the selected full-cube face.
+pub fn place_chunk_block(
+    chunks: &mut ChunkStore,
+    hit: ChunkBlockHit,
+    state: BlockState,
+) -> Result<BlockPos, BlockInteractionError> {
+    validate_hit(chunks, hit)?;
+    if state.legacy_id().raw() == AIR_ID {
+        return Err(BlockInteractionError::AirPlacement);
+    }
+    if state.legacy_id().raw() != STONE_ID {
+        return Err(BlockInteractionError::UnsupportedBlockState);
+    }
+    let (dx, dy, dz) = face_offset(hit.face);
+    let target = hit
+        .block
+        .offset_checked(dx, dy, dz)
+        .map_err(|_| BlockInteractionError::ArithmeticOverflow)?;
+    match query_supported_state(chunks, target) {
+        Ok(state) if state.legacy_id().raw() == AIR_ID => {}
+        Ok(_) => return Err(BlockInteractionError::Occupied),
+        Err(error) => return Err(error),
+    }
+    chunks.set_block(target, state).map_err(map_chunk_error)?;
+    Ok(target)
+}
+
+fn validate_hit(chunks: &ChunkStore, hit: ChunkBlockHit) -> Result<(), BlockInteractionError> {
+    let current_revision = chunks
+        .ready_revision(hit.block.chunk())
+        .ok_or(BlockInteractionError::UnloadedChunk)?;
+    if current_revision != hit.chunk_revision
+        || query_supported_state(chunks, hit.block)? != hit.state
+        || hit.state.legacy_id().raw() == AIR_ID
+    {
+        return Err(BlockInteractionError::StaleSelection);
+    }
+    Ok(())
+}
+
+fn query_supported_state(
+    chunks: &ChunkStore,
+    position: BlockPos,
+) -> Result<BlockState, BlockInteractionError> {
+    match chunks.block(position) {
+        BlockQuery::Loaded(state) if state.legacy_id().raw() == AIR_ID => {
+            Ok(BlockState::from_raw(0))
+        }
+        BlockQuery::Loaded(state) if state.legacy_id().raw() == STONE_ID => Ok(state),
+        BlockQuery::Loaded(_) => Err(BlockInteractionError::UnsupportedBlockState),
+        BlockQuery::Unloaded => Err(BlockInteractionError::UnloadedChunk),
+        BlockQuery::OutOfBounds => Err(BlockInteractionError::OutOfWorldBounds),
+        BlockQuery::StorageError => Err(BlockInteractionError::StorageError),
+    }
+}
+
+fn intersect_full_cube(
+    ray: Ray,
+    max_t: f64,
+    block: BlockPos,
+) -> Result<Option<(f64, DVec3, RayFace)>, BlockInteractionError> {
+    let min = [f64::from(block.x), f64::from(block.y), f64::from(block.z)];
+    let max = [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0];
+    let origin = ray.origin();
+    let direction = ray.direction();
+    let origins = [origin.x, origin.y, origin.z];
+    let directions = [direction.x, direction.y, direction.z];
+    let mut nearest: Option<(f64, DVec3, RayFace)> = None;
+
+    // Block.rayTrace tests west/east, down/up, north/south planes in this order.
+    for (axis, plane, face) in [
+        (0, min[0], RayFace::West),
+        (0, max[0], RayFace::East),
+        (1, min[1], RayFace::Down),
+        (1, max[1], RayFace::Up),
+        (2, min[2], RayFace::North),
+        (2, max[2], RayFace::South),
+    ] {
+        let component = directions[axis];
+        if component == 0.0 {
+            continue;
+        }
+        let t = (plane - origins[axis]) / component;
+        if !t.is_finite() || !(0.0..=max_t).contains(&t) {
+            continue;
+        }
+        let point = DVec3::new(
+            origin.x + direction.x * t,
+            origin.y + direction.y * t,
+            origin.z + direction.z * t,
+        );
+        let coords = [point.x, point.y, point.z];
+        if (0..3).any(|other_axis| {
+            other_axis != axis
+                && (coords[other_axis] < min[other_axis] || coords[other_axis] > max[other_axis])
+        }) {
+            continue;
+        }
+        if nearest.is_none_or(|current| t < current.0) {
+            nearest = Some((t, point, face));
+        }
+    }
+    Ok(nearest)
+}
+
+fn floor_block(value: f64) -> Result<i32, BlockInteractionError> {
+    if !value.is_finite() {
+        return Err(BlockInteractionError::CoordinateOutOfRange);
+    }
+    let floor = libm::floor(value);
+    if floor < f64::from(i32::MIN) || floor > f64::from(i32::MAX) {
+        return Err(BlockInteractionError::CoordinateOutOfRange);
+    }
+    Ok(floor as i32)
+}
+
+fn crossing_boundary(current: i32, target: i32) -> Option<i32> {
+    if target > current {
+        current.checked_add(1)
+    } else if target < current {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+fn crossing_fraction(
+    boundary: Option<i32>,
+    current: f64,
+    delta: f64,
+) -> Result<f64, BlockInteractionError> {
+    let Some(boundary) = boundary else {
+        return Ok(NO_CROSSING);
+    };
+    if delta == 0.0 {
+        return Err(BlockInteractionError::ArithmeticOverflow);
+    }
+    let fraction = (f64::from(boundary) - current) / delta;
+    if fraction.is_finite() {
+        Ok(fraction)
+    } else {
+        Err(BlockInteractionError::CoordinateOutOfRange)
+    }
+}
+
+fn interpolate(point: DVec3, delta: DVec3, fraction: f64, axis: usize, boundary: f64) -> DVec3 {
+    let mut next = DVec3::new(
+        point.x + delta.x * fraction,
+        point.y + delta.y * fraction,
+        point.z + delta.z * fraction,
+    );
+    match axis {
+        0 => next.x = boundary,
+        1 => next.y = boundary,
+        _ => next.z = boundary,
+    }
+    next
+}
+
+fn cell_after_crossing(
+    point: DVec3,
+    axis: usize,
+    moving_negative: bool,
+) -> Result<(BlockPos, DVec3), BlockInteractionError> {
+    let mut cell = BlockPos::new(
+        floor_block(point.x)?,
+        floor_block(point.y)?,
+        floor_block(point.z)?,
+    );
+    if moving_negative {
+        match axis {
+            0 => {
+                cell.x = cell
+                    .x
+                    .checked_sub(1)
+                    .ok_or(BlockInteractionError::CoordinateOutOfRange)?;
+            }
+            1 => {
+                cell.y = cell
+                    .y
+                    .checked_sub(1)
+                    .ok_or(BlockInteractionError::CoordinateOutOfRange)?;
+            }
+            _ => {
+                cell.z = cell
+                    .z
+                    .checked_sub(1)
+                    .ok_or(BlockInteractionError::CoordinateOutOfRange)?;
+            }
+        }
+    }
+    Ok((cell, point))
+}
+
+fn map_chunk_error(error: ChunkError) -> BlockInteractionError {
+    match error {
+        ChunkError::BlockOutOfBounds => BlockInteractionError::OutOfWorldBounds,
+        ChunkError::ChunkNotResident | ChunkError::StaleChunkHandle => {
+            BlockInteractionError::UnloadedChunk
+        }
+        other => BlockInteractionError::Chunk(other),
+    }
+}
+
+const fn face_offset(face: RayFace) -> (i32, i32, i32) {
+    match face {
+        RayFace::West => (-1, 0, 0),
+        RayFace::East => (1, 0, 0),
+        RayFace::Down => (0, -1, 0),
+        RayFace::Up => (0, 1, 0),
+        RayFace::North => (0, 0, -1),
+        RayFace::South => (0, 0, 1),
+    }
+}
