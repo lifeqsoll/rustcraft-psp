@@ -1,6 +1,6 @@
 //! Stable 1.5.2 saved-world tile assignments for the private local RGBA atlas.
 
-/// Tile number in the 8-by-4 atlas built from `assets/texture-atlas/manifest.tsv`.
+/// Tile number in the 8-by-8 atlas built from `assets/texture-atlas/manifest.tsv`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TextureTile {
@@ -36,17 +36,21 @@ pub enum TextureTile {
     StoneSlabSide = 29,
     CrackedStoneBrick = 30,
     MossyStoneBrick = 31,
+    DeadBush = 32,
+    TallGrass = 33,
+    Fern = 34,
+    Reeds = 35,
 }
 
 pub const TEXTURE_ATLAS_WIDTH: u16 = 128;
-pub const TEXTURE_ATLAS_HEIGHT: u16 = 64;
+pub const TEXTURE_ATLAS_HEIGHT: u16 = 128;
 pub const TEXTURE_TILE_SIZE: u16 = 16;
 pub const TEXTURE_ATLAS_COLUMNS: u16 = 8;
 pub const TEXTURE_ATLAS_BYTES: usize =
     TEXTURE_ATLAS_WIDTH as usize * TEXTURE_ATLAS_HEIGHT as usize * 4;
 
 impl TextureTile {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 36] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -79,6 +83,10 @@ impl TextureTile {
         Self::StoneSlabSide,
         Self::CrackedStoneBrick,
         Self::MossyStoneBrick,
+        Self::DeadBush,
+        Self::TallGrass,
+        Self::Fern,
+        Self::Reeds,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -115,6 +123,10 @@ impl TextureTile {
             Self::StoneSlabSide => "stoneslab_side",
             Self::CrackedStoneBrick => "stonebricksmooth_cracked",
             Self::MossyStoneBrick => "stonebricksmooth_mossy",
+            Self::DeadBush => "deadbush",
+            Self::TallGrass => "tallgrass",
+            Self::Fern => "fern",
+            Self::Reeds => "reeds",
         }
     }
 
@@ -148,7 +160,7 @@ mod tests {
                 let col = index % 8;
                 let row = index / 8;
                 let px = atlas[0] * 128.0;
-                let py = atlas[1] * 64.0;
+                let py = atlas[1] * 128.0;
                 assert!((col as f32 * 16.0 + 0.5..=col as f32 * 16.0 + 15.5).contains(&px));
                 assert!((row as f32 * 16.0 + 0.5..=row as f32 * 16.0 + 15.5).contains(&py));
             }
@@ -159,11 +171,11 @@ mod tests {
     fn known_corner_uvs_are_texel_centers() {
         assert_eq!(
             TextureTile::Stone.atlas_uv([0.0, 0.0]),
-            [0.5 / 128.0, 0.5 / 64.0]
+            [0.5 / 128.0, 0.5 / 128.0]
         );
         assert_eq!(
             TextureTile::MossyStoneBrick.atlas_uv([1.0, 1.0]),
-            [127.5 / 128.0, 63.5 / 64.0]
+            [127.5 / 128.0, 63.5 / 128.0]
         );
     }
 

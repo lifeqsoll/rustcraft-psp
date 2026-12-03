@@ -739,6 +739,115 @@ fn chunk_mesh_culls_faces_across_section_boundaries() {
 }
 
 #[test]
+fn crossed_plant_mesh_uses_the_original_152_geometry_and_materials() {
+    let mut chunks = store(1, 2, 16_384);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let deadbush_pos = BlockPos::new(1, 2, 1);
+    let tallgrass_pos = BlockPos::new(3, 2, 1);
+    let fern_pos = BlockPos::new(5, 2, 1);
+    let reeds_pos = BlockPos::new(7, 2, 1);
+    chunks
+        .set_block(deadbush_pos, BlockState::from_raw(31))
+        .unwrap();
+    chunks
+        .set_block(tallgrass_pos, BlockState::from_raw(31 | (1 << 12)))
+        .unwrap();
+    chunks
+        .set_block(fern_pos, BlockState::from_raw(31 | (2 << 12)))
+        .unwrap();
+    chunks
+        .set_block(reeds_pos, BlockState::from_raw(83))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 8192).unwrap();
+    assert!(mesh.vertices().is_empty());
+    assert_eq!(mesh.cutout_vertices().len(), 96);
+
+    let vertices_for = |tile| {
+        mesh.cutout_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture == tile)
+            .collect::<Vec<_>>()
+    };
+    let deadbush = vertices_for(rustcraft_core::texture_atlas::TextureTile::DeadBush);
+    let tallgrass = vertices_for(rustcraft_core::texture_atlas::TextureTile::TallGrass);
+    let fern = vertices_for(rustcraft_core::texture_atlas::TextureTile::Fern);
+    let reeds = vertices_for(rustcraft_core::texture_atlas::TextureTile::Reeds);
+    assert_eq!(deadbush.len(), 24);
+    assert_eq!(tallgrass.len(), 24);
+    assert_eq!(fern.len(), 24);
+    assert_eq!(reeds.len(), 24);
+    assert!(deadbush.iter().all(|vertex| vertex.color == 0xffff_ffff));
+    assert!(tallgrass.iter().all(|vertex| vertex.color == 0xff7cbd6b));
+    assert!(fern.iter().all(|vertex| vertex.color == 0xff7cbd6b));
+    assert!(reeds.iter().all(|vertex| vertex.color == 0xffff_ffff));
+
+    // BlockRenderer.tesselateCross (bgf.k) offsets only tall grass. The
+    // coordinates and Java-long hash below follow that 1.5.2 bytecode.
+    let mut hash = (fern_pos.x.wrapping_mul(3_129_871) as i64)
+        ^ (i64::from(fern_pos.z).wrapping_mul(116_129_781))
+        ^ i64::from(fern_pos.y);
+    hash = hash
+        .wrapping_mul(hash)
+        .wrapping_mul(42_317_861)
+        .wrapping_add(hash.wrapping_mul(11));
+    let x_jitter = ((hash >> 16) & 15) as f32 / 15.0;
+    let x_jitter = (f64::from(x_jitter) - 0.5) * 0.5;
+    let y_jitter = ((hash >> 20) & 15) as f32 / 15.0;
+    let y_jitter = (f64::from(y_jitter) - 1.0) * 0.2;
+    let z_jitter = ((hash >> 24) & 15) as f32 / 15.0;
+    let z_jitter = (f64::from(z_jitter) - 0.5) * 0.5;
+    let origin = mesh.origin();
+    let fern_x = fern
+        .iter()
+        .map(|vertex| vertex.position[0])
+        .fold(f32::INFINITY, f32::min);
+    let fern_x_max = fern
+        .iter()
+        .map(|vertex| vertex.position[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let fern_y = fern
+        .iter()
+        .map(|vertex| vertex.position[1])
+        .fold(f32::INFINITY, f32::min);
+    let fern_y_max = fern
+        .iter()
+        .map(|vertex| vertex.position[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let fern_z = fern
+        .iter()
+        .map(|vertex| vertex.position[2])
+        .fold(f32::INFINITY, f32::min);
+    let fern_z_max = fern
+        .iter()
+        .map(|vertex| vertex.position[2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        (f64::from(fern_x) - (f64::from(fern_pos.x - origin.x) + x_jitter + 0.05)).abs() < 1e-6
+    );
+    assert!(
+        (f64::from(fern_x_max) - (f64::from(fern_pos.x - origin.x) + x_jitter + 0.95)).abs() < 1e-6
+    );
+    assert!((f64::from(fern_y) - (f64::from(fern_pos.y - origin.y) + y_jitter)).abs() < 1e-6);
+    assert!(
+        (f64::from(fern_y_max) - (f64::from(fern_pos.y - origin.y) + y_jitter + 1.0)).abs() < 1e-6
+    );
+    assert!(
+        (f64::from(fern_z) - (f64::from(fern_pos.z - origin.z) + z_jitter + 0.05)).abs() < 1e-6
+    );
+    assert!(
+        (f64::from(fern_z_max) - (f64::from(fern_pos.z - origin.z) + z_jitter + 0.95)).abs() < 1e-6
+    );
+
+    for vertex in reeds {
+        assert!((2.0..=3.0).contains(&vertex.position[1]));
+        assert!(vertex.position[0] >= 7.05 && vertex.position[0] <= 7.95);
+        assert!(vertex.position[2] >= 1.05 && vertex.position[2] <= 1.95);
+    }
+}
+
+#[test]
 fn negative_chunk_mesh_uses_signed_world_origin_and_local_vertices() {
     let mut chunks = store(1, 1, 8192);
     let handle = chunks.request_chunk(ChunkPos::new(-1, -1)).unwrap();

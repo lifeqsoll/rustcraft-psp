@@ -32,3 +32,7 @@
 29	stoneslab_side	copy	textures/blocks/stoneslab_side.png
 30	stonebricksmooth_cracked	copy	textures/blocks/stonebricksmooth_cracked.png
 31	stonebricksmooth_mossy	copy	textures/blocks/stonebricksmooth_mossy.png
+32	deadbush	copy	textures/blocks/deadbush.png
+33	tallgrass	copy	textures/blocks/tallgrass.png
+34	fern	copy	textures/blocks/fern.png
+35	reeds	copy	textures/blocks/reeds.png

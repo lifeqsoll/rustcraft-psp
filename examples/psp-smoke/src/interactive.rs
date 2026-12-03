@@ -38,8 +38,8 @@ use rustcraft_platform_psp::{
 };
 use rustcraft_save_anvil::{RegionLimits, import_region_chunk};
 
-const CHUNK_COUNT: usize = 4;
-const SAVED_WORLD_MESHES: usize = 18;
+const CHUNK_COUNT: usize = 9;
+const SAVED_WORLD_MESHES: usize = 48;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 2;
 const RENDERER_VERTICES: usize = 8192;
@@ -63,6 +63,7 @@ struct WorldMesh {
     chunk: ChunkHandle,
     section_y: u8,
     vertices: usize,
+    pass: RenderPass,
 }
 
 struct InteractiveWorld {
@@ -77,13 +78,18 @@ impl InteractiveWorld {
         let positions = [
             ChunkPos::new(-25, -22),
             ChunkPos::new(-24, -22),
+            ChunkPos::new(-23, -22),
             ChunkPos::new(-25, -21),
             ChunkPos::new(-24, -21),
+            ChunkPos::new(-23, -21),
+            ChunkPos::new(-25, -20),
+            ChunkPos::new(-24, -20),
+            ChunkPos::new(-23, -20),
         ];
         let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
             CHUNK_COUNT,
-            64,
-            64 * 8192,
+            CHUNK_COUNT * 16,
+            CHUNK_COUNT * 16 * 8192,
             CHUNK_COUNT,
         ))
         .map_err(chunk_error)?;
@@ -258,36 +264,38 @@ impl InteractiveWorld {
                 let mesh =
                     ChunkMesh::build(&self.chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
                         .map_err(mesh_error)?;
-                if mesh.vertices().is_empty() {
-                    continue;
+                for (source_vertices, pass) in [
+                    (mesh.vertices(), RenderPass::Opaque),
+                    (mesh.cutout_vertices(), RenderPass::Cutout),
+                ] {
+                    if source_vertices.is_empty() {
+                        continue;
+                    }
+                    if self.meshes.len() == SAVED_WORLD_MESHES {
+                        return Err(allocation_error());
+                    }
+                    let mut vertices = Vec::new();
+                    vertices
+                        .try_reserve_exact(source_vertices.len())
+                        .map_err(|_| allocation_error())?;
+                    vertices.extend(source_vertices.iter().map(|vertex| {
+                        RenderVertex::new(
+                            vertex.texture.atlas_uv(vertex.uv),
+                            vertex.color,
+                            vertex.position,
+                        )
+                    }));
+                    let vertex_count = vertices.len();
+                    let data = MeshData::new(&vertices, Some(texture), pass)?;
+                    let handle = renderer.upload_mesh(data)?;
+                    self.meshes.push(WorldMesh {
+                        handle,
+                        chunk,
+                        section_y,
+                        vertices: vertex_count,
+                        pass,
+                    });
                 }
-                if self.meshes.len() == SAVED_WORLD_MESHES {
-                    return Err(allocation_error());
-                }
-                let mut vertices = Vec::new();
-                vertices
-                    .try_reserve_exact(mesh.vertices().len())
-                    .map_err(|_| allocation_error())?;
-                vertices.extend(
-                    mesh.vertices()
-                        .iter()
-                        .map(|vertex| {
-                            RenderVertex::new(
-                                vertex.texture.atlas_uv(vertex.uv),
-                                vertex.color,
-                                vertex.position,
-                            )
-                        }),
-                );
-                let vertex_count = vertices.len();
-                let data = MeshData::new(&vertices, Some(texture), RenderPass::Opaque)?;
-                let handle = renderer.upload_mesh(data)?;
-                self.meshes.push(WorldMesh {
-                    handle,
-                    chunk,
-                    section_y,
-                    vertices: vertex_count,
-                });
             }
         }
         Ok(())
@@ -455,14 +463,14 @@ pub fn run() -> PlatformResult<()> {
 }
 
 fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()> {
-    let mut heap = HeapAccounting::new(8 * 1024 * 1024);
+    let mut heap = HeapAccounting::new(12 * 1024 * 1024);
     let startup_memory = memory_snapshot(&heap)?;
     let mut clock = MonotonicClock::new(PspClock);
     let started = clock.now_micros()?;
     log.line(
         storage,
         format_args!(
-            "session,build={},config=interactive_saved_2x2,profile=1.5.2-target,firmware=0x{:08x},model=not_exposed,started_us={},free_ram={},largest_block={},edram={}",
+            "session,build={},config=interactive_saved_3x3,profile=1.5.2-target,firmware=0x{:08x},model=not_exposed,started_us={},free_ram={},largest_block={},edram={}",
             BUILD_ID,
             unsafe { psp::sys::sceKernelDevkitVersion() },
             started,
@@ -496,11 +504,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let selection_mesh = renderer.upload_mesh(MeshData::new(
         &selection_vertices,
         None,
-        RenderPass::Opaque,
+        RenderPass::Cutout,
     )?)?;
     let hud_vertices = build_hud_vertices(&default_hud()?)?;
     let mut hud_mesh =
-        renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Opaque)?)?;
+        renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Cutout)?)?;
     heap.reserve(
         renderer_bytes
             .checked_add(world.chunks.section_bytes() as u64)
@@ -877,27 +885,29 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             let hud_vertices = build_hud_vertices(&hud)?;
             renderer.release_mesh(hud_mesh)?;
             hud_mesh =
-                renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Opaque)?)?;
+                renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Cutout)?)?;
             last_hud_update = now;
             update_hud = false;
         }
         let hud_transform = hud_model(&player_view)?;
         renderer.begin_frame(&camera, rgba(119, 171, 221, 255))?;
-        for mesh in &world.meshes {
-            let chunk_position = world
-                .chunks
-                .position(mesh.chunk)
-                .map_err(|_| invalid_error(Operation::Render))?;
-            let chunk_origin = chunk_position
-                .block_origin()
-                .map_err(|_| invalid_error(Operation::Render))?;
-            let transform = Matrix4::translation(
-                (i64::from(chunk_origin.x) - i64::from(player_view.render_origin.x)) as f32,
-                (i64::from(chunk_origin.y + i32::from(mesh.section_y) * 16)
-                    - i64::from(player_view.render_origin.y)) as f32,
-                (i64::from(chunk_origin.z) - i64::from(player_view.render_origin.z)) as f32,
-            )?;
-            renderer.draw_mesh(mesh.handle, &transform)?;
+        for pass in [RenderPass::Opaque, RenderPass::Cutout] {
+            for mesh in world.meshes.iter().filter(|mesh| mesh.pass == pass) {
+                let chunk_position = world
+                    .chunks
+                    .position(mesh.chunk)
+                    .map_err(|_| invalid_error(Operation::Render))?;
+                let chunk_origin = chunk_position
+                    .block_origin()
+                    .map_err(|_| invalid_error(Operation::Render))?;
+                let transform = Matrix4::translation(
+                    (i64::from(chunk_origin.x) - i64::from(player_view.render_origin.x)) as f32,
+                    (i64::from(chunk_origin.y + i32::from(mesh.section_y) * 16)
+                        - i64::from(player_view.render_origin.y)) as f32,
+                    (i64::from(chunk_origin.z) - i64::from(player_view.render_origin.z)) as f32,
+                )?;
+                renderer.draw_mesh(mesh.handle, &transform)?;
+            }
         }
         if let Some(hit) = target {
             let origin = player_view.render_origin;

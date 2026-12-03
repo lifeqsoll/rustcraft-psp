@@ -7,10 +7,10 @@ use psp::{
     audio::{AudioChannel, AudioFormat},
     cache::dcache_writeback_range,
     sys::{
-        self, ClearBuffer, DepthFunc, DisplayPixelFormat, DisplaySetBufSync, FrontFaceDirection,
-        GuContextType, GuPrimitive, GuState, GuSyncBehavior, GuSyncMode, MatrixMode, MipmapLevel,
-        ScePspFMatrix4, ScePspFVector4, ShadingModel, TextureColorComponent, TextureEffect,
-        TextureFilter, TexturePixelFormat, VertexType,
+        self, AlphaFunc, ClearBuffer, DepthFunc, DisplayPixelFormat, DisplaySetBufSync,
+        FrontFaceDirection, GuContextType, GuPrimitive, GuState, GuSyncBehavior, GuSyncMode,
+        MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector4, ShadingModel,
+        TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
     },
 };
 use rustcraft_platform_api::{
@@ -380,7 +380,7 @@ impl<
         }
         let slot = self.mesh_slot(mesh)?;
         let pass = slot.pass.expect("validated mesh slot has a pass");
-        if pass != RenderPass::Opaque {
+        if pass == RenderPass::Translucent {
             return Err(error(Operation::Render, ErrorKind::Unsupported, 0));
         }
         if self.last_pass.is_some_and(|last| pass < last) {
@@ -407,6 +407,19 @@ impl<
         // upload slots kept alive until their handles are released. Each is
         // written back before GE submission; render submission is fenced.
         unsafe {
+            if self.last_pass != Some(pass) {
+                match pass {
+                    RenderPass::Opaque => sys::sceGuDisable(GuState::AlphaTest),
+                    RenderPass::Cutout => {
+                        // Java 1.5.2 uses GL_GREATER with an alpha reference of
+                        // 0.1. The PSP GU takes an 8-bit reference; 25 keeps
+                        // the same accepted integer alpha range.
+                        sys::sceGuAlphaFunc(AlphaFunc::Greater, 25, 0xff);
+                        sys::sceGuEnable(GuState::AlphaTest);
+                    }
+                    RenderPass::Translucent => unreachable!(),
+                }
+            }
             if let Some((pixels, width, height, stride, format)) = texture_info {
                 sys::sceGuEnable(GuState::Texture2D);
                 sys::sceGuTexMode(psp_texture_format(format), 0, 0, 0);

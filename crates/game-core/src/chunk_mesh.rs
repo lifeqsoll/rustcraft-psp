@@ -1,4 +1,4 @@
-//! Bounded section meshes for verified full cubes, stone slabs, and stairs.
+//! Bounded section meshes for verified opaque blocks and 1.5.2 cutout plants.
 
 use alloc::vec::Vec;
 
@@ -39,6 +39,7 @@ pub struct ChunkMesh {
     section_y: u8,
     origin: BlockPos,
     vertices: Vec<MeshVertex>,
+    cutout_vertices: Vec<MeshVertex>,
     source_revision: u64,
     neighbor_tokens: [(ChunkPos, Option<ChunkMeshToken>); 8],
 }
@@ -93,6 +94,10 @@ impl ChunkMesh {
         vertices
             .try_reserve_exact(vertex_budget)
             .map_err(|_| ChunkMeshError::AllocationFailed)?;
+        let mut cutout_vertices = Vec::new();
+        cutout_vertices
+            .try_reserve_exact(vertex_budget.min(24))
+            .map_err(|_| ChunkMeshError::AllocationFailed)?;
 
         for local_y in 0..16 {
             for local_z in 0..16 {
@@ -105,6 +110,18 @@ impl ChunkMesh {
                         BlockQuery::OutOfBounds => continue,
                         BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
                     };
+                    if let Some((texture, color)) = crossed_plant_material(state) {
+                        append_crossed_plant(
+                            &mut cutout_vertices,
+                            vertex_budget,
+                            block,
+                            origin,
+                            texture,
+                            color,
+                            state.legacy_id().raw() == 31,
+                        )?;
+                        continue;
+                    }
                     let shape = shape_for_state(chunks, block, state)?;
                     if shape.is_empty() {
                         continue;
@@ -174,6 +191,7 @@ impl ChunkMesh {
             section_y,
             origin,
             vertices,
+            cutout_vertices,
             source_revision: chunks.revision(handle)?,
             neighbor_tokens,
         })
@@ -181,6 +199,11 @@ impl ChunkMesh {
 
     pub fn vertices(&self) -> &[MeshVertex] {
         &self.vertices
+    }
+
+    /// Returns crossed plant geometry for the alpha-tested cutout pass.
+    pub fn cutout_vertices(&self) -> &[MeshVertex] {
+        &self.cutout_vertices
     }
 
     pub const fn section_y(&self) -> u8 {
@@ -329,7 +352,7 @@ pub(crate) fn shape_for_state(
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
-        0 | 8..=11 => BlockShape::EMPTY,
+        0 | 8..=11 | 31 | 83 => BlockShape::EMPTY,
         1 | 2 | 3 | 7 | 12..=16 | 21 | 24 | 43 | 56 | 73 | 82 => BlockShape::FULL,
         44 if state.metadata() & 0x08 == 0 => BlockShape::LOWER_SLAB,
         44 => BlockShape::UPPER_SLAB,
@@ -337,6 +360,113 @@ pub(crate) fn shape_for_state(
         _ => return Err(ChunkMeshError::UnsupportedBlockState(state)),
     };
     Ok(shape)
+}
+
+fn crossed_plant_material(state: BlockState) -> Option<(TextureTile, u32)> {
+    match state.legacy_id().raw() {
+        31 => {
+            // TallPlantBlock stores dead bush, tall grass, then fern. Metadata
+            // above the icon list clamps to the first sprite in 1.5.2.
+            let texture = match state.metadata() {
+                1 => TextureTile::TallGrass,
+                2 => TextureTile::Fern,
+                _ => TextureTile::DeadBush,
+            };
+            let color = if state.metadata() == 0 {
+                0xffff_ffff
+            } else {
+                0xff7cbd6b
+            };
+            Some((texture, color))
+        }
+        83 => Some((TextureTile::Reeds, 0xffff_ffff)),
+        _ => None,
+    }
+}
+
+fn append_crossed_plant(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    block: BlockPos,
+    origin: BlockPos,
+    texture: TextureTile,
+    color: u32,
+    random_offset: bool,
+) -> Result<(), ChunkMeshError> {
+    const WIDTH: f64 = 0.45;
+    const TRIANGLE_ORDER: [usize; 6] = [0, 1, 2, 0, 2, 3];
+    const REVERSED_TRIANGLE_ORDER: [usize; 6] = [0, 3, 2, 0, 2, 1];
+    const UVS: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]];
+
+    let new_len = vertices
+        .len()
+        .checked_add(24)
+        .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+    if new_len > vertex_budget {
+        return Err(ChunkMeshError::VertexBudgetExceeded);
+    }
+    vertices
+        .try_reserve(24)
+        .map_err(|_| ChunkMeshError::AllocationFailed)?;
+
+    // BlockRenderer.tesselateCross offsets only the registered tallgrass block.
+    // Keep Java's i32 multiplication, i64 wrapping and f32 division order.
+    let (x_jitter, y_jitter, z_jitter) = if random_offset {
+        let mut hash = (block.x.wrapping_mul(3_129_871) as i64)
+            ^ i64::from(block.z).wrapping_mul(116_129_781)
+            ^ i64::from(block.y);
+        hash = hash
+            .wrapping_mul(hash)
+            .wrapping_mul(42_317_861)
+            .wrapping_add(hash.wrapping_mul(11));
+        let component = |shift| ((hash >> shift) & 15_i64) as f32 / 15.0;
+        (
+            (f64::from(component(16)) - 0.5) * 0.5,
+            (f64::from(component(20)) - 1.0) * 0.2,
+            (f64::from(component(24)) - 0.5) * 0.5,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let x = f64::from(block.x - origin.x) + x_jitter;
+    let y = f64::from(block.y - origin.y) + y_jitter;
+    let z = f64::from(block.z - origin.z) + z_jitter;
+    let x_low = x + 0.5 - WIDTH;
+    let x_high = x + 0.5 + WIDTH;
+    let z_low = z + 0.5 - WIDTH;
+    let z_high = z + 0.5 + WIDTH;
+    let y_high = y + 1.0;
+    let planes = [
+        [
+            [x_low, y_high, z_low],
+            [x_low, y, z_low],
+            [x_high, y, z_high],
+            [x_high, y_high, z_high],
+        ],
+        [
+            [x_high, y_high, z_low],
+            [x_high, y, z_low],
+            [x_low, y, z_high],
+            [x_low, y_high, z_high],
+        ],
+    ];
+    for corners in planes {
+        for order in [TRIANGLE_ORDER, REVERSED_TRIANGLE_ORDER] {
+            for index in order {
+                vertices.push(MeshVertex {
+                    position: [
+                        corners[index][0] as f32,
+                        corners[index][1] as f32,
+                        corners[index][2] as f32,
+                    ],
+                    uv: UVS[index],
+                    texture,
+                    color,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the legacy block selection shape separately from visual/collision

@@ -196,9 +196,11 @@ fn profiles_a_verified_saved_radius_one_window() {
     }
 
     let mut populated_sections = 0;
-    let mut non_empty_meshes = 0;
+    let mut opaque_meshes = 0;
+    let mut cutout_meshes = 0;
     let mut total_vertices = 0;
     let mut largest_section_mesh = 0;
+    let mut largest_section_pass_mesh = 0;
     let mut chunk_report = Vec::new();
     let mut unsupported_sections = Vec::new();
     let mut plant_blocks = Vec::new();
@@ -234,10 +236,18 @@ fn profiles_a_verified_saved_radius_one_window() {
             };
             populated_sections += 1;
             chunk_sections += 1;
-            let vertices = mesh.vertices().len();
+            let opaque_vertices = mesh.vertices().len();
+            let cutout_vertices = mesh.cutout_vertices().len();
+            let vertices = opaque_vertices + cutout_vertices;
             largest_section_mesh = largest_section_mesh.max(vertices);
-            if vertices != 0 {
-                non_empty_meshes += 1;
+            largest_section_pass_mesh = largest_section_pass_mesh
+                .max(opaque_vertices)
+                .max(cutout_vertices);
+            if opaque_vertices != 0 {
+                opaque_meshes += 1;
+            }
+            if cutout_vertices != 0 {
+                cutout_meshes += 1;
             }
             total_vertices += vertices;
             chunk_vertices += vertices;
@@ -248,10 +258,15 @@ fn profiles_a_verified_saved_radius_one_window() {
 
     assert_eq!(chunks.resident_chunk_count(), 9);
     assert!(populated_sections >= 9);
-    assert!(non_empty_meshes > 0);
+    assert!(opaque_meshes > 0);
+    assert!(cutout_meshes > 0);
     assert!(largest_section_mesh <= 8192);
     println!(
-        "profiled 3x3 saved window centered at {center:?}: chunks=9, meshed_sections={populated_sections}, non_empty_meshes={non_empty_meshes}, minimum_world_mesh_slots={}, total_vertices={total_vertices}, largest_section_mesh={largest_section_mesh}, unsupported_sections={unsupported_sections:?}, plant_positions={plant_blocks:?}, per_chunk={chunk_report:?}, source={path:?}",
-        non_empty_meshes + 2
+        "profiled 3x3 saved window centered at {center:?}: chunks=9, meshed_sections={populated_sections}, opaque_meshes={opaque_meshes}, cutout_meshes={cutout_meshes}, minimum_world_mesh_slots={}, total_vertices={total_vertices}, largest_section_mesh={largest_section_mesh}, largest_section_pass_mesh={largest_section_pass_mesh}, unsupported_sections={unsupported_sections:?}, plant_positions={plant_blocks:?}, per_chunk={chunk_report:?}, source={path:?}",
+        opaque_meshes + cutout_meshes + 2
+    );
+    assert!(
+        unsupported_sections.is_empty(),
+        "all populated sections mesh with the supported 1.5.2 palette"
     );
 }
