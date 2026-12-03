@@ -154,3 +154,104 @@ fn imports_a_verified_vanilla_chunk_into_world_ready_chunk_store() {
     }
     panic!("no chunk found in the verified 1.5.2 region input");
 }
+
+#[test]
+#[ignore = "requires RUSTCRAFT_REFERENCE_REGION_DIR or RUSTCRAFT_REFERENCE_REGION to point to the verified private Minecraft 1.5.2 save"]
+fn profiles_a_verified_saved_radius_one_window() {
+    let source = std::env::var_os("RUSTCRAFT_REFERENCE_REGION_DIR")
+        .or_else(|| std::env::var_os("RUSTCRAFT_REFERENCE_REGION"))
+        .expect("verified private Minecraft 1.5.2 region file or directory");
+    let source = std::path::PathBuf::from(source);
+    let source = if source.is_absolute() {
+        source
+    } else {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(source)
+    };
+    let path = if source.is_dir() {
+        source.join("r.-1.-1.mca")
+    } else {
+        source
+    };
+    let bytes = std::fs::read(&path).expect("read verified region without modifying it");
+    let center = ChunkPos::new(-24, -21);
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(9, 144, 9 * 16 * 8192, 9)).unwrap();
+    let mut handles = Vec::new();
+
+    for z in (center.z - 1)..=(center.z + 1) {
+        for x in (center.x - 1)..=(center.x + 1) {
+            let position = ChunkPos::new(x, z);
+            let report =
+                import_region_chunk(&bytes, position, &mut chunks).unwrap_or_else(|error| {
+                    panic!("saved radius-one window misses {position:?}: {error:?}")
+                });
+            handles.push((position, report.handle, report.section_count));
+        }
+    }
+    for (_, handle, _) in &handles {
+        for lifecycle in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+            chunks.advance_lifecycle(*handle, lifecycle).unwrap();
+        }
+    }
+
+    let mut populated_sections = 0;
+    let mut non_empty_meshes = 0;
+    let mut total_vertices = 0;
+    let mut largest_section_mesh = 0;
+    let mut chunk_report = Vec::new();
+    let mut unsupported_sections = Vec::new();
+    let mut plant_blocks = Vec::new();
+    for (position, handle, imported_sections) in handles {
+        let mut chunk_sections = 0;
+        let mut chunk_vertices = 0;
+        for y in 0..256 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let block = BlockPos::new(position.x * 16 + x, y, position.z * 16 + z);
+                    if let BlockQuery::Loaded(state) = chunks.resident_block(handle, block).unwrap()
+                        && matches!(state.legacy_id().raw(), 31 | 83)
+                    {
+                        plant_blocks.push((block, state.legacy_id().raw(), state.metadata()));
+                    }
+                }
+            }
+        }
+        for section_y in 0..16 {
+            if chunks
+                .section_storage_kind(handle, section_y)
+                .unwrap()
+                .is_none()
+            {
+                continue;
+            }
+            let mesh = match ChunkMesh::build(&chunks, handle, section_y, 8192) {
+                Ok(mesh) => mesh,
+                Err(error) => {
+                    unsupported_sections.push((position, section_y, format!("{error:?}")));
+                    continue;
+                }
+            };
+            populated_sections += 1;
+            chunk_sections += 1;
+            let vertices = mesh.vertices().len();
+            largest_section_mesh = largest_section_mesh.max(vertices);
+            if vertices != 0 {
+                non_empty_meshes += 1;
+            }
+            total_vertices += vertices;
+            chunk_vertices += vertices;
+        }
+        assert!(chunk_sections > 0);
+        chunk_report.push((position, imported_sections, chunk_sections, chunk_vertices));
+    }
+
+    assert_eq!(chunks.resident_chunk_count(), 9);
+    assert!(populated_sections >= 9);
+    assert!(non_empty_meshes > 0);
+    assert!(largest_section_mesh <= 8192);
+    println!(
+        "profiled 3x3 saved window centered at {center:?}: chunks=9, meshed_sections={populated_sections}, non_empty_meshes={non_empty_meshes}, minimum_world_mesh_slots={}, total_vertices={total_vertices}, largest_section_mesh={largest_section_mesh}, unsupported_sections={unsupported_sections:?}, plant_positions={plant_blocks:?}, per_chunk={chunk_report:?}, source={path:?}",
+        non_empty_meshes + 2
+    );
+}
