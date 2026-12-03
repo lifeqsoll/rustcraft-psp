@@ -215,7 +215,14 @@ impl ChunkMesh {
 }
 
 #[derive(Clone, Copy)]
-struct BlockShape(u8);
+pub(crate) struct BlockShape(u8);
+
+/// Integer half-cell bounds relative to one source block.
+#[derive(Clone, Copy)]
+pub(crate) struct ShapeBox {
+    pub(crate) min: [u8; 3],
+    pub(crate) max: [u8; 3],
+}
 
 impl BlockShape {
     const EMPTY: Self = Self(0);
@@ -223,17 +230,95 @@ impl BlockShape {
     const LOWER_SLAB: Self = Self(0x0f);
     const UPPER_SLAB: Self = Self(0xf0);
 
-    const fn is_empty(self) -> bool {
+    pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    fn occupied(self, x: u8, y: u8, z: u8) -> bool {
+    pub(crate) fn occupied(self, x: u8, y: u8, z: u8) -> bool {
         let bit = y * 4 + z * 2 + x;
         self.0 & (1 << bit) != 0
     }
+
+    /// Decomposes the shape into at most four non-overlapping rectangles.
+    /// The 2×2×2 cells are coalesced horizontally and identical rectangles
+    /// from adjacent half-heights are joined into one box.
+    pub(crate) fn collision_boxes(self) -> ([ShapeBox; 4], usize) {
+        let empty = ShapeBox {
+            min: [0; 3],
+            max: [0; 3],
+        };
+        let mut boxes = [empty; 4];
+        let mut count = 0;
+
+        for y in 0..2 {
+            let mut visited = 0_u8;
+            for z0 in 0..2 {
+                for x0 in 0..2 {
+                    let cell_bit = 1 << (z0 * 2 + x0);
+                    if visited & cell_bit != 0 || !self.occupied(x0, y, z0) {
+                        continue;
+                    }
+
+                    let mut width = 1;
+                    while x0 + width < 2
+                        && visited & (1 << (z0 * 2 + x0 + width)) == 0
+                        && self.occupied(x0 + width, y, z0)
+                    {
+                        width += 1;
+                    }
+                    let mut depth = 1;
+                    while z0 + depth < 2
+                        && (0..width).all(|dx| {
+                            let bit = 1 << ((z0 + depth) * 2 + x0 + dx);
+                            visited & bit == 0 && self.occupied(x0 + dx, y, z0 + depth)
+                        })
+                    {
+                        depth += 1;
+                    }
+
+                    for dz in 0..depth {
+                        for dx in 0..width {
+                            visited |= 1 << ((z0 + dz) * 2 + x0 + dx);
+                        }
+                    }
+
+                    let min = [x0, y, z0];
+                    let max = [x0 + width, y + 1, z0 + depth];
+                    if let Some(existing) = boxes[..count].iter_mut().find(|shape_box| {
+                        shape_box.min[0] == min[0]
+                            && shape_box.max[0] == max[0]
+                            && shape_box.min[2] == min[2]
+                            && shape_box.max[2] == max[2]
+                            && shape_box.max[1] == y
+                    }) {
+                        existing.max[1] = y + 1;
+                    } else {
+                        boxes[count] = ShapeBox { min, max };
+                        count += 1;
+                    }
+                }
+            }
+        }
+
+        // Vanilla adds the stair's full base before the step and any corner
+        // fill. Largest component first preserves that order for all 16 states.
+        for left in 0..count {
+            for right in (left + 1)..count {
+                let volume = |shape_box: ShapeBox| {
+                    (shape_box.max[0] - shape_box.min[0])
+                        * (shape_box.max[1] - shape_box.min[1])
+                        * (shape_box.max[2] - shape_box.min[2])
+                };
+                if volume(boxes[right]) > volume(boxes[left]) {
+                    boxes.swap(left, right);
+                }
+            }
+        }
+        (boxes, count)
+    }
 }
 
-fn shape_for_state(
+pub(crate) fn shape_for_state(
     chunks: &ChunkStore,
     position: BlockPos,
     state: BlockState,
@@ -247,6 +332,36 @@ fn shape_for_state(
         _ => return Err(ChunkMeshError::UnsupportedBlockState(state)),
     };
     Ok(shape)
+}
+
+/// Resolves the legacy block selection shape separately from visual/collision
+/// corner geometry. 1.5.2 stair ray tracing uses the straight orientation mask.
+pub(crate) fn selection_shape_for_state(
+    chunks: &ChunkStore,
+    position: BlockPos,
+    state: BlockState,
+) -> Result<BlockShape, ChunkMeshError> {
+    if is_stair_id(state.legacy_id().raw()) {
+        Ok(stair_selection_shape(state))
+    } else {
+        shape_for_state(chunks, position, state)
+    }
+}
+
+fn stair_selection_shape(state: BlockState) -> BlockShape {
+    let metadata = state.metadata();
+    let upside_down = metadata & 4 != 0;
+    let base = if upside_down { 0xf0 } else { 0x0f };
+    let mut step = match metadata & 3 {
+        0 => 0xa0,
+        1 => 0x50,
+        2 => 0xc0,
+        _ => 0x30,
+    };
+    if upside_down {
+        step >>= 4;
+    }
+    BlockShape(base | step)
 }
 
 // 1.5.2 registrations: oak, cobblestone, brick, stone brick, nether brick,

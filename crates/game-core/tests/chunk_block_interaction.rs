@@ -174,6 +174,72 @@ fn chunk_ray_trace_fails_explicitly_on_missing_invalid_or_unsupported_data() {
 }
 
 #[test]
+fn chunk_ray_trace_uses_stair_and_slab_selection_shapes() {
+    for line in include_str!("fixtures/mc152-partial-block-ray-trace.json").lines() {
+        let case: Value = serde_json::from_str(line).unwrap();
+        let (mut chunks, _) = ready_oracle_world(&[]);
+        for block in case["blocks"].as_array().unwrap() {
+            let position = BlockPos::new(
+                block[0].as_i64().unwrap() as i32,
+                block[1].as_i64().unwrap() as i32,
+                block[2].as_i64().unwrap() as i32,
+            );
+            let id = block[3].as_u64().unwrap() as u16;
+            let metadata = block[4].as_u64().unwrap() as u16;
+            chunks
+                .set_block(position, BlockState::from_raw(id | (metadata << 12)))
+                .unwrap();
+        }
+
+        let start = vec3(&case["start"]);
+        let end = vec3(&case["end"]);
+        let ray = Ray::new(
+            start,
+            DVec3::new(end.x - start.x, end.y - start.y, end.z - start.z),
+        )
+        .unwrap();
+        let actual = ray_trace_chunk_blocks(&chunks, ray, 1.0).unwrap();
+        let Some(expected) = case["hit"].as_object() else {
+            assert_eq!(actual, None, "case {}", case["case"]);
+            continue;
+        };
+        let hit = actual.unwrap_or_else(|| panic!("case {} missed", case["case"]));
+        assert_eq!(
+            hit.block,
+            BlockPos::new(
+                expected["block"][0].as_i64().unwrap() as i32,
+                expected["block"][1].as_i64().unwrap() as i32,
+                expected["block"][2].as_i64().unwrap() as i32,
+            ),
+            "case {}",
+            case["case"]
+        );
+        assert_eq!(
+            hit.face,
+            face_from_java_id(expected["face_id"].as_u64().unwrap())
+        );
+        let hit_state = case["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| {
+                block[0].as_i64().unwrap() as i32 == hit.block.x
+                    && block[1].as_i64().unwrap() as i32 == hit.block.y
+                    && block[2].as_i64().unwrap() as i32 == hit.block.z
+            })
+            .unwrap();
+        let expected_state = BlockState::from_raw(
+            hit_state[3].as_u64().unwrap() as u16 | ((hit_state[4].as_u64().unwrap() as u16) << 12),
+        );
+        assert_eq!(hit.state, expected_state, "case {}", case["case"]);
+        let expected_point = vec3(&expected["point"]);
+        assert!((hit.point.x - expected_point.x).abs() <= 1.0e-9);
+        assert!((hit.point.y - expected_point.y).abs() <= 1.0e-9);
+        assert!((hit.point.z - expected_point.z).abs() <= 1.0e-9);
+    }
+}
+
+#[test]
 fn chunk_edits_reject_stale_hits_and_invalidate_the_mesh() {
     let (mut chunks, center) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
     let mesh = ChunkMesh::build(&chunks, center, 2, 4096).unwrap();
@@ -212,6 +278,28 @@ fn chunk_edits_reject_stale_hits_and_invalidate_the_mesh() {
     assert_eq!(
         break_chunk_block(&mut chunks, stale),
         Err(BlockInteractionError::StaleSelection)
+    );
+}
+
+#[test]
+fn stair_selection_hit_survives_a_visual_corner_neighbor_change() {
+    let (mut chunks, _) = ready_oracle_world(&[]);
+    let stair = BlockPos::new(15, 33, 0);
+    chunks.set_block(stair, BlockState::from_raw(67)).unwrap();
+    let ray = Ray::new(DVec3::new(15.75, 33.75, -1.0), DVec3::new(0.0, 0.0, 1.0)).unwrap();
+    let hit = ray_trace_chunk_blocks(&chunks, ray, 2.0).unwrap().unwrap();
+    assert_eq!(hit.block, stair);
+
+    chunks
+        .set_block(
+            BlockPos::new(16, 33, 0),
+            BlockState::from_raw(67 | (2_u16 << 12)),
+        )
+        .unwrap();
+    assert_eq!(break_chunk_block(&mut chunks, hit), Ok(()));
+    assert_eq!(
+        chunks.block(stair),
+        rustcraft_core::chunks::BlockQuery::Loaded(SYNTHETIC_AIR)
     );
 }
 

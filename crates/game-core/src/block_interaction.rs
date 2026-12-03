@@ -1,10 +1,11 @@
 //! Bounded legacy block targeting and edits against world-ready chunk storage.
 //!
-//! The current profile resolves air and legacy full-cube stone only. Other
-//! non-air states fail explicitly until their 1.5.2 ray shapes are implemented.
+//! The current profile resolves air, cubes, stone slabs, and modeled stairs.
+//! Other non-air states fail explicitly until their 1.5.2 shapes are implemented.
 
 use crate::{
     blocks::BlockState,
+    chunk_mesh::{BlockShape, ChunkMeshError, selection_shape_for_state},
     chunks::{BlockQuery, ChunkError, ChunkStore},
     math::{DVec3, Ray, RayError, RayFace},
     player::PlayerController,
@@ -13,6 +14,8 @@ use crate::{
 
 const AIR_ID: u16 = 0;
 const STONE_ID: u16 = 1;
+const DOUBLE_STONE_SLAB_ID: u16 = 43;
+const STONE_SLAB_ID: u16 = 44;
 const MAX_DDA_STEPS: usize = 200;
 const NO_CROSSING: f64 = 999.0;
 
@@ -73,8 +76,8 @@ pub struct ChunkBlockHit {
 
 /// Traverses at most the original 1.5.2 World ray's 200 voxel steps.
 ///
-/// This port is verified for legacy full-cube stone and empty cells. Missing
-/// chunks and block states with unimplemented shapes are returned as errors.
+/// Full cubes, double slabs, half slabs, and the currently modeled stair
+/// families use their 1.5.2 selection bounds. Other shapes fail explicitly.
 pub fn ray_trace_chunk_blocks(
     chunks: &ChunkStore,
     ray: Ray,
@@ -95,8 +98,10 @@ pub fn ray_trace_chunk_blocks(
 
     for step in 0..=MAX_DDA_STEPS {
         let state = query_supported_state(chunks, cell)?;
-        if state.legacy_id().raw() != AIR_ID
-            && let Some((t, hit_point, face)) = intersect_full_cube(ray, max_t, cell)?
+        let shape = selection_shape_for_state(chunks, cell, state).map_err(map_shape_error)?;
+        if !shape.is_empty()
+            && let Some((t, hit_point, face)) =
+                intersect_block_shape(ray, max_t, cell, state, shape)?
         {
             let revision = chunks
                 .ready_revision(cell.chunk())
@@ -222,30 +227,81 @@ fn query_supported_state(
     position: BlockPos,
 ) -> Result<BlockState, BlockInteractionError> {
     match chunks.block(position) {
-        BlockQuery::Loaded(state) if state.legacy_id().raw() == AIR_ID => {
+        BlockQuery::Loaded(state) if state.legacy_id().raw() == AIR_ID && state.metadata() == 0 => {
             Ok(BlockState::from_raw(0))
         }
-        BlockQuery::Loaded(state) if state.legacy_id().raw() == STONE_ID => Ok(state),
-        BlockQuery::Loaded(_) => Err(BlockInteractionError::UnsupportedBlockState),
+        BlockQuery::Loaded(state) => {
+            selection_shape_for_state(chunks, position, state).map_err(map_shape_error)?;
+            Ok(state)
+        }
         BlockQuery::Unloaded => Err(BlockInteractionError::UnloadedChunk),
         BlockQuery::OutOfBounds => Err(BlockInteractionError::OutOfWorldBounds),
         BlockQuery::StorageError => Err(BlockInteractionError::StorageError),
     }
 }
 
-fn intersect_full_cube(
+fn intersect_block_shape(
     ray: Ray,
     max_t: f64,
     block: BlockPos,
+    state: BlockState,
+    shape: BlockShape,
 ) -> Result<Option<(f64, DVec3, RayFace)>, BlockInteractionError> {
     let min = [f64::from(block.x), f64::from(block.y), f64::from(block.z)];
-    let max = [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0];
+    let full_cube = matches!(state.legacy_id().raw(), STONE_ID | DOUBLE_STONE_SLAB_ID);
+    if full_cube {
+        return intersect_box(ray, max_t, min, [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0]);
+    }
+    if state.legacy_id().raw() == STONE_SLAB_ID {
+        let (min_y, max_y) = if state.metadata() & 0x08 == 0 {
+            (0.0, 0.5)
+        } else {
+            (0.5, 1.0)
+        };
+        return intersect_box(
+            ray,
+            max_t,
+            [min[0], min[1] + min_y, min[2]],
+            [min[0] + 1.0, min[1] + max_y, min[2] + 1.0],
+        );
+    }
+
+    let mut nearest = None;
+    // BlockStairs.rayTrace tests each oriented half-cell and retains the
+    // closest intersection from the ray origin. Cell index is y*4+z*2+x.
+    for index in 0..8 {
+        let x = (index & 1) as u8;
+        let y = ((index >> 2) & 1) as u8;
+        let z = ((index >> 1) & 1) as u8;
+        if !shape.occupied(x, y, z) {
+            continue;
+        }
+        let half_min = [
+            min[0] + f64::from(x) * 0.5,
+            min[1] + f64::from(y) * 0.5,
+            min[2] + f64::from(z) * 0.5,
+        ];
+        let half_max = [half_min[0] + 0.5, half_min[1] + 0.5, half_min[2] + 0.5];
+        if let Some(hit) = intersect_box(ray, max_t, half_min, half_max)?
+            && nearest.is_none_or(|current: (f64, DVec3, RayFace)| hit.0 < current.0)
+        {
+            nearest = Some(hit);
+        }
+    }
+    Ok(nearest)
+}
+
+fn intersect_box(
+    ray: Ray,
+    max_t: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+) -> Result<Option<(f64, DVec3, RayFace)>, BlockInteractionError> {
     let origin = ray.origin();
     let direction = ray.direction();
     let origins = [origin.x, origin.y, origin.z];
     let directions = [direction.x, direction.y, direction.z];
     let mut nearest: Option<(f64, DVec3, RayFace)> = None;
-
     // Block.rayTrace tests west/east, down/up, north/south planes in this order.
     for (axis, plane, face) in [
         (0, min[0], RayFace::West),
@@ -280,6 +336,17 @@ fn intersect_full_cube(
         }
     }
     Ok(nearest)
+}
+
+fn map_shape_error(error: ChunkMeshError) -> BlockInteractionError {
+    match error {
+        ChunkMeshError::UnsupportedBlockState(_) => BlockInteractionError::UnsupportedBlockState,
+        ChunkMeshError::StorageError => BlockInteractionError::StorageError,
+        ChunkMeshError::ArithmeticOverflow => BlockInteractionError::ArithmeticOverflow,
+        ChunkMeshError::ChunkNotReady => BlockInteractionError::UnloadedChunk,
+        ChunkMeshError::Chunk(error) => map_chunk_error(error),
+        _ => BlockInteractionError::UnsupportedBlockState,
+    }
 }
 
 fn floor_block(value: f64) -> Result<i32, BlockInteractionError> {

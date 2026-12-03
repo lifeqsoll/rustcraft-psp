@@ -1,7 +1,7 @@
 //! Bounded synthetic world fixture used for engine and renderer smoke tests.
 //!
 //! This module is deliberately not a Minecraft profile: its flat terrain,
-//! full-cube shapes, block selection, and mutation rules are diagnostic only.
+//! bounded shape set, block selection, and mutation rules are diagnostic only.
 
 use alloc::vec::Vec;
 
@@ -11,7 +11,7 @@ use crate::{
         break_chunk_block, place_chunk_block, player_interaction_tick, ray_trace_chunk_blocks,
     },
     blocks::BlockState,
-    chunk_mesh::{ChunkMesh, ChunkMeshError},
+    chunk_mesh::{ChunkMesh, ChunkMeshError, ShapeBox, shape_for_state},
     chunks::{
         BlockQuery as ResidentBlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore,
         ChunkStoreConfig, GenerationOutcome,
@@ -244,10 +244,10 @@ impl ChunkBackedDebugScene {
         Ok((target, self.mesh.is_stale(&self.chunks)))
     }
 
-    /// Writes full-cube shapes intersecting `query` into a caller-owned fixed buffer.
+    /// Writes modeled block collision boxes intersecting `query` into fixed storage.
     ///
-    /// This synthetic scene recognizes only its known air and stone states. Queries
-    /// over unloaded data or other states fail explicitly; missing data is never air.
+    /// This diagnostic scene recognizes the modeled shape families. Queries over
+    /// unloaded data or other states fail explicitly; missing data is never air.
     pub fn collision_shapes_in(
         &self,
         query: Aabb,
@@ -256,11 +256,10 @@ impl ChunkBackedDebugScene {
         Self::collision_shapes_in_chunk_store(&self.chunks, query, output)
     }
 
-    /// Writes supported full-cube collision shapes from ready chunks into caller storage.
+    /// Writes supported collision shapes from ready chunks into caller storage.
     ///
     /// This is shared by the small diagnostic scene and the interactive synthetic arena.
-    /// It recognizes only the independently authored air/stone fixture states and keeps
-    /// unloaded, invalid, and unsupported blocks distinct.
+    /// It keeps unloaded, invalid, and unsupported blocks distinct.
     pub fn collision_shapes_in_chunk_store(
         chunks: &ChunkStore,
         query: Aabb,
@@ -298,33 +297,17 @@ impl ChunkBackedDebugScene {
                     for x in min_x..=max_x {
                         let block = BlockPos::new(x, y, z);
                         match chunks.block(block) {
-                            ResidentBlockQuery::Loaded(SYNTHETIC_AIR) => {}
-                            ResidentBlockQuery::Loaded(SYNTHETIC_STONE) => {
-                                let slot = output
-                                    .get_mut(written)
-                                    .ok_or(CollisionQueryError::OutputCapacityExceeded)?;
-                                let max_x = x
-                                    .checked_add(1)
-                                    .ok_or(CollisionQueryError::CoordinateOutOfRange)?;
-                                let max_y = y
-                                    .checked_add(1)
-                                    .ok_or(CollisionQueryError::CoordinateOutOfRange)?;
-                                let max_z = z
-                                    .checked_add(1)
-                                    .ok_or(CollisionQueryError::CoordinateOutOfRange)?;
-                                *slot = Aabb::new(
-                                    DVec3::new(f64::from(x), f64::from(y), f64::from(z)),
-                                    DVec3::new(
-                                        f64::from(max_x),
-                                        f64::from(max_y),
-                                        f64::from(max_z),
-                                    ),
-                                )
-                                .map_err(|_| CollisionQueryError::CoordinateOutOfRange)?;
-                                written += 1;
-                            }
-                            ResidentBlockQuery::Loaded(_) => {
-                                return Err(CollisionQueryError::UnsupportedBlockState);
+                            ResidentBlockQuery::Loaded(state) => {
+                                let shape = shape_for_state(chunks, block, state)
+                                    .map_err(map_collision_shape_error)?;
+                                let (boxes, count) = shape.collision_boxes();
+                                for shape_box in boxes.into_iter().take(count) {
+                                    let slot = output
+                                        .get_mut(written)
+                                        .ok_or(CollisionQueryError::OutputCapacityExceeded)?;
+                                    *slot = world_shape_box(block, shape_box)?;
+                                    written += 1;
+                                }
                             }
                             ResidentBlockQuery::Unloaded => {
                                 return Err(CollisionQueryError::Unloaded);
@@ -409,6 +392,37 @@ fn block_coordinate(value: f64) -> Result<i32, CollisionQueryError> {
         return Err(CollisionQueryError::CoordinateOutOfRange);
     }
     Ok(floored as i32)
+}
+
+fn world_shape_box(block: BlockPos, shape_box: ShapeBox) -> Result<Aabb, CollisionQueryError> {
+    let scale = |axis: usize| f64::from(shape_box.min[axis]) * 0.5;
+    let max_scale = |axis: usize| f64::from(shape_box.max[axis]) * 0.5;
+    Aabb::new(
+        DVec3::new(
+            f64::from(block.x) + scale(0),
+            f64::from(block.y) + scale(1),
+            f64::from(block.z) + scale(2),
+        ),
+        DVec3::new(
+            f64::from(block.x) + max_scale(0),
+            f64::from(block.y) + max_scale(1),
+            f64::from(block.z) + max_scale(2),
+        ),
+    )
+    .map_err(|_| CollisionQueryError::CoordinateOutOfRange)
+}
+
+fn map_collision_shape_error(error: ChunkMeshError) -> CollisionQueryError {
+    match error {
+        ChunkMeshError::UnsupportedBlockState(_) => CollisionQueryError::UnsupportedBlockState,
+        ChunkMeshError::StorageError => CollisionQueryError::StorageError,
+        ChunkMeshError::ArithmeticOverflow => CollisionQueryError::CoordinateOutOfRange,
+        ChunkMeshError::ChunkNotReady | ChunkMeshError::Chunk(ChunkError::ChunkNotResident) => {
+            CollisionQueryError::Unloaded
+        }
+        ChunkMeshError::Chunk(ChunkError::BlockOutOfBounds) => CollisionQueryError::OutOfBounds,
+        _ => CollisionQueryError::UnsupportedBlockState,
+    }
 }
 
 /// Fixed-size 8×4×8 fixture with a synthetic flat opaque floor.

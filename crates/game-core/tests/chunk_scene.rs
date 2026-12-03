@@ -4,7 +4,7 @@ use rustcraft_core::block_interaction::{
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome};
 use rustcraft_core::debug_world::{ChunkBackedDebugScene, CollisionQueryError};
-use rustcraft_core::math::{Aabb, DVec3, Ray, RayFace};
+use rustcraft_core::math::{Aabb, DVec3, Ray, RayFace, clip_aabb_movement};
 use rustcraft_core::player::{PlayerController, PlayerInput};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
@@ -155,6 +155,195 @@ fn generic_ready_chunk_collision_query_crosses_negative_chunk_seam() {
         ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, outside, &mut shapes),
         Err(CollisionQueryError::Unloaded)
     );
+}
+
+#[test]
+fn generic_collision_query_returns_the_two_legacy_stair_boxes() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(2, 2, 2), BlockState::from_raw(67))
+        .unwrap();
+    chunks.enqueue_generation(handle).unwrap();
+    let job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for lifecycle in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, lifecycle).unwrap();
+    }
+
+    let query = Aabb::new(DVec3::new(2.0, 2.0, 2.0), DVec3::new(2.99, 2.99, 2.99)).unwrap();
+    let mut shapes = [Aabb::EMPTY; 4];
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+
+    assert_eq!(count, 2);
+    assert_eq!(shapes[0].min(), DVec3::new(2.0, 2.0, 2.0));
+    assert_eq!(shapes[0].max(), DVec3::new(3.0, 2.5, 3.0));
+    assert_eq!(shapes[1].min(), DVec3::new(2.5, 2.5, 2.0));
+    assert_eq!(shapes[1].max(), DVec3::new(3.0, 3.0, 3.0));
+
+    chunks
+        .set_block(
+            BlockPos::new(2, 2, 2),
+            BlockState::from_raw(67 | (4_u16 << 12)),
+        )
+        .unwrap();
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(shapes[0].min(), DVec3::new(2.0, 2.5, 2.0));
+    assert_eq!(shapes[0].max(), DVec3::new(3.0, 3.0, 3.0));
+    assert_eq!(shapes[1].min(), DVec3::new(2.5, 2.0, 2.0));
+    assert_eq!(shapes[1].max(), DVec3::new(3.0, 2.5, 3.0));
+
+    chunks
+        .set_block(BlockPos::new(2, 2, 2), BlockState::from_raw(67))
+        .unwrap();
+    chunks
+        .set_block(
+            BlockPos::new(3, 2, 2),
+            BlockState::from_raw(67 | (2_u16 << 12)),
+        )
+        .unwrap();
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(shapes[0].min(), DVec3::new(2.0, 2.0, 2.0));
+    assert_eq!(shapes[0].max(), DVec3::new(3.0, 2.5, 3.0));
+    assert_eq!(shapes[1].min(), DVec3::new(2.5, 2.5, 2.5));
+    assert_eq!(shapes[1].max(), DVec3::new(3.0, 3.0, 3.0));
+
+    chunks
+        .set_block(BlockPos::new(3, 2, 2), BlockState::from_raw(0))
+        .unwrap();
+    chunks
+        .set_block(
+            BlockPos::new(1, 2, 2),
+            BlockState::from_raw(67 | (2_u16 << 12)),
+        )
+        .unwrap();
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(shapes[0].min(), DVec3::new(2.0, 2.0, 2.0));
+    assert_eq!(shapes[0].max(), DVec3::new(3.0, 2.5, 3.0));
+    assert_eq!(shapes[1].min(), DVec3::new(2.5, 2.5, 2.0));
+    assert_eq!(shapes[1].max(), DVec3::new(3.0, 3.0, 3.0));
+    assert_eq!(shapes[2].min(), DVec3::new(2.0, 2.5, 2.5));
+    assert_eq!(shapes[2].max(), DVec3::new(2.5, 3.0, 3.0));
+}
+
+#[test]
+fn chunk_collision_shapes_stop_player_motion_at_a_stair_riser() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(2, 2, 2), BlockState::from_raw(67))
+        .unwrap();
+    chunks.enqueue_generation(handle).unwrap();
+    let job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for lifecycle in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, lifecycle).unwrap();
+    }
+
+    let query = Aabb::new(DVec3::new(2.0, 2.0, 1.0), DVec3::new(2.99, 4.0, 2.99)).unwrap();
+    let mut shapes = [Aabb::EMPTY; 8];
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+    let player = Aabb::new(DVec3::new(2.2, 2.5, 1.5), DVec3::new(2.8, 4.3, 2.0)).unwrap();
+    let movement = clip_aabb_movement(player, &shapes[..count], DVec3::new(0.0, 0.0, 1.0)).unwrap();
+
+    assert_eq!(movement.displacement.z, 0.0);
+    assert!(movement.collided_z);
+    assert_eq!(movement.bounds.max().z, 2.0);
+}
+
+#[test]
+fn stair_collision_boxes_match_original_half_cell_masks_for_all_metadata() {
+    let expected_masks = [0xaf, 0x5f, 0xcf, 0x3f, 0xfa, 0xf5, 0xfc, 0xf3];
+    let positions = [1, 3, 5, 7, 9, 11, 13, 15];
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(2, 1, 8192, 2)).unwrap();
+    let mut handles = [None, None];
+    for (index, position) in [ChunkPos::new(0, 0), ChunkPos::new(1, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        handles[index] = Some(chunks.request_chunk(position).unwrap());
+    }
+    for (metadata, x) in positions.into_iter().enumerate() {
+        chunks
+            .set_block(
+                BlockPos::new(x, 4, 3),
+                BlockState::from_raw(67 | ((metadata as u16) << 12)),
+            )
+            .unwrap();
+    }
+    for handle in handles.into_iter().flatten() {
+        chunks.enqueue_generation(handle).unwrap();
+    }
+    for _ in 0..2 {
+        let job = chunks.take_generation_job().unwrap();
+        chunks
+            .finish_generation_job(job, GenerationOutcome::Succeeded)
+            .unwrap();
+        for lifecycle in [
+            ChunkLifecycle::Lighting,
+            ChunkLifecycle::MeshPending,
+            ChunkLifecycle::Ready,
+        ] {
+            chunks.advance_lifecycle(job.chunk(), lifecycle).unwrap();
+        }
+    }
+
+    for (metadata, (x, expected)) in positions.into_iter().zip(expected_masks).enumerate() {
+        let query = Aabb::new(
+            DVec3::new(f64::from(x), 4.0, 3.0),
+            DVec3::new(f64::from(x) + 0.99, 4.99, 3.99),
+        )
+        .unwrap();
+        let mut boxes = [Aabb::EMPTY; 4];
+        let count =
+            ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut boxes)
+                .unwrap();
+        let mut mask = 0_u8;
+        for y in 0..2 {
+            for z in 0..2 {
+                for local_x in 0..2 {
+                    let point = DVec3::new(
+                        f64::from(x) + 0.25 + f64::from(local_x) * 0.5,
+                        4.25 + f64::from(y) * 0.5,
+                        3.25 + f64::from(z) * 0.5,
+                    );
+                    if boxes[..count].iter().any(|bounds| {
+                        let min = bounds.min();
+                        let max = bounds.max();
+                        point.x > min.x
+                            && point.x < max.x
+                            && point.y > min.y
+                            && point.y < max.y
+                            && point.z > min.z
+                            && point.z < max.z
+                    }) {
+                        mask |= 1 << (y * 4 + z * 2 + local_x);
+                    }
+                }
+            }
+        }
+        assert_eq!(mask, expected, "metadata={metadata}");
+    }
 }
 
 #[test]
