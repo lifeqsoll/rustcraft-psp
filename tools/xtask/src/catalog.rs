@@ -38,6 +38,23 @@ const COVERAGE_STATUSES: &[&str] = &[
     "BLOCKED",
     "STALE",
 ];
+const TEST_STATUSES: &[&str] = &["PASS", "FAILED", "NOT_RUN", "STALE", "SKIPPED"];
+const EVIDENCE_STATUSES: &[&str] = &["PASS", "FAIL", "INCOMPLETE"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationLevel {
+    Inventory,
+    Complete,
+}
+
+impl ValidationLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inventory => "inventory",
+            Self::Complete => "complete",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogSummary {
@@ -50,6 +67,15 @@ pub fn validate_catalog(
     catalog: &Value,
     coverage: &Value,
     repo_root: &Path,
+) -> Result<CatalogSummary, Vec<String>> {
+    validate_catalog_with_level(catalog, coverage, repo_root, ValidationLevel::Inventory)
+}
+
+pub fn validate_catalog_with_level(
+    catalog: &Value,
+    coverage: &Value,
+    repo_root: &Path,
+    level: ValidationLevel,
 ) -> Result<CatalogSummary, Vec<String>> {
     let Some(catalog) = catalog.as_object() else {
         return Err(vec!["catalog root must be a JSON object".to_owned()]);
@@ -130,7 +156,7 @@ pub fn validate_catalog(
         }
     }
 
-    let mut oracle_evidence_ids = BTreeSet::new();
+    let mut oracle_evidence_statuses = BTreeMap::new();
     match coverage
         .get("oracle_evidence_registry")
         .and_then(Value::as_array)
@@ -145,11 +171,22 @@ pub fn validate_catalog(
                     .get("id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                let status = evidence
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if evidence_id.is_empty() {
                     errors.push("oracle evidence registry entry is missing its ID".to_owned());
-                } else if !oracle_evidence_ids.insert(evidence_id.to_owned()) {
+                } else if oracle_evidence_statuses.contains_key(evidence_id) {
                     errors.push(format!(
                         "duplicate oracle evidence registry ID {evidence_id}"
+                    ));
+                } else {
+                    oracle_evidence_statuses.insert(evidence_id.to_owned(), status.to_owned());
+                }
+                if !EVIDENCE_STATUSES.contains(&status) {
+                    errors.push(format!(
+                        "oracle evidence {evidence_id} has unknown status {status}"
                     ));
                 }
             }
@@ -157,7 +194,7 @@ pub fn validate_catalog(
         None => errors.push("coverage oracle_evidence_registry must be an array".to_owned()),
     }
 
-    let mut test_registry = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut test_registry = BTreeMap::<String, (BTreeSet<String>, String)>::new();
     match coverage.get("test_registry").and_then(Value::as_array) {
         Some(registry) => {
             for test in registry {
@@ -176,6 +213,13 @@ pub fn validate_catalog(
                     ));
                     continue;
                 };
+                let status = test
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !TEST_STATUSES.contains(&status) {
+                    errors.push(format!("test {test_id} has unknown status {status}"));
+                }
                 let mut referenced_ids = BTreeSet::new();
                 for catalog_id in catalog_ids {
                     let catalog_id = catalog_id.as_str().unwrap_or_default();
@@ -191,7 +235,7 @@ pub fn validate_catalog(
                     }
                 }
                 if test_registry
-                    .insert(test_id.to_owned(), referenced_ids)
+                    .insert(test_id.to_owned(), (referenced_ids, status.to_owned()))
                     .is_some()
                 {
                     errors.push(format!("duplicate test registry ID {test_id}"));
@@ -242,6 +286,11 @@ pub fn validate_catalog(
         if !COVERAGE_STATUSES.contains(&status) {
             errors.push(format!("coverage entry {id} has unknown status {status}"));
         }
+        if level == ValidationLevel::Complete && required_ids.contains(id) && status != "PASS" {
+            errors.push(format!(
+                "required catalog entry {id} status {status} is not PASS"
+            ));
+        }
 
         let mut entry_test_ids = BTreeSet::new();
         match entry.get("tests").and_then(Value::as_array) {
@@ -255,10 +304,15 @@ pub fn validate_catalog(
                         None => errors.push(format!(
                             "coverage entry {id} references unknown test {test_id}"
                         )),
-                        Some(catalog_ids) if !catalog_ids.contains(id) => errors.push(format!(
-                            "test {test_id} does not reference catalog entry {id}"
-                        )),
-                        Some(_) => {
+                        Some((catalog_ids, _)) if !catalog_ids.contains(id) => errors.push(
+                            format!("test {test_id} does not reference catalog entry {id}"),
+                        ),
+                        Some((_, test_status)) => {
+                            if (level == ValidationLevel::Complete || status == "PASS")
+                                && test_status != "PASS"
+                            {
+                                errors.push(format!("test {test_id} has status {test_status}"));
+                            }
                             coverage_test_links
                                 .entry(id.to_owned())
                                 .or_default()
@@ -277,6 +331,9 @@ pub fn validate_catalog(
             ));
         }
         if let Some(evidence) = evidence {
+            if (level == ValidationLevel::Complete || status == "PASS") && evidence.is_empty() {
+                errors.push(format!("coverage entry {id} has no oracle evidence"));
+            }
             let mut entry_evidence_ids = BTreeSet::new();
             for evidence_id in evidence {
                 let evidence_id = evidence_id.as_str().unwrap_or_default();
@@ -285,15 +342,33 @@ pub fn validate_catalog(
                         "coverage entry {id} duplicates oracle evidence {evidence_id}"
                     ));
                 }
-                if !oracle_evidence_ids.contains(evidence_id) {
-                    errors.push(format!(
+                match oracle_evidence_statuses.get(evidence_id) {
+                    None => errors.push(format!(
                         "coverage entry {id} references unknown oracle evidence {evidence_id}"
-                    ));
+                    )),
+                    Some(evidence_status)
+                        if (level == ValidationLevel::Complete || status == "PASS")
+                            && evidence_status != "PASS" =>
+                    {
+                        errors.push(format!(
+                            "oracle evidence {evidence_id} has status {evidence_status}"
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
         }
+
+        if status == "PASS"
+            && entry
+                .get("tests")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        {
+            errors.push(format!("coverage entry {id} has PASS status without tests"));
+        }
     }
-    for (test_id, catalog_ids) in &test_registry {
+    for (test_id, (catalog_ids, _)) in &test_registry {
         for catalog_id in catalog_ids {
             if !coverage_test_links
                 .get(catalog_id)
@@ -595,7 +670,8 @@ mod tests {
         let (catalog, mut coverage) = catalog_with_block_sheet(sheet);
         coverage["test_registry"] = json!([{
             "id": "BLOCK-001-BEHAVIOR",
-            "catalog_ids": ["block:1"]
+            "catalog_ids": ["block:1"],
+            "status": "NOT_RUN"
         }]);
         coverage["entries"][0]["tests"] = json!(["BLOCK-001-BEHAVIOR"]);
 

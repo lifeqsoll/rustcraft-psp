@@ -56,6 +56,116 @@ fn run_ledger(ledger: Value) -> Output {
         .expect("run xtask")
 }
 
+fn write_catalog_fixture(
+    repo: &std::path::Path,
+    entry_status: &str,
+    test_status: &str,
+    evidence_status: &str,
+) -> (PathBuf, PathBuf) {
+    let sheet = "docs/compat/features/BLOCK-001.md";
+    let sheet_path = repo.join(sheet);
+    fs::create_dir_all(sheet_path.parent().expect("sheet parent"))
+        .expect("create feature directory");
+    fs::write(&sheet_path, "# Block 1\n").expect("write feature sheet");
+    let required_groups = [
+        "blocks",
+        "block_states",
+        "items",
+        "recipes",
+        "smelting",
+        "entities",
+        "tile_entities",
+        "effects",
+        "enchantments",
+        "commands",
+        "ui",
+        "asset_families",
+        "statistics",
+        "achievements",
+        "game_rules",
+        "biomes",
+        "world_types",
+        "structures",
+        "dimensions",
+        "packets",
+        "options",
+    ];
+    let groups = required_groups
+        .iter()
+        .map(|id| {
+            if *id == "blocks" {
+                json!({
+                    "id": id,
+                    "required": true,
+                    "entries": [{
+                        "id": "block:1",
+                        "source_sides": ["client", "server"],
+                        "behavior_sheet": sheet
+                    }]
+                })
+            } else {
+                json!({ "id": id, "required": true, "entries": [] })
+            }
+        })
+        .collect::<Vec<_>>();
+    let catalog = json!({"schema": 1, "version": "1.5.2", "groups": groups});
+    let coverage = json!({
+        "schema": 1,
+        "version": "1.5.2",
+        "oracle_evidence_registry": [{
+            "id": "A06-reference-workspace-2026-12-03",
+            "task_id": "A06",
+            "scope": "ORACLE",
+            "status": evidence_status
+        }],
+        "test_registry": [{
+            "id": "BLOCK-001-BEHAVIOR",
+            "catalog_ids": ["block:1"],
+            "status": test_status
+        }],
+        "entries": [{
+            "id": "block:1",
+            "status": entry_status,
+            "behavior_sheet": sheet,
+            "tests": ["BLOCK-001-BEHAVIOR"],
+            "oracle_evidence": ["A06-reference-workspace-2026-12-03"]
+        }]
+    });
+    let catalog_path = repo.join("catalog.json");
+    let coverage_path = repo.join("coverage.json");
+    fs::write(
+        &catalog_path,
+        serde_json::to_vec(&catalog).expect("serialize catalog"),
+    )
+    .expect("write catalog");
+    fs::write(
+        &coverage_path,
+        serde_json::to_vec(&coverage).expect("serialize coverage"),
+    )
+    .expect("write coverage");
+    (catalog_path, coverage_path)
+}
+
+fn run_catalog(
+    repo: &std::path::Path,
+    catalog_path: &std::path::Path,
+    coverage_path: &std::path::Path,
+    level: Option<&str>,
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    command
+        .args(["verify-catalog", "--catalog"])
+        .arg(catalog_path)
+        .args(["--coverage"])
+        .arg(coverage_path)
+        .args(["--repo"])
+        .arg(repo);
+    if let Some(level) = level {
+        command.args(["--level", level]);
+    }
+    command.output().expect("run verify-catalog")
+}
+
 #[test]
 fn verify_catalog_cli_rejects_duplicate_requirement_ids() {
     let temp = TempDir::new();
@@ -121,6 +231,131 @@ fn verify_catalog_cli_rejects_duplicate_requirement_ids() {
         stderr.contains("duplicate catalog entry ID block:1"),
         "{stderr}"
     );
+}
+
+#[test]
+fn verify_catalog_cli_defaults_to_inventory_and_accepts_unresolved_rows() {
+    let temp = TempDir::new();
+    let (catalog_path, coverage_path) =
+        write_catalog_fixture(&temp.0, "INVENTORIED", "NOT_RUN", "PASS");
+
+    let output = run_catalog(&temp.0, &catalog_path, &coverage_path, None);
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("PASS catalog: level=inventory version=1.5.2 entries=1 groups=21"));
+}
+
+#[test]
+fn verify_catalog_complete_rejects_unresolved_required_rows() {
+    let temp = TempDir::new();
+    let (catalog_path, coverage_path) =
+        write_catalog_fixture(&temp.0, "INVENTORIED", "PASS", "PASS");
+
+    let output = run_catalog(&temp.0, &catalog_path, &coverage_path, Some("complete"));
+
+    assert!(
+        !output.status.success(),
+        "unresolved row passed complete mode"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("required catalog entry block:1 status INVENTORIED is not PASS"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn verify_catalog_complete_rejects_nonpassing_test_and_evidence() {
+    let temp = TempDir::new();
+    let (catalog_path, coverage_path) =
+        write_catalog_fixture(&temp.0, "PASS", "NOT_RUN", "INCOMPLETE");
+
+    let output = run_catalog(&temp.0, &catalog_path, &coverage_path, Some("complete"));
+
+    assert!(
+        !output.status.success(),
+        "incomplete proof passed complete mode"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("test BLOCK-001-BEHAVIOR has status NOT_RUN"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("oracle evidence A06-reference-workspace-2026-12-03 has status INCOMPLETE"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn verify_catalog_complete_accepts_fully_verified_entry() {
+    let temp = TempDir::new();
+    let (catalog_path, coverage_path) = write_catalog_fixture(&temp.0, "PASS", "PASS", "PASS");
+
+    let output = run_catalog(&temp.0, &catalog_path, &coverage_path, Some("complete"));
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("PASS catalog: level=complete version=1.5.2 entries=1 groups=21"));
+}
+
+#[test]
+fn verify_catalog_cli_rejects_invalid_level() {
+    let temp = TempDir::new();
+    let (catalog_path, coverage_path) =
+        write_catalog_fixture(&temp.0, "INVENTORIED", "NOT_RUN", "PASS");
+
+    let output = run_catalog(&temp.0, &catalog_path, &coverage_path, Some("full"));
+
+    assert!(
+        !output.status.success(),
+        "invalid validation level was accepted"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("invalid verify-catalog level full; use inventory or complete"));
+}
+
+#[test]
+fn verify_catalog_cli_rejects_duplicate_options() {
+    let temp = TempDir::new();
+    let (catalog_path, coverage_path) =
+        write_catalog_fixture(&temp.0, "INVENTORIED", "NOT_RUN", "PASS");
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify-catalog", "--catalog"])
+        .arg(&catalog_path)
+        .args(["--coverage"])
+        .arg(&coverage_path)
+        .args(["--repo"])
+        .arg(&temp.0)
+        .args(["--level", "inventory", "--level", "complete"])
+        .output()
+        .expect("run verify-catalog");
+
+    assert!(!output.status.success(), "duplicate option was accepted");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("duplicate verify-catalog option --level")
+    );
+}
+
+#[test]
+fn verify_catalog_cli_help_lists_validation_levels() {
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify-catalog", "--help"])
+        .output()
+        .expect("run verify-catalog help");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--level inventory|complete"));
 }
 
 fn bootstrap_repo() -> TempDir {

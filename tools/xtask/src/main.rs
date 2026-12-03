@@ -1,7 +1,10 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use xtask::{package_psp_eboot, validate_catalog, validate_ledger, verify_bootstrap};
+use xtask::{
+    package_psp_eboot, validate_catalog_with_level, validate_ledger, verify_bootstrap,
+    ValidationLevel,
+};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -31,12 +34,23 @@ fn run(args: Vec<String>) -> Result<String, String> {
 }
 
 fn verify_catalog_command(args: &[String]) -> Result<String, String> {
+    if args == ["--help"] || args == ["-h"] {
+        return Ok("Usage:\n  xtask verify-catalog [--catalog PATH] [--coverage PATH] [--repo DIR] [--level inventory|complete]".to_owned());
+    }
     let mut catalog_path = None;
     let mut coverage_path = None;
     let mut repo_path = None;
+    let mut validation_level = ValidationLevel::Inventory;
+    let mut seen_options = std::collections::BTreeSet::new();
     let mut index = 0;
     while index < args.len() {
         let flag = &args[index];
+        if !seen_options.insert(flag.as_str()) {
+            return Err(format!(
+                "duplicate verify-catalog option {flag}\n{}",
+                usage()
+            ));
+        }
         let value = args
             .get(index + 1)
             .ok_or_else(|| format!("missing value after {flag}\n{}", usage()))?;
@@ -44,6 +58,18 @@ fn verify_catalog_command(args: &[String]) -> Result<String, String> {
             "--catalog" => catalog_path = Some(value.clone()),
             "--coverage" => coverage_path = Some(value.clone()),
             "--repo" => repo_path = Some(value.clone()),
+            "--level" => {
+                validation_level = match value.as_str() {
+                    "inventory" => ValidationLevel::Inventory,
+                    "complete" => ValidationLevel::Complete,
+                    _ => {
+                        return Err(format!(
+                            "invalid verify-catalog level {value}; use inventory or complete\n{}",
+                            usage()
+                        ));
+                    }
+                }
+            }
             _ => return Err(format!("unknown verify-catalog option {flag}\n{}", usage())),
         }
         index += 2;
@@ -65,11 +91,14 @@ fn verify_catalog_command(args: &[String]) -> Result<String, String> {
         .map_err(|error| format!("cannot parse catalog {}: {error}", catalog_path.display()))?;
     let coverage: serde_json::Value = serde_json::from_slice(&coverage_bytes)
         .map_err(|error| format!("cannot parse coverage {}: {error}", coverage_path.display()))?;
-    let summary =
-        validate_catalog(&catalog, &coverage, &root).map_err(|errors| errors.join("\n"))?;
+    let summary = validate_catalog_with_level(&catalog, &coverage, &root, validation_level)
+        .map_err(|errors| errors.join("\n"))?;
     Ok(format!(
-        "PASS catalog: version={} entries={} groups={}",
-        summary.version, summary.entry_count, summary.group_count
+        "PASS catalog: level={} version={} entries={} groups={}",
+        validation_level.as_str(),
+        summary.version,
+        summary.entry_count,
+        summary.group_count
     ))
 }
 
@@ -177,5 +206,5 @@ fn discover_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  xtask verify-ledger [--path PATH]\n  xtask verify-bootstrap [--repo DIR]\n  xtask verify-catalog [--catalog PATH] [--coverage PATH] [--repo DIR]\n  xtask package-psp --prx PATH --output PATH --title TEXT --disc-id ID --pack-pbp PATH\n  xtask help"
+    "Usage:\n  xtask verify-ledger [--path PATH]\n  xtask verify-bootstrap [--repo DIR]\n  xtask verify-catalog [--catalog PATH] [--coverage PATH] [--repo DIR] [--level inventory|complete]\n  xtask package-psp --prx PATH --output PATH --title TEXT --disc-id ID --pack-pbp PATH\n  xtask help"
 }
