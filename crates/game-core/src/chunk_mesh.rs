@@ -1,4 +1,4 @@
-//! Bounded section meshes for the verified full-cube and stone-slab shapes.
+//! Bounded section meshes for verified full cubes, stone slabs, and stairs.
 
 use alloc::vec::Vec;
 
@@ -9,7 +9,8 @@ use crate::chunks::{
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
 use crate::world::{BlockPos, ChunkPos};
 
-pub const MAX_SECTION_MESH_VERTICES: usize = 16 * 16 * 16 * 6 * 6;
+/// Safe upper bound for 24 exposed half-cell faces per block in a 2×2×2 shape.
+pub const MAX_SECTION_MESH_VERTICES: usize = 16 * 16 * 16 * 24 * 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChunkMeshError {
@@ -37,7 +38,7 @@ pub struct ChunkMesh {
     origin: BlockPos,
     vertices: Vec<MeshVertex>,
     source_revision: u64,
-    neighbor_tokens: [(ChunkPos, Option<ChunkMeshToken>); 4],
+    neighbor_tokens: [(ChunkPos, Option<ChunkMeshToken>); 8],
 }
 
 impl ChunkMesh {
@@ -62,38 +63,30 @@ impl ChunkMesh {
             .block_origin()
             .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
         let origin = BlockPos::new(chunk_origin.x, i32::from(section_y) * 16, chunk_origin.z);
-        let neighbor_positions = [
-            ChunkPos::new(
-                chunk_position
-                    .x
-                    .checked_sub(1)
-                    .ok_or(ChunkMeshError::ArithmeticOverflow)?,
-                chunk_position.z,
-            ),
-            ChunkPos::new(
-                chunk_position
-                    .x
-                    .checked_add(1)
-                    .ok_or(ChunkMeshError::ArithmeticOverflow)?,
-                chunk_position.z,
-            ),
-            ChunkPos::new(
-                chunk_position.x,
-                chunk_position
-                    .z
-                    .checked_sub(1)
-                    .ok_or(ChunkMeshError::ArithmeticOverflow)?,
-            ),
-            ChunkPos::new(
-                chunk_position.x,
-                chunk_position
-                    .z
-                    .checked_add(1)
-                    .ok_or(ChunkMeshError::ArithmeticOverflow)?,
-            ),
+        let neighbor_offsets = [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (-1, 1),
+            (1, -1),
+            (1, 1),
         ];
-        let neighbor_tokens =
-            neighbor_positions.map(|position| (position, chunks.mesh_token(position)));
+        let mut neighbor_tokens = [(ChunkPos::new(0, 0), None); 8];
+        for (index, (dx, dz)) in neighbor_offsets.into_iter().enumerate() {
+            let position = ChunkPos::new(
+                chunk_position
+                    .x
+                    .checked_add(dx)
+                    .ok_or(ChunkMeshError::ArithmeticOverflow)?,
+                chunk_position
+                    .z
+                    .checked_add(dz)
+                    .ok_or(ChunkMeshError::ArithmeticOverflow)?,
+            );
+            neighbor_tokens[index] = (position, chunks.mesh_token(position));
+        }
         let mut vertices = Vec::new();
         vertices
             .try_reserve_exact(vertex_budget)
@@ -110,7 +103,7 @@ impl ChunkMesh {
                         BlockQuery::OutOfBounds => continue,
                         BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
                     };
-                    let shape = BlockShape::from_state(state)?;
+                    let shape = shape_for_state(chunks, block, state)?;
                     if shape.is_empty() {
                         continue;
                     }
@@ -124,7 +117,7 @@ impl ChunkMesh {
                                     .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
                                 match chunks.block(neighbor) {
                                     BlockQuery::Loaded(neighbor_state) => {
-                                        BlockShape::from_state(neighbor_state)?
+                                        shape_for_state(chunks, neighbor, neighbor_state)?
                                     }
                                     // Preserve the established section-boundary behavior:
                                     // an unloaded edge is exposed, world height is occluded.
@@ -230,17 +223,6 @@ impl BlockShape {
     const LOWER_SLAB: Self = Self(0x0f);
     const UPPER_SLAB: Self = Self(0xf0);
 
-    fn from_state(state: BlockState) -> Result<Self, ChunkMeshError> {
-        let shape = match state.legacy_id().raw() {
-            0 if state.metadata() == 0 => Self::EMPTY,
-            1 | 43 => Self::FULL,
-            44 if state.metadata() & 0x08 == 0 => Self::LOWER_SLAB,
-            44 => Self::UPPER_SLAB,
-            _ => return Err(ChunkMeshError::UnsupportedBlockState(state)),
-        };
-        Ok(shape)
-    }
-
     const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -249,6 +231,150 @@ impl BlockShape {
         let bit = y * 4 + z * 2 + x;
         self.0 & (1 << bit) != 0
     }
+}
+
+fn shape_for_state(
+    chunks: &ChunkStore,
+    position: BlockPos,
+    state: BlockState,
+) -> Result<BlockShape, ChunkMeshError> {
+    let shape = match state.legacy_id().raw() {
+        0 if state.metadata() == 0 => BlockShape::EMPTY,
+        1 | 43 => BlockShape::FULL,
+        44 if state.metadata() & 0x08 == 0 => BlockShape::LOWER_SLAB,
+        44 => BlockShape::UPPER_SLAB,
+        id if is_stair_id(id) => stair_shape(chunks, position, state)?,
+        _ => return Err(ChunkMeshError::UnsupportedBlockState(state)),
+    };
+    Ok(shape)
+}
+
+// 1.5.2 registrations: oak, cobblestone, brick, stone brick, nether brick,
+// sandstone, spruce, birch, jungle, and quartz stairs.
+const fn is_stair_id(id: u16) -> bool {
+    matches!(id, 53 | 67 | 108 | 109 | 114 | 128 | 134 | 135 | 136 | 156)
+}
+
+const fn stair_facing(orientation: u8) -> (i32, i32) {
+    // Verified from the original 1.5.2 stair bounds: 0=+X, 1=-X, 2=+Z, 3=-Z.
+    match orientation & 3 {
+        0 => (1, 0),
+        1 => (-1, 0),
+        2 => (0, 1),
+        _ => (0, -1),
+    }
+}
+
+fn stair_shape(
+    chunks: &ChunkStore,
+    position: BlockPos,
+    state: BlockState,
+) -> Result<BlockShape, ChunkMeshError> {
+    // Mirrors the original renderer's base, outer-corner, and inner-corner
+    // bounds in the 2×2×2 half-cell representation.
+    let metadata = state.metadata();
+    let orientation = metadata & 3;
+    let upside_down = metadata & 4 != 0;
+    let base = if upside_down {
+        BlockShape::UPPER_SLAB.0
+    } else {
+        BlockShape::LOWER_SLAB.0
+    };
+    let mut step = match orientation {
+        0 => 0xa0,
+        1 => 0x50,
+        2 => 0xc0,
+        _ => 0x30,
+    };
+    let step_y = if upside_down { 0 } else { 1 };
+    if upside_down {
+        step >>= 4;
+    }
+
+    let facing = stair_facing(orientation);
+    let front = offset_horizontal(position, facing)?;
+    if let Some(neighbor_orientation) = matching_stair_neighbor(chunks, front, metadata)?
+        .filter(|neighbor_orientation| (orientation < 2) != (*neighbor_orientation < 2))
+    {
+        let neighbor_facing = stair_facing(neighbor_orientation);
+        let blocker = offset_horizontal(position, (-neighbor_facing.0, -neighbor_facing.1))?;
+        if !has_exact_stair_metadata(chunks, blocker, metadata)? {
+            return Ok(BlockShape(
+                base | stair_corner_bit(facing, neighbor_facing, step_y),
+            ));
+        }
+    }
+
+    let back = offset_horizontal(position, (-facing.0, -facing.1))?;
+    let mut result = base | step;
+    if let Some(neighbor_orientation) = matching_stair_neighbor(chunks, back, metadata)?
+        .filter(|neighbor_orientation| (orientation < 2) != (*neighbor_orientation < 2))
+    {
+        let neighbor_facing = stair_facing(neighbor_orientation);
+        let blocker = offset_horizontal(position, neighbor_facing)?;
+        if !has_exact_stair_metadata(chunks, blocker, metadata)? {
+            result |= stair_corner_bit((-facing.0, -facing.1), neighbor_facing, step_y);
+        }
+    }
+    Ok(BlockShape(result))
+}
+
+fn offset_horizontal(
+    position: BlockPos,
+    direction: (i32, i32),
+) -> Result<BlockPos, ChunkMeshError> {
+    position
+        .offset_checked(direction.0, 0, direction.1)
+        .map_err(|_| ChunkMeshError::ArithmeticOverflow)
+}
+
+fn queried_state(
+    chunks: &ChunkStore,
+    position: BlockPos,
+) -> Result<Option<BlockState>, ChunkMeshError> {
+    match chunks.block(position) {
+        BlockQuery::Loaded(state) => Ok(Some(state)),
+        BlockQuery::Unloaded | BlockQuery::OutOfBounds => Ok(None),
+        BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
+    }
+}
+
+fn matching_stair_neighbor(
+    chunks: &ChunkStore,
+    position: BlockPos,
+    metadata: u8,
+) -> Result<Option<u8>, ChunkMeshError> {
+    let Some(state) = queried_state(chunks, position)? else {
+        return Ok(None);
+    };
+    if is_stair_id(state.legacy_id().raw()) && state.metadata() & 4 == metadata & 4 {
+        Ok(Some(state.metadata() & 3))
+    } else {
+        Ok(None)
+    }
+}
+
+fn has_exact_stair_metadata(
+    chunks: &ChunkStore,
+    position: BlockPos,
+    metadata: u8,
+) -> Result<bool, ChunkMeshError> {
+    Ok(queried_state(chunks, position)?
+        .is_some_and(|state| is_stair_id(state.legacy_id().raw()) && state.metadata() == metadata))
+}
+
+const fn stair_corner_bit(facing: (i32, i32), side: (i32, i32), y: u8) -> u8 {
+    let x = if facing.0 != 0 {
+        (facing.0 > 0) as u8
+    } else {
+        (side.0 > 0) as u8
+    };
+    let z = if facing.1 != 0 {
+        (facing.1 > 0) as u8
+    } else {
+        (side.1 > 0) as u8
+    };
+    1 << (y * 4 + z * 2 + x)
 }
 
 #[derive(Clone, Copy)]

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::{ChunkMesh, ChunkMeshError, MAX_SECTION_MESH_VERTICES};
@@ -108,6 +108,152 @@ fn mesh_faces(mesh: &ChunkMesh) -> BTreeSet<(i32, i32, i32, u8)> {
     faces
 }
 
+type TileFace = (u8, i32, i32, i32);
+
+fn half_grid(value: f32) -> i32 {
+    (value * 2.0).round() as i32
+}
+
+fn mesh_tile_faces(mesh: &ChunkMesh) -> BTreeSet<TileFace> {
+    let mut faces = BTreeSet::new();
+    let origin = mesh.origin();
+    for quad in mesh.vertices().chunks_exact(6) {
+        let p0 = quad[0].position;
+        let p1 = quad[1].position;
+        let p2 = quad[2].position;
+        let u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let normal = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let (face, normal_axis, u_axis, v_axis) = if normal[0].abs() > 0.0001 {
+            if normal[0] > 0.0 {
+                (1, 0, 2, 1)
+            } else {
+                (0, 0, 2, 1)
+            }
+        } else if normal[1].abs() > 0.0001 {
+            if normal[1] > 0.0 {
+                (3, 1, 0, 2)
+            } else {
+                (2, 1, 0, 2)
+            }
+        } else if normal[2] > 0.0 {
+            (5, 2, 0, 1)
+        } else {
+            (4, 2, 0, 1)
+        };
+        let global = |vertex: &rustcraft_core::mesh::MeshVertex, axis: usize| {
+            let world_origin = [origin.x, origin.y, origin.z][axis];
+            half_grid(vertex.position[axis] + world_origin as f32)
+        };
+        let plane = global(&quad[0], normal_axis);
+        let u_min = quad
+            .iter()
+            .map(|vertex| global(vertex, u_axis))
+            .min()
+            .unwrap();
+        let u_max = quad
+            .iter()
+            .map(|vertex| global(vertex, u_axis))
+            .max()
+            .unwrap();
+        let v_min = quad
+            .iter()
+            .map(|vertex| global(vertex, v_axis))
+            .min()
+            .unwrap();
+        let v_max = quad
+            .iter()
+            .map(|vertex| global(vertex, v_axis))
+            .max()
+            .unwrap();
+        for v in v_min..v_max {
+            for u in u_min..u_max {
+                faces.insert((face, plane, u, v));
+            }
+        }
+    }
+    faces
+}
+
+fn reference_tile_faces(shapes: &HashMap<BlockPos, u8>) -> BTreeSet<TileFace> {
+    let mut faces = BTreeSet::new();
+    let directions = [
+        (-1, 0, 0, 0, 0, 2, 1),
+        (1, 0, 0, 1, 0, 2, 1),
+        (0, -1, 0, 2, 1, 0, 2),
+        (0, 1, 0, 3, 1, 0, 2),
+        (0, 0, -1, 4, 2, 0, 1),
+        (0, 0, 1, 5, 2, 0, 1),
+    ];
+    for (&block, &shape) in shapes {
+        for y in 0..2 {
+            for z in 0..2 {
+                for x in 0..2 {
+                    let bit = 1 << (y * 4 + z * 2 + x);
+                    if shape & bit == 0 {
+                        continue;
+                    }
+                    let cell = [x, y, z];
+                    for &(dx, dy, dz, face, normal_axis, u_axis, v_axis) in &directions {
+                        let mut neighbor_cell = [x + dx, y + dy, z + dz];
+                        let occupied = if neighbor_cell.iter().all(|axis| (0..2).contains(axis)) {
+                            let neighbor_bit = 1
+                                << (neighbor_cell[1] * 4 + neighbor_cell[2] * 2 + neighbor_cell[0]);
+                            shape & neighbor_bit != 0
+                        } else {
+                            let neighbor_pos = block.offset_checked(dx, dy, dz).unwrap();
+                            neighbor_cell[0] = if dx < 0 {
+                                1
+                            } else if dx > 0 {
+                                0
+                            } else {
+                                x
+                            };
+                            neighbor_cell[1] = if dy < 0 {
+                                1
+                            } else if dy > 0 {
+                                0
+                            } else {
+                                y
+                            };
+                            neighbor_cell[2] = if dz < 0 {
+                                1
+                            } else if dz > 0 {
+                                0
+                            } else {
+                                z
+                            };
+                            let neighbor_bit = 1
+                                << (neighbor_cell[1] * 4 + neighbor_cell[2] * 2 + neighbor_cell[0]);
+                            shapes
+                                .get(&neighbor_pos)
+                                .is_some_and(|mask| mask & neighbor_bit != 0)
+                        };
+                        if occupied {
+                            continue;
+                        }
+                        let block_axes = [block.x, block.y, block.z];
+                        let plane = block_axes[normal_axis] * 2
+                            + cell[normal_axis]
+                            + i32::from([dx, dy, dz][normal_axis] > 0);
+                        faces.insert((
+                            face,
+                            plane,
+                            block_axes[u_axis] * 2 + cell[u_axis],
+                            block_axes[v_axis] * 2 + cell[v_axis],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    faces
+}
+
 #[test]
 fn chunk_mesh_rejects_unready_chunks_and_empty_sections_are_empty() {
     let mut chunks = store(1, 1, 8192);
@@ -169,6 +315,155 @@ fn chunk_mesh_treats_the_legacy_double_stone_slab_as_a_full_cube() {
             && (1.0..=2.0).contains(&vertex.position[1])
             && (1.0..=2.0).contains(&vertex.position[2])
     }));
+}
+
+#[test]
+fn chunk_mesh_matches_original_stair_masks_for_all_directions_and_stair_ids() {
+    let stair_ids = [53, 67, 108, 109, 114, 128, 134, 135, 136, 156];
+    let expected_direction_masks = [0xaf, 0x5f, 0xcf, 0x3f, 0xfa, 0xf5, 0xfc, 0xf3];
+    let positions = [
+        BlockPos::new(1, 4, 1),
+        BlockPos::new(4, 4, 1),
+        BlockPos::new(7, 4, 1),
+        BlockPos::new(10, 4, 1),
+        BlockPos::new(1, 4, 4),
+        BlockPos::new(4, 4, 4),
+        BlockPos::new(7, 4, 4),
+        BlockPos::new(10, 4, 4),
+        BlockPos::new(1, 4, 7),
+        BlockPos::new(4, 4, 7),
+        BlockPos::new(7, 4, 7),
+        BlockPos::new(10, 4, 7),
+        BlockPos::new(1, 4, 10),
+        BlockPos::new(4, 4, 10),
+        BlockPos::new(7, 4, 10),
+        BlockPos::new(10, 4, 10),
+        BlockPos::new(13, 4, 1),
+        BlockPos::new(13, 4, 4),
+    ];
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let mut expected = HashMap::new();
+    for (index, id) in stair_ids.into_iter().enumerate() {
+        let position = positions[index];
+        chunks
+            .set_block(position, BlockState::from_raw(id))
+            .unwrap();
+        expected.insert(position, 0xaf);
+    }
+    for (metadata, &shape) in expected_direction_masks.iter().enumerate() {
+        let position = positions[10 + metadata];
+        chunks
+            .set_block(
+                position,
+                BlockState::from_raw(67 | ((metadata as u16) << 12)),
+            )
+            .unwrap();
+        expected.insert(position, shape);
+    }
+    let adjacent_cube = BlockPos::new(11, 4, 1);
+    chunks
+        .set_block(adjacent_cube, BlockState::from_raw(1))
+        .unwrap();
+    expected.insert(adjacent_cube, u8::MAX);
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 4096).unwrap();
+    let actual = mesh_tile_faces(&mesh);
+    let reference = reference_tile_faces(&expected);
+    assert!(
+        actual.difference(&reference).next().is_none()
+            && reference.difference(&actual).next().is_none(),
+        "mesh-only: {:?}; reference-only: {:?}",
+        actual.difference(&reference).collect::<Vec<_>>(),
+        reference.difference(&actual).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn chunk_mesh_matches_original_stair_inner_and_outer_corner_masks() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let expected: HashMap<BlockPos, u8> = HashMap::from([
+        (BlockPos::new(3, 4, 3), 0x8f), // lower outer corner, metadata 0 + 2
+        (BlockPos::new(4, 4, 3), 0xcf),
+        (BlockPos::new(8, 4, 3), 0xef), // lower inner corner
+        (BlockPos::new(7, 4, 3), 0xcf),
+        (BlockPos::new(3, 4, 8), 0xf8), // upper outer corner, metadata 4 + 6
+        (BlockPos::new(4, 4, 8), 0xfc),
+        (BlockPos::new(8, 4, 8), 0xfe), // upper inner corner
+        (BlockPos::new(7, 4, 8), 0xfc),
+    ]);
+    for (&position, &shape) in &expected {
+        let metadata = match shape {
+            0x8f | 0xcf | 0xef => {
+                if position.x == 3 || position.x == 8 {
+                    0
+                } else {
+                    2
+                }
+            }
+            0xf8 | 0xfc | 0xfe => {
+                if position.x == 3 || position.x == 8 {
+                    4
+                } else {
+                    6
+                }
+            }
+            _ => unreachable!(),
+        };
+        chunks
+            .set_block(
+                position,
+                BlockState::from_raw(67 | ((metadata as u16) << 12)),
+            )
+            .unwrap();
+    }
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 2048).unwrap();
+    assert_eq!(mesh_tile_faces(&mesh), reference_tile_faces(&expected));
+}
+
+#[test]
+fn chunk_mesh_honors_original_stair_corner_blockers_and_half_matching() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let states = [
+        (BlockPos::new(3, 4, 3), 0, 0xaf), // exact metadata blocks outer corner
+        (BlockPos::new(4, 4, 3), 2, 0xcf),
+        (BlockPos::new(3, 4, 2), 0, 0xaf),
+        (BlockPos::new(8, 4, 3), 0, 0xaf), // blocked inner corner
+        (BlockPos::new(7, 4, 3), 2, 0xcf),
+        (BlockPos::new(8, 4, 4), 0, 0xaf),
+        (BlockPos::new(13, 4, 3), 0, 0x8f), // blocker metadata must match exactly
+        (BlockPos::new(14, 4, 3), 2, 0xcf),
+        (BlockPos::new(13, 4, 2), 8, 0xaf),
+        (BlockPos::new(3, 4, 8), 0, 0xaf), // opposite half does not connect
+        (BlockPos::new(4, 4, 8), 6, 0xfc),
+    ];
+    let mut expected = HashMap::new();
+    for (position, metadata, shape) in states {
+        chunks
+            .set_block(
+                position,
+                BlockState::from_raw(67 | ((metadata as u16) << 12)),
+            )
+            .unwrap();
+        expected.insert(position, shape);
+    }
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 4096).unwrap();
+    let actual = mesh_tile_faces(&mesh);
+    let reference = reference_tile_faces(&expected);
+    assert!(
+        actual.difference(&reference).next().is_none()
+            && reference.difference(&actual).next().is_none(),
+        "mesh-only: {:?}; reference-only: {:?}",
+        actual.difference(&reference).collect::<Vec<_>>(),
+        reference.difference(&actual).collect::<Vec<_>>(),
+    );
 }
 
 #[test]
@@ -268,7 +563,7 @@ fn chunk_mesh_faces_match_an_independent_voxel_reference() {
     }
     make_ready(&mut chunks, handle);
 
-    let mesh = ChunkMesh::build(&chunks, handle, 0, MAX_SECTION_MESH_VERTICES).unwrap();
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 4096).unwrap();
     assert_eq!(mesh_faces(&mesh), visible_faces(&solids));
 }
 
@@ -297,6 +592,34 @@ fn chunk_mesh_keeps_unloaded_chunk_faces_and_culls_ready_neighbors() {
             .len(),
         30
     );
+}
+
+#[test]
+fn chunk_mesh_tracks_diagonal_chunks_used_by_neighbor_stair_shapes() {
+    let mut chunks = store(3, 3, 24_576);
+    let center = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(15, 4, 15), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, center);
+    let east = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    chunks
+        .set_block(
+            BlockPos::new(16, 4, 15),
+            BlockState::from_raw(67 | (2 << 12)),
+        )
+        .unwrap();
+    make_ready(&mut chunks, east);
+
+    let mesh = ChunkMesh::build(&chunks, center, 0, 4096).unwrap();
+    assert!(!mesh.is_stale(&chunks));
+
+    let southeast = chunks.request_chunk(ChunkPos::new(1, 1)).unwrap();
+    chunks
+        .set_block(BlockPos::new(16, 4, 16), BlockState::from_raw(67))
+        .unwrap();
+    make_ready(&mut chunks, southeast);
+    assert!(mesh.is_stale(&chunks));
 }
 
 #[test]
