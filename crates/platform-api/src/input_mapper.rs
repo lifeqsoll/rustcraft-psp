@@ -29,7 +29,9 @@ pub struct ControllerSettings {
     pub radial_deadzone: u8,
     /// Q8.8 gain; 256 is 1.0×.
     pub analog_sensitivity_q8: u16,
+    /// Yaw angle units applied per simulation tick; default is 9° at 20 TPS.
     pub horizontal_camera_units_per_tick: i16,
+    /// Pitch angle units applied per simulation tick; default is 6° at 20 TPS.
     pub vertical_camera_units_per_tick: i16,
     pub invert_vertical_look: bool,
     /// Normalized forward-input level that begins a sprint gesture, 1..=127.
@@ -45,8 +47,8 @@ impl ControllerSettings {
     pub const DEFAULT: Self = Self {
         radial_deadzone: 12,
         analog_sensitivity_q8: 256,
-        horizontal_camera_units_per_tick: 128,
-        vertical_camera_units_per_tick: 128,
+        horizontal_camera_units_per_tick: 2304,
+        vertical_camera_units_per_tick: 1536,
         invert_vertical_look: false,
         forward_activation_threshold: 96,
         forward_release_threshold: 48,

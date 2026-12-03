@@ -115,7 +115,7 @@ fn diagonal_input_is_normalized_to_one_axis_speed() {
 fn look_pitch_is_clamped_and_camera_axes_remain_valid() {
     let mut player = PlayerController::new(DVec3::new(8.0, 2.0, 3.0)).unwrap();
     player.tick(PlayerInput::new(0, 0, 0, i16::MAX)).unwrap();
-    assert_eq!(player.pitch_units(), 89 * ANGLE_UNITS_PER_DEGREE);
+    assert_eq!(player.pitch_units(), 90 * ANGLE_UNITS_PER_DEGREE);
     let view = player.view().unwrap();
     assert_eq!(view.render_origin, BlockPos::new(0, 0, 0));
     assert!(view.eye.iter().all(|component| component.is_finite()));
@@ -163,6 +163,139 @@ fn player_record_is_fixed_width_little_endian_and_keeps_exact_position_bits() {
     assert_eq!(i32::from_le_bytes(bytes[48..52].try_into().unwrap()), 0);
     assert_eq!(i32::from_le_bytes(bytes[52..56].try_into().unwrap()), 0);
     assert_eq!(i32::from_le_bytes(bytes[56..60].try_into().unwrap()), -16);
+}
+
+#[test]
+fn camera_forward_and_up_stay_orthonormal_across_absolute_angles() {
+    for (yaw_degrees, pitch_degrees) in [
+        (0, 30),
+        (90, 30),
+        (180, -45),
+        (270, 60),
+        (359, -89),
+        (90, 90),
+        (270, -90),
+    ] {
+        let mut player = PlayerController::new(DVec3::new(4.5, 3.0, -2.5)).unwrap();
+        set_player_angles(&mut player, yaw_degrees, pitch_degrees);
+        let view = player.view().unwrap();
+        let forward = [
+            view.target[0] - view.eye[0],
+            view.target[1] - view.eye[1],
+            view.target[2] - view.eye[2],
+        ];
+        let forward_length = dot3(forward, forward).sqrt();
+        let up_length = dot3(view.up, view.up).sqrt();
+        let right = cross3(forward, view.up);
+        let right_length = dot3(right, right).sqrt();
+        let forward_up_dot = dot3(forward, view.up);
+
+        // The original Java MathHelper table makes the raw look vector very
+        // slightly non-unit; the renderer normalizes its camera basis.
+        assert!((forward_length - 1.0).abs() < 1.0e-3, "{forward:?}");
+        assert!((up_length - 1.0).abs() < 1.0e-3, "{:?}", view.up);
+        assert!(
+            forward_up_dot.abs() < 1.0e-5,
+            "yaw={yaw_degrees} pitch={pitch_degrees}: forward={forward:?} up={:?} dot={forward_up_dot}",
+            view.up
+        );
+        assert!((right_length - 1.0).abs() < 1.0e-3, "right={right:?}");
+    }
+}
+
+fn set_player_angles(player: &mut PlayerController, yaw_degrees: i32, pitch_degrees: i32) {
+    let full_turn = 360 * ANGLE_UNITS_PER_DEGREE;
+    let half_turn = full_turn / 2;
+    let target_yaw = yaw_degrees.rem_euclid(360) * ANGLE_UNITS_PER_DEGREE;
+    let mut yaw_delta = target_yaw - player.yaw_units();
+    if yaw_delta > half_turn {
+        yaw_delta -= full_turn;
+    } else if yaw_delta < -half_turn {
+        yaw_delta += full_turn;
+    }
+    let mut pitch_delta = pitch_degrees * ANGLE_UNITS_PER_DEGREE - player.pitch_units();
+
+    while yaw_delta != 0 || pitch_delta != 0 {
+        let yaw_step = yaw_delta.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let pitch_step = pitch_delta.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        player
+            .tick(PlayerInput::new(0, 0, yaw_step, pitch_step))
+            .unwrap();
+        yaw_delta -= i32::from(yaw_step);
+        pitch_delta -= i32::from(pitch_step);
+    }
+}
+
+fn dot3(left: [f32; 3], right: [f32; 3]) -> f32 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
+}
+
+fn cross3(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
+}
+
+#[test]
+fn movement_aim_raycast_and_camera_share_the_same_horizontal_heading() {
+    for yaw_degrees in [0, 45, 90, 180, 270] {
+        let origin = DVec3::new(4.5, 32.0, -2.5);
+        let mut player =
+            PlayerController::new_with_state(origin, DVec3::new(0.0, 0.0, 0.0), true).unwrap();
+        set_player_angles(&mut player, yaw_degrees, 0);
+
+        let look = player.look_direction();
+        let ray = player.look_ray().unwrap();
+        assert_eq!(ray.direction(), look);
+        let view = player.view().unwrap();
+        for (rendered, aimed) in [
+            view.target[0] - view.eye[0],
+            view.target[1] - view.eye[1],
+            view.target[2] - view.eye[2],
+        ]
+        .into_iter()
+        .zip([look.x, look.y, look.z])
+        {
+            assert!((f64::from(rendered) - aimed).abs() < 1.0e-6);
+        }
+
+        let mut walker =
+            PlayerController::new_with_state(origin, DVec3::new(0.0, 0.0, 0.0), true).unwrap();
+        set_player_angles(&mut walker, yaw_degrees, 0);
+        walker.tick(PlayerInput::new(127, 0, 0, 0)).unwrap();
+        let movement = walker.position();
+        let movement_x = movement.x - origin.x;
+        let movement_z = movement.z - origin.z;
+        let movement_length = movement_x.hypot(movement_z);
+        let look_length = look.x.hypot(look.z);
+        assert!((movement_x / movement_length - look.x / look_length).abs() < 1.0e-6);
+        assert!((movement_z / movement_length - look.z / look_length).abs() < 1.0e-6);
+    }
+}
+
+#[test]
+fn one_full_yaw_turn_rebuilds_the_original_camera_basis() {
+    let mut player = PlayerController::new_with_state(
+        DVec3::new(1.5, 40.0, -8.5),
+        DVec3::new(0.0, 0.0, 0.0),
+        true,
+    )
+    .unwrap();
+    let initial = player.view().unwrap();
+    let mut yaw_remaining = 360 * ANGLE_UNITS_PER_DEGREE;
+    while yaw_remaining != 0 {
+        let delta = yaw_remaining.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        player.tick(PlayerInput::new(0, 0, delta, 0)).unwrap();
+        yaw_remaining -= i32::from(delta);
+    }
+
+    assert_eq!(player.yaw_units(), 0);
+    let after_turn = player.view().unwrap();
+    assert_eq!(initial.eye, after_turn.eye);
+    assert_eq!(initial.target, after_turn.target);
+    assert_eq!(initial.up, after_turn.up);
 }
 
 #[test]

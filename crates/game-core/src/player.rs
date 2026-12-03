@@ -11,7 +11,7 @@ use crate::world::BlockPos;
 
 pub const ANGLE_UNITS_PER_DEGREE: i32 = 256;
 pub const PLAYER_STEP_PER_TICK: f64 = 0.1;
-pub const PLAYER_PITCH_LIMIT_UNITS: i32 = 89 * ANGLE_UNITS_PER_DEGREE;
+pub const PLAYER_PITCH_LIMIT_UNITS: i32 = 90 * ANGLE_UNITS_PER_DEGREE;
 pub const PLAYER_STICK_DEADZONE: u8 = 12;
 
 const FULL_TURN_UNITS: i64 = 360 * 256;
@@ -485,6 +485,9 @@ impl PlayerController {
     }
 
     fn orientation_vectors(&self) -> ([f32; 3], [f32; 3]) {
+        // Derive the render basis from the absolute stored angles on every call.
+        // The second vector is camera-up, with the pitch sign paired to the
+        // Java look vector so `forward × up` stays the yaw-only right axis.
         let yaw_degrees = self.yaw_units as f32 / ANGLE_UNITS_PER_DEGREE as f32;
         let pitch_degrees = self.pitch_units as f32 / ANGLE_UNITS_PER_DEGREE as f32;
         let yaw_radians = -yaw_degrees * 0.017453292_f32 - core::f32::consts::PI;
@@ -500,7 +503,7 @@ impl PlayerController {
                 sin_pitch,
                 cos_yaw * negative_cos_pitch,
             ],
-            [sin_yaw * sin_pitch, cos_pitch, -cos_yaw * sin_pitch],
+            [sin_yaw * sin_pitch, cos_pitch, cos_yaw * sin_pitch],
         )
     }
 

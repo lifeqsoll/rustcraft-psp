@@ -917,7 +917,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             log.line(
                 storage,
                 format_args!(
-                    "sample,us={},fps={},frame_us={},average_frame_us={},worst_frame_us={},tps={},tick={},x_milli={},y_milli={},z_milli={},free_ram={},largest_block={},tracked_heap={},tracked_peak={},edram_used={},edram_free={},chunks={},sections={},vertices={},triangles={},cpu_mhz={},held=0x{:03x},input_edges={},interaction_rejects={}",
+                    "sample,us={},fps={},frame_us={},average_frame_us={},worst_frame_us={},tps={},tick={},yaw_units={},pitch_units={},x_milli={},y_milli={},z_milli={},free_ram={},largest_block={},tracked_heap={},tracked_peak={},edram_used={},edram_free={},chunks={},sections={},vertices={},triangles={},cpu_mhz={},held=0x{:03x},input_edges={},interaction_rejects={}",
                     frame_end,
                     stats.fps,
                     stats.frame_micros,
@@ -925,6 +925,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     frame_metrics.worst_frame_micros(),
                     stats.tps,
                     tick_clock.tick_index(),
+                    player.yaw_units(),
+                    player.pitch_units(),
                     (player.position().x * 1000.0) as i64,
                     (player.position().y * 1000.0) as i64,
                     (player.position().z * 1000.0) as i64,
@@ -1063,6 +1065,11 @@ fn make_hud(
         fixed_tenths(position.z)
     ))?;
     text.push(format_args!(
+        "YAW {} PITCH {}",
+        fixed_tenths(f64::from(player.yaw_units()) / 256.0),
+        fixed_tenths(f64::from(player.pitch_units()) / 256.0)
+    ))?;
+    text.push(format_args!(
         "SLOT {}/9 INPUT {}",
         hotbar_slot + 1,
         input_label(input.held)
@@ -1126,16 +1133,16 @@ impl fmt::Display for FixedTenths {
 }
 
 struct HudText {
-    lines: [[u8; 48]; 10],
-    lengths: [u8; 10],
+    lines: [[u8; 48]; 11],
+    lengths: [u8; 11],
     count: usize,
 }
 
 impl HudText {
     fn new() -> Self {
         Self {
-            lines: [[b' '; 48]; 10],
-            lengths: [0; 10],
+            lines: [[b' '; 48]; 11],
+            lengths: [0; 11],
             count: 0,
         }
     }
