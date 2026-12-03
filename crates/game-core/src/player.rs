@@ -6,7 +6,7 @@
 //! remain unimplemented. Normal stone-floor walking, air movement, and a controlled
 //! fall are checked against private 1.5.2 reference runs.
 
-use crate::math::{Aabb, AabbMotion, DVec3, clip_aabb_movement};
+use crate::math::{Aabb, AabbMotion, DVec3, Ray, RayError, clip_aabb_movement};
 use crate::world::BlockPos;
 
 pub const ANGLE_UNITS_PER_DEGREE: i32 = 256;
@@ -371,17 +371,9 @@ impl PlayerController {
             self.position.y - f64::from(render_origin.y),
             self.position.z - f64::from(render_origin.z),
         ];
-        let yaw = f64::from(self.yaw_units) * RADIANS_PER_ANGLE_UNIT;
-        let pitch = f64::from(self.pitch_units) * RADIANS_PER_ANGLE_UNIT;
-        let sin_yaw = libm::sin(yaw);
-        let cos_yaw = libm::cos(yaw);
-        let sin_pitch = libm::sin(pitch);
-        let cos_pitch = libm::cos(pitch);
-        let forward = [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch];
-        let up = [-sin_yaw * sin_pitch, cos_pitch, -cos_yaw * sin_pitch];
+        let (forward, up) = self.orientation_vectors();
         let eye = local.map(|component| component as f32);
-        let target = core::array::from_fn(|axis| (local[axis] + forward[axis]) as f32);
-        let up = up.map(|component| component as f32);
+        let target = core::array::from_fn(|axis| (local[axis] + f64::from(forward[axis])) as f32);
         if eye
             .into_iter()
             .chain(target)
@@ -398,6 +390,46 @@ impl PlayerController {
         })
     }
 
+    /// Direction used by the 1.5.2 entity look vector for the current yaw and pitch.
+    ///
+    /// The calculation follows `MobEntity.getLookVector(float)` and its
+    /// `MathHelper.sin/cos` lookup-table calls. The compact implementation
+    /// evaluates the selected table entries on demand instead of storing the
+    /// original 65,536-entry table in PSP memory.
+    pub fn look_direction(&self) -> DVec3 {
+        let (forward, _) = self.orientation_vectors();
+        DVec3::new(
+            f64::from(forward[0]),
+            f64::from(forward[1]),
+            f64::from(forward[2]),
+        )
+    }
+
+    /// A world-space look ray beginning at the player's eye position.
+    pub fn look_ray(&self) -> Result<Ray, RayError> {
+        Ray::new(self.position, self.look_direction())
+    }
+
+    fn orientation_vectors(&self) -> ([f32; 3], [f32; 3]) {
+        let yaw_degrees = self.yaw_units as f32 / ANGLE_UNITS_PER_DEGREE as f32;
+        let pitch_degrees = self.pitch_units as f32 / ANGLE_UNITS_PER_DEGREE as f32;
+        let yaw_radians = -yaw_degrees * 0.017453292_f32 - core::f32::consts::PI;
+        let pitch_radians = -pitch_degrees * 0.017453292_f32;
+        let sin_yaw = math_helper_sin(yaw_radians);
+        let cos_yaw = math_helper_cos(yaw_radians);
+        let sin_pitch = math_helper_sin(pitch_radians);
+        let cos_pitch = math_helper_cos(pitch_radians);
+        let negative_cos_pitch = -cos_pitch;
+        (
+            [
+                sin_yaw * negative_cos_pitch,
+                sin_pitch,
+                cos_yaw * negative_cos_pitch,
+            ],
+            [sin_yaw * sin_pitch, cos_pitch, -cos_yaw * sin_pitch],
+        )
+    }
+
     pub fn snapshot(&self) -> Result<PlayerSnapshot, PlayerError> {
         Ok(PlayerSnapshot {
             position: self.position,
@@ -407,6 +439,21 @@ impl PlayerController {
             render_origin: render_origin(self.position)?,
         })
     }
+}
+
+fn math_helper_sin(angle: f32) -> f32 {
+    let index = (angle * 10_430.378_f32) as i32 & 0xffff;
+    math_helper_sine_table_entry(index)
+}
+
+fn math_helper_cos(angle: f32) -> f32 {
+    let index = (angle * 10_430.378_f32 + 16_384.0_f32) as i32 & 0xffff;
+    math_helper_sine_table_entry(index)
+}
+
+fn math_helper_sine_table_entry(index: i32) -> f32 {
+    let radians = f64::from(index) * core::f64::consts::PI * 2.0 / 65_536.0;
+    libm::sin(radians) as f32
 }
 
 fn axis(value: i8) -> f64 {

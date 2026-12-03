@@ -4,12 +4,14 @@ use rustcraft_core::{
     chunks::{ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome},
     debug_world::SYNTHETIC_AIR,
     math::{DVec3, Ray, RayError, RayFace},
+    player::{PlayerController, PlayerInput},
     world::{BlockPos, ChunkPos},
 };
 use serde_json::Value;
 
 use rustcraft_core::block_interaction::{
-    BlockInteractionError, break_chunk_block, place_chunk_block, ray_trace_chunk_blocks,
+    BlockInteractionError, PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH,
+    break_chunk_block, place_chunk_block, player_interaction_tick, ray_trace_chunk_blocks,
 };
 
 const STONE: BlockState = BlockState::from_raw(1);
@@ -228,4 +230,147 @@ fn current_chunk_selection_can_be_broken_and_reselected_after_the_revision_chang
 
     let replacement = ray_trace_chunk_blocks(&chunks, ray, 4.0).unwrap();
     assert_eq!(replacement, None);
+}
+
+fn set_player_angle(player: &mut PlayerController, yaw_units: i32, pitch_units: i32) {
+    let mut yaw_remaining = yaw_units;
+    let mut pitch_remaining = pitch_units;
+    while yaw_remaining != 0 || pitch_remaining != 0 {
+        let yaw_delta = yaw_remaining.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let pitch_delta = pitch_remaining.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        player
+            .tick(PlayerInput::new(0, 0, yaw_delta, pitch_delta))
+            .unwrap();
+        yaw_remaining -= i32::from(yaw_delta);
+        pitch_remaining -= i32::from(pitch_delta);
+    }
+}
+
+#[test]
+fn player_look_direction_matches_minecraft_152_reference_vectors() {
+    for line in include_str!("fixtures/mc152-player-look-vectors.csv")
+        .lines()
+        .skip(1)
+    {
+        let fields: Vec<_> = line.split(',').collect();
+        let yaw_units = fields[1].parse::<i32>().unwrap();
+        let pitch_units = fields[2].parse::<i32>().unwrap();
+        let expected = [
+            fields[3].parse::<f64>().unwrap(),
+            fields[4].parse::<f64>().unwrap(),
+            fields[5].parse::<f64>().unwrap(),
+        ];
+        let mut player = PlayerController::new(DVec3::new(4.5, 33.5, -2.5)).unwrap();
+        set_player_angle(&mut player, yaw_units, pitch_units);
+        let ray = player.look_ray().unwrap();
+        let actual = ray.direction();
+        for (axis, (observed, expected)) in [actual.x, actual.y, actual.z]
+            .into_iter()
+            .zip(expected)
+            .enumerate()
+        {
+            assert!(
+                (observed - expected).abs() <= 2.0e-6,
+                "case {} axis {axis}: {observed} != {expected}",
+                fields[0]
+            );
+        }
+        assert_eq!(ray.origin(), DVec3::new(4.5, 33.5, -2.5));
+    }
+}
+
+#[test]
+fn player_input_edges_route_attack_and_use_intents_from_current_look() {
+    let (chunks, _) = ready_oracle_world(&[[0, 33, 2]]);
+    let player = PlayerController::new(DVec3::new(0.5, 33.5, 0.5)).unwrap();
+    let selection = player_interaction_tick(
+        &chunks,
+        &player,
+        PlayerInteractionInput {
+            attack_pressed: false,
+            use_pressed: false,
+        },
+        4.5,
+    )
+    .unwrap();
+    let hit = selection.target.unwrap();
+    assert_eq!(hit.block, BlockPos::new(0, 33, 2));
+    assert_eq!(selection.action, PlayerInteractionAction::None);
+
+    let use_edge = player_interaction_tick(
+        &chunks,
+        &player,
+        PlayerInteractionInput {
+            attack_pressed: false,
+            use_pressed: true,
+        },
+        4.5,
+    )
+    .unwrap();
+    assert_eq!(use_edge.target, Some(hit));
+    assert_eq!(use_edge.action, PlayerInteractionAction::Use(hit));
+
+    let held_without_new_edge = player_interaction_tick(
+        &chunks,
+        &player,
+        PlayerInteractionInput {
+            attack_pressed: false,
+            use_pressed: false,
+        },
+        4.5,
+    )
+    .unwrap();
+    assert_eq!(held_without_new_edge.action, PlayerInteractionAction::None);
+
+    let attack_edge = player_interaction_tick(
+        &chunks,
+        &player,
+        PlayerInteractionInput {
+            attack_pressed: true,
+            use_pressed: false,
+        },
+        4.5,
+    )
+    .unwrap();
+    assert_eq!(attack_edge.target, Some(hit));
+    assert_eq!(attack_edge.action, PlayerInteractionAction::Attack(hit));
+}
+
+#[test]
+fn player_block_input_rejects_simultaneous_edit_edges_without_mutation() {
+    let (chunks, _) = ready_oracle_world(&[[0, 33, 2]]);
+    let player = PlayerController::new(DVec3::new(0.5, 33.5, 0.5)).unwrap();
+    assert_eq!(
+        player_interaction_tick(
+            &chunks,
+            &player,
+            PlayerInteractionInput {
+                attack_pressed: true,
+                use_pressed: true,
+            },
+            4.5,
+        ),
+        Err(BlockInteractionError::ConflictingPresses)
+    );
+    assert_eq!(
+        chunks.block(BlockPos::new(0, 33, 2)),
+        rustcraft_core::chunks::BlockQuery::Loaded(STONE)
+    );
+}
+
+#[test]
+fn survival_player_block_reach_includes_a_hit_exactly_at_four_point_five_blocks() {
+    let (chunks, _) = ready_oracle_world(&[[0, 33, 5], [0, 33, 6]]);
+    let player = PlayerController::new(DVec3::new(0.5, 33.5, 0.5)).unwrap();
+    let selection = player_interaction_tick(
+        &chunks,
+        &player,
+        PlayerInteractionInput {
+            attack_pressed: false,
+            use_pressed: false,
+        },
+        SURVIVAL_BLOCK_REACH,
+    )
+    .unwrap();
+    assert_eq!(selection.target.unwrap().block, BlockPos::new(0, 33, 5));
 }

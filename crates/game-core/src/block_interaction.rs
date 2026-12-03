@@ -7,6 +7,7 @@ use crate::{
     blocks::BlockState,
     chunks::{BlockQuery, ChunkError, ChunkStore},
     math::{DVec3, Ray, RayError, RayFace},
+    player::PlayerController,
     world::BlockPos,
 };
 
@@ -14,6 +15,11 @@ const AIR_ID: u16 = 0;
 const STONE_ID: u16 = 1;
 const MAX_DDA_STEPS: usize = 200;
 const NO_CROSSING: f64 = 999.0;
+
+/// The original client interaction manager's survival block reach (`bdr.d()`).
+pub const SURVIVAL_BLOCK_REACH: f64 = 4.5;
+/// The original client interaction manager's creative block reach (`bdr.d()`).
+pub const CREATIVE_BLOCK_REACH: f64 = 5.0;
 
 /// A targeting/edit failure that preserves missing, invalid and unsupported data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +34,30 @@ pub enum BlockInteractionError {
     Occupied,
     AirPlacement,
     ArithmeticOverflow,
+    ConflictingPresses,
     Chunk(ChunkError),
+}
+
+/// Attack/use values supplied here are press edges from the input tracker.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PlayerInteractionInput {
+    pub attack_pressed: bool,
+    pub use_pressed: bool,
+}
+
+/// A player-facing interaction intent, ready for the mining or item-use system.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlayerInteractionAction {
+    None,
+    Attack(ChunkBlockHit),
+    Use(ChunkBlockHit),
+}
+
+/// Target and one press-edge intent resolved for the current simulation tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerInteractionTick {
+    pub target: Option<ChunkBlockHit>,
+    pub action: PlayerInteractionAction,
 }
 
 /// A ray hit tied to the observed chunk revision so old selections cannot edit newer data.
@@ -110,6 +139,31 @@ pub fn ray_trace_chunk_blocks(
     }
 
     Ok(None)
+}
+
+/// Resolves the current player's look target and routes one Attack/Use press edge.
+///
+/// This deliberately returns intents instead of instantly editing blocks:
+/// mining progress, item use, placement collision and game-mode rules belong to
+/// their own behavior systems. `max_reach` is the scalar used to extend the
+/// historical look vector, which is not normalized again here.
+pub fn player_interaction_tick(
+    chunks: &ChunkStore,
+    player: &PlayerController,
+    input: PlayerInteractionInput,
+    max_reach: f64,
+) -> Result<PlayerInteractionTick, BlockInteractionError> {
+    if input.attack_pressed && input.use_pressed {
+        return Err(BlockInteractionError::ConflictingPresses);
+    }
+    let ray = player.look_ray().map_err(BlockInteractionError::Ray)?;
+    let target = ray_trace_chunk_blocks(chunks, ray, max_reach)?;
+    let action = match (target, input.attack_pressed, input.use_pressed) {
+        (Some(hit), true, false) => PlayerInteractionAction::Attack(hit),
+        (Some(hit), false, true) => PlayerInteractionAction::Use(hit),
+        _ => PlayerInteractionAction::None,
+    };
+    Ok(PlayerInteractionTick { target, action })
 }
 
 /// Removes the selected block only while its source chunk revision is unchanged.

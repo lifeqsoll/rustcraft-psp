@@ -6,6 +6,9 @@ psp::module!("rustcraft_smoke", 1, 0);
 use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, SemanticButton, TICK_DURATION_MICROS, TickClock,
     TickClockError, TickProgress,
+    block_interaction::{
+        PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH,
+    },
     debug_world::{
         ChunkBackedDebugScene, MeshBuildError, SYNTHETIC_STONE, SyntheticFlatWorld, WorldMesh,
         break_block, place_adjacent, select_block,
@@ -40,6 +43,7 @@ const B03_COLLISION_PASS_MARKER: &[u8] = b"B03_COLLISION_PASS\n";
 const B03_VERTICAL_PASS_MARKER: &[u8] = b"B03_VERTICAL_PASS\n";
 const B03_WALK_PASS_MARKER: &[u8] = b"B03_WALK_PASS\n";
 const B03_INTERACTION_PASS_MARKER: &[u8] = b"B03_INTERACTION_PASS\n";
+const B03_PLAYER_INPUT_PASS_MARKER: &[u8] = b"B03_PLAYER_INPUT_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
 const D01_RANDOM_EXPECTED: u64 = 0x18f3_b04f_5852_141b;
@@ -134,6 +138,7 @@ fn run_diagnostic() -> PlatformResult<()> {
     verify_chunk_vertical_path(&chunk_scene, &mut collision_shape_buffer)?;
     verify_chunk_walk_path(&chunk_scene, &mut collision_shape_buffer)?;
     verify_chunk_interaction_path(&mut chunk_scene)?;
+    verify_player_interaction_path(&chunk_scene)?;
     let initial_chunk_scene_record = chunk_scene.record().map_err(chunk_scene_error)?;
     let mut chunk_scene_record = initial_chunk_scene_record;
     let mut chunk_scene_mesh = upload_chunk_scene(&mut renderer, &chunk_scene)?;
@@ -601,6 +606,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         write_all(&mut storage, file, B03_VERTICAL_PASS_MARKER)?;
         write_all(&mut storage, file, B03_WALK_PASS_MARKER)?;
         write_all(&mut storage, file, B03_INTERACTION_PASS_MARKER)?;
+        write_all(&mut storage, file, B03_PLAYER_INPUT_PASS_MARKER)?;
         write_all(&mut storage, file, B03_PLAYER_PASS_MARKER)?;
         write_all(&mut storage, file, D01_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
@@ -1090,6 +1096,77 @@ fn verify_chunk_interaction_path(scene: &mut ChunkBackedDebugScene) -> PlatformR
         placed_hit.block.x,
         placed_hit.block.y,
         placed_hit.block.z
+    );
+    Ok(())
+}
+
+fn verify_player_interaction_path(scene: &ChunkBackedDebugScene) -> PlatformResult<()> {
+    let mut player = PlayerController::new(DVec3::new(7.5, 2.6200000047683716, 4.5))
+        .map_err(player_error)?;
+    player
+        .tick(PlayerInput::new(0, 0, 0, 20 * 256))
+        .map_err(player_error)?;
+    let target = scene
+        .player_interaction_tick(
+            &player,
+            PlayerInteractionInput::default(),
+            SURVIVAL_BLOCK_REACH,
+        )
+        .map_err(chunk_scene_error)?;
+    let hit = target
+        .target
+        .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::InvalidValue, 0))?;
+    if hit.block != BlockPos::new(7, 1, 7)
+        || hit.face != rustcraft_core::math::RayFace::North
+        || target.action != PlayerInteractionAction::None
+    {
+        return Err(PlatformError::new(
+            Operation::Input,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    let attack = scene
+        .player_interaction_tick(
+            &player,
+            PlayerInteractionInput {
+                attack_pressed: true,
+                use_pressed: false,
+            },
+            SURVIVAL_BLOCK_REACH,
+        )
+        .map_err(chunk_scene_error)?;
+    let use_block = scene
+        .player_interaction_tick(
+            &player,
+            PlayerInteractionInput {
+                attack_pressed: false,
+                use_pressed: true,
+            },
+            SURVIVAL_BLOCK_REACH,
+        )
+        .map_err(chunk_scene_error)?;
+    if attack.target != Some(hit)
+        || attack.action != PlayerInteractionAction::Attack(hit)
+        || use_block.target != Some(hit)
+        || use_block.action != PlayerInteractionAction::Use(hit)
+    {
+        return Err(PlatformError::new(
+            Operation::Input,
+            ErrorKind::InvalidValue,
+            0,
+        ));
+    }
+    psp::dprintln!(
+        "B03_PLAYER_INPUT_PASS eye=({:.2},{:.2},{:.2}) target=({},{},{}) face={:?} survival_reach={:.1} attack_edge=true use_edge=true edits=delegated",
+        player.position().x,
+        player.position().y,
+        player.position().z,
+        hit.block.x,
+        hit.block.y,
+        hit.block.z,
+        hit.face,
+        SURVIVAL_BLOCK_REACH,
     );
     Ok(())
 }

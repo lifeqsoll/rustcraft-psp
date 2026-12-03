@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 
 use crate::{
     block_interaction::{
-        BlockInteractionError, ChunkBlockHit, break_chunk_block, place_chunk_block,
-        ray_trace_chunk_blocks,
+        BlockInteractionError, ChunkBlockHit, PlayerInteractionInput, PlayerInteractionTick,
+        break_chunk_block, place_chunk_block, player_interaction_tick, ray_trace_chunk_blocks,
     },
     blocks::BlockState,
     chunk_mesh::{ChunkMesh, ChunkMeshError},
@@ -17,6 +17,7 @@ use crate::{
         ChunkStoreConfig, GenerationOutcome,
     },
     math::{Aabb, DVec3, Ray, RayError, RayFace},
+    player::PlayerController,
     world::{BlockPos, ChunkPos},
 };
 
@@ -197,6 +198,21 @@ impl ChunkBackedDebugScene {
         max_t: f64,
     ) -> Result<Option<ChunkBlockHit>, ChunkBackedDebugSceneError> {
         Ok(ray_trace_chunk_blocks(&self.chunks, ray, max_t)?)
+    }
+
+    /// Resolves the player's eye ray and one Attack/Use press edge against this scene.
+    pub fn player_interaction_tick(
+        &self,
+        player: &PlayerController,
+        input: PlayerInteractionInput,
+        max_reach: f64,
+    ) -> Result<PlayerInteractionTick, ChunkBackedDebugSceneError> {
+        Ok(player_interaction_tick(
+            &self.chunks,
+            player,
+            input,
+            max_reach,
+        )?)
     }
 
     /// Breaks a current selection and reports whether its rendered mesh is stale.

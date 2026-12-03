@@ -1,3 +1,6 @@
+use rustcraft_core::block_interaction::{
+    PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH,
+};
 use rustcraft_core::chunks::ChunkLifecycle;
 use rustcraft_core::debug_world::ChunkBackedDebugScene;
 use rustcraft_core::math::{Aabb, DVec3, Ray, RayFace};
@@ -198,4 +201,58 @@ fn chunk_backed_selection_places_breaks_and_refreshes_the_mesh() {
     let record = scene.record().unwrap();
     assert_eq!(record.occupied_blocks, 10);
     assert!(!record.mesh_stale);
+}
+
+#[test]
+fn chunk_scene_routes_player_look_and_press_edges_to_the_target_block() {
+    let scene = ChunkBackedDebugScene::build().unwrap();
+    let mut player = PlayerController::new(DVec3::new(7.5, 2.6200000047683716, 4.5)).unwrap();
+    let no_input = scene
+        .player_interaction_tick(
+            &player,
+            PlayerInteractionInput::default(),
+            SURVIVAL_BLOCK_REACH,
+        )
+        .unwrap();
+    assert_eq!(no_input.target, None);
+    assert_eq!(no_input.action, PlayerInteractionAction::None);
+
+    player.tick(PlayerInput::new(0, 0, 0, 20 * 256)).unwrap();
+    let selected = scene
+        .player_interaction_tick(
+            &player,
+            PlayerInteractionInput::default(),
+            SURVIVAL_BLOCK_REACH,
+        )
+        .unwrap();
+    let hit = selected.target.unwrap();
+    assert_eq!(hit.block, BlockPos::new(7, 1, 7));
+    assert_eq!(hit.face, RayFace::North);
+    assert_eq!(selected.action, PlayerInteractionAction::None);
+
+    let attack = scene
+        .player_interaction_tick(
+            &player,
+            PlayerInteractionInput {
+                attack_pressed: true,
+                use_pressed: false,
+            },
+            SURVIVAL_BLOCK_REACH,
+        )
+        .unwrap();
+    assert_eq!(attack.target, Some(hit));
+    assert_eq!(attack.action, PlayerInteractionAction::Attack(hit));
+
+    let use_block = scene
+        .player_interaction_tick(
+            &player,
+            PlayerInteractionInput {
+                attack_pressed: false,
+                use_pressed: true,
+            },
+            SURVIVAL_BLOCK_REACH,
+        )
+        .unwrap();
+    assert_eq!(use_block.target, Some(hit));
+    assert_eq!(use_block.action, PlayerInteractionAction::Use(hit));
 }
