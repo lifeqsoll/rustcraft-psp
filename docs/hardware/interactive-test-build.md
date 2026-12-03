@@ -18,8 +18,8 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | L trigger / R trigger | Turn camera left / right; rotation begins after the short chord-recognition window |
 | D-pad Up / Down | Look up / down |
 | D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine slots; the diagnostics line shows the selected slot |
-| Cross | Use/place a synthetic stone block on the selected face (gameplay right-click) |
-| Circle | Attack the selected synthetic stone block (gameplay left-click; one action per press in this test build) |
+| Cross (×) | Use/place a synthetic stone block on the selected face (gameplay right-click) |
+| Circle (○) | Attack the selected synthetic stone block (gameplay left-click; one action per press in this test build) |
 | Square | Sneak input; sneak movement physics are not implemented in this test build |
 | Triangle | Jump |
 | Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
@@ -37,7 +37,7 @@ The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind move
 
 Block edits exist only for this run and are not saved. Attack/place use press events; this is a hardware exercise, not survival mining or an inventory system.
 
-The gameplay-only Cross/Circle swap does not change interface controls: Cross remains confirm/pick up in menus and inventory, while Circle remains back/cancel. This build does not yet include an inventory or container screen.
+The gameplay-only Cross/Circle swap supports **Square + Cross** to sneak while placing/using and **Triangle + Circle** to jump while attacking. It does not change interface controls: Cross remains confirm/pick up in menus and inventory, while Circle remains back/cancel. This build does not yet include an inventory or container screen.
 
 Short jump, attack, and use presses are retained in order until the next 20 TPS simulation step, even when the controller press and release arrive between ticks. Opening a menu or resuming after PSP sleep discards pending gameplay input so a held menu button cannot trigger a later world action.
 
@@ -62,6 +62,7 @@ Please record what actually happens; emulator results do not count as PSP result
 - Launch from the XMB and confirm the test remains open.
 - Check the blocks, sky, crosshair, selection outline and diagnostics for corruption or missing parts.
 - Move with both the analog nub and D-pad; turn and look up/down with the listed buttons.
+- Check that Square + Cross still sneaks while placing/using, and Triangle + Circle still jumps while attacking.
 - Walk, jump, land, and approach the walls and raised obstacles from more than one direction.
 - Cross the visible chunk seams in both the X and Z directions; look for gaps, disappearing faces or collision discontinuities.
 - Read available RAM, largest free block, eDRAM and TPS values from the overlay.

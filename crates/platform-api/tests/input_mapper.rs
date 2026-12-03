@@ -60,6 +60,26 @@ fn owner_gameplay_layout_maps_cross_to_use_and_circle_to_attack() {
 }
 
 #[test]
+fn owner_gameplay_chords_support_sneak_build_and_jump_attack() {
+    let mut mapper = ControllerMapper::default();
+
+    let sneak_build = Buttons::SQUARE | Buttons::CROSS;
+    let mapped = mapper.update(sample(sneak_build, sneak_build, 128, 128), 0);
+    assert!(mapped.sneak_held);
+    assert!(mapped.use_held && mapped.use_pressed);
+    assert!(!mapped.attack_held && !mapped.attack_pressed);
+    assert!(!mapped.jump_held && !mapped.jump_pressed);
+
+    release(&mut mapper, 1);
+    let jump_attack = Buttons::TRIANGLE | Buttons::CIRCLE;
+    let mapped = mapper.update(sample(jump_attack, jump_attack, 128, 128), 2);
+    assert!(mapped.jump_held && mapped.jump_pressed);
+    assert!(mapped.attack_held && mapped.attack_pressed);
+    assert!(!mapped.use_held && !mapped.use_pressed);
+    assert!(!mapped.sneak_held);
+}
+
+#[test]
 fn cross_circle_gameplay_swap_does_not_change_inventory_or_menu_controls() {
     for context in [InputContext::PlayerInventory, InputContext::Container] {
         let mut mapper = ControllerMapper::default();
