@@ -1,7 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use xtask::{package_psp_eboot, validate_ledger, verify_bootstrap};
+use xtask::{package_psp_eboot, validate_catalog, validate_ledger, verify_bootstrap};
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -23,10 +23,54 @@ fn run(args: Vec<String>) -> Result<String, String> {
     match command {
         "verify-ledger" => verify_ledger_command(&args[1..]),
         "verify-bootstrap" => verify_bootstrap_command(&args[1..]),
+        "verify-catalog" => verify_catalog_command(&args[1..]),
         "package-psp" => package_psp_command(&args[1..]),
         "help" | "--help" | "-h" => Ok(usage().to_owned()),
         unknown => Err(format!("unknown command {unknown}\n{}", usage())),
     }
+}
+
+fn verify_catalog_command(args: &[String]) -> Result<String, String> {
+    let mut catalog_path = None;
+    let mut coverage_path = None;
+    let mut repo_path = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = &args[index];
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| format!("missing value after {flag}\n{}", usage()))?;
+        match flag.as_str() {
+            "--catalog" => catalog_path = Some(value.clone()),
+            "--coverage" => coverage_path = Some(value.clone()),
+            "--repo" => repo_path = Some(value.clone()),
+            _ => return Err(format!("unknown verify-catalog option {flag}\n{}", usage())),
+        }
+        index += 2;
+    }
+    let root = discover_root(repo_path.as_deref().map(Path::new))?;
+    let catalog_path = catalog_path
+        .as_deref()
+        .map(|path| resolve_path(&root, path))
+        .unwrap_or_else(|| root.join("docs/compat/catalog.json"));
+    let coverage_path = coverage_path
+        .as_deref()
+        .map(|path| resolve_path(&root, path))
+        .unwrap_or_else(|| root.join("docs/compat/coverage.json"));
+    let catalog_bytes = std::fs::read(&catalog_path)
+        .map_err(|error| format!("cannot read catalog {}: {error}", catalog_path.display()))?;
+    let coverage_bytes = std::fs::read(&coverage_path)
+        .map_err(|error| format!("cannot read coverage {}: {error}", coverage_path.display()))?;
+    let catalog: serde_json::Value = serde_json::from_slice(&catalog_bytes)
+        .map_err(|error| format!("cannot parse catalog {}: {error}", catalog_path.display()))?;
+    let coverage: serde_json::Value = serde_json::from_slice(&coverage_bytes)
+        .map_err(|error| format!("cannot parse coverage {}: {error}", coverage_path.display()))?;
+    let summary =
+        validate_catalog(&catalog, &coverage, &root).map_err(|errors| errors.join("\n"))?;
+    Ok(format!(
+        "PASS catalog: version={} entries={} groups={}",
+        summary.version, summary.entry_count, summary.group_count
+    ))
 }
 
 fn package_psp_command(args: &[String]) -> Result<String, String> {
@@ -133,5 +177,5 @@ fn discover_root(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  xtask verify-ledger [--path PATH]\n  xtask verify-bootstrap [--repo DIR]\n  xtask package-psp --prx PATH --output PATH --title TEXT --disc-id ID --pack-pbp PATH\n  xtask help"
+    "Usage:\n  xtask verify-ledger [--path PATH]\n  xtask verify-bootstrap [--repo DIR]\n  xtask verify-catalog [--catalog PATH] [--coverage PATH] [--repo DIR]\n  xtask package-psp --prx PATH --output PATH --title TEXT --disc-id ID --pack-pbp PATH\n  xtask help"
 }

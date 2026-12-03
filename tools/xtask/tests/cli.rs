@@ -56,6 +56,73 @@ fn run_ledger(ledger: Value) -> Output {
         .expect("run xtask")
 }
 
+#[test]
+fn verify_catalog_cli_rejects_duplicate_requirement_ids() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    fs::create_dir_all(repo.join("docs/compat/features")).expect("create feature directory");
+    fs::write(
+        repo.join("docs/compat/features/BLOCK-001.md"),
+        "# Block 1\n",
+    )
+    .expect("write feature sheet");
+    let catalog = json!({
+        "schema": 1,
+        "version": "1.5.2",
+        "groups": [{
+            "id": "blocks",
+            "required": true,
+            "entries": [
+                {"id": "block:1", "group": "blocks", "source_sides": ["client", "server"], "behavior_sheet": "docs/compat/features/BLOCK-001.md"},
+                {"id": "block:1", "group": "blocks", "source_sides": ["client", "server"], "behavior_sheet": "docs/compat/features/BLOCK-001.md"}
+            ]
+        }]
+    });
+    let coverage = json!({
+        "schema": 1,
+        "version": "1.5.2",
+        "entries": [{
+            "id": "block:1",
+            "status": "INVENTORIED",
+            "behavior_sheet": "docs/compat/features/BLOCK-001.md",
+            "tests": [],
+            "oracle_evidence": ["A06-reference-workspace-2026-12-03"]
+        }]
+    });
+    let catalog_path = repo.join("catalog.json");
+    let coverage_path = repo.join("coverage.json");
+    fs::write(
+        &catalog_path,
+        serde_json::to_vec(&catalog).expect("serialize catalog"),
+    )
+    .expect("write catalog");
+    fs::write(
+        &coverage_path,
+        serde_json::to_vec(&coverage).expect("serialize coverage"),
+    )
+    .expect("write coverage");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["verify-catalog", "--catalog"])
+        .arg(&catalog_path)
+        .arg("--coverage")
+        .arg(&coverage_path)
+        .arg("--repo")
+        .arg(repo)
+        .output()
+        .expect("run verify-catalog");
+
+    assert!(
+        !output.status.success(),
+        "duplicate requirement IDs were accepted"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("duplicate catalog entry ID block:1"),
+        "{stderr}"
+    );
+}
+
 fn bootstrap_repo() -> TempDir {
     let temp = TempDir::new();
     let root = &temp.0;

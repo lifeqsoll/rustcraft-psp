@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::process::Command;
 
+mod catalog;
 mod psp;
 
+pub use catalog::{validate_catalog, CatalogSummary};
 pub use psp::package_psp_eboot;
 
 const LEDGER_SCHEMA: u64 = 1;
