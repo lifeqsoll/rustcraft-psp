@@ -90,6 +90,9 @@ dependencies = [
 [[package]]
 name = "rustcraft-platform-api"
 version = "0.1.0"
+dependencies = [
+ "libm",
+]
 
 [[package]]
 name = "rustcraft-platform-psp"

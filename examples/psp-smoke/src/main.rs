@@ -1393,8 +1393,8 @@ fn rgba(red: u8, green: u8, blue: u8, alpha: u8) -> u32 {
 fn triangle_vertices() -> [RenderVertex; 3] {
     [
         RenderVertex::new([0.0, 0.0], rgba(255, 48, 48, 255), [-1.55, -0.65, -3.0]),
-        RenderVertex::new([0.0, 0.0], rgba(48, 255, 48, 255), [-1.00, 0.65, -3.0]),
         RenderVertex::new([0.0, 0.0], rgba(48, 80, 255, 255), [-0.45, -0.65, -3.0]),
+        RenderVertex::new([0.0, 0.0], rgba(48, 255, 48, 255), [-1.00, 0.65, -3.0]),
     ]
 }
 
@@ -1419,7 +1419,8 @@ fn cube_vertices() -> [RenderVertex; 36] {
         [0, 4, 7, 3], // bottom
     ];
     let face_uv = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-    let triangle_corners = [0, 1, 2, 0, 2, 3];
+    // PSP GU now follows the platform-neutral outward/CCW mesh convention.
+    let triangle_corners = [0, 2, 1, 0, 3, 2];
     let mut vertices = [RenderVertex::default(); 36];
     let mut output = 0;
     for face in faces {

@@ -9,8 +9,8 @@ use psp::{
     sys::{
         self, ClearBuffer, DepthFunc, DisplayPixelFormat, DisplaySetBufSync, FrontFaceDirection,
         GuContextType, GuPrimitive, GuState, GuSyncBehavior, GuSyncMode, MatrixMode, MipmapLevel,
-        ScePspFMatrix4, ScePspFVector3, ScePspFVector4, ShadingModel, TextureColorComponent,
-        TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
+        ScePspFMatrix4, ScePspFVector4, ShadingModel, TextureColorComponent, TextureEffect,
+        TextureFilter, TexturePixelFormat, VertexType,
     },
 };
 use rustcraft_platform_api::{
@@ -190,7 +190,10 @@ impl<
             sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
             sys::sceGuEnable(GuState::DepthTest);
             sys::sceGuEnable(GuState::CullFace);
-            sys::sceGuFrontFace(FrontFaceDirection::Clockwise);
+            // Chunk and selection meshes use standard outward-facing triangle
+            // winding. Keep the GU's front-face rule aligned with that contract
+            // so the camera sees the outside of blocks instead of their backs.
+            sys::sceGuFrontFace(FrontFaceDirection::CounterClockwise);
             sys::sceGuShadeModel(ShadingModel::Smooth);
             sys::sceGuDisable(GuState::Texture2D);
             sys::sceGuFinish();
@@ -358,12 +361,11 @@ impl<
                 camera.far(),
             );
 
-            let eye = vector3(camera.eye());
-            let target = vector3(camera.target());
-            let up = vector3(camera.up());
+            let view = psp_matrix(&camera.view_matrix()?);
             sys::sceGumMatrixMode(MatrixMode::View);
-            sys::sceGumLoadIdentity();
-            sys::sceGumLookAt(&eye, &target, &up);
+            // Load the explicit camera transform. This keeps the view matrix
+            // under the same column-major contract as submitted model matrices.
+            sys::sceGumLoadMatrix(&view);
             sys::sceGumMatrixMode(MatrixMode::Model);
             sys::sceGumLoadIdentity();
         }
@@ -547,14 +549,6 @@ impl Audio for PspAudio {
 fn next_generation(generation: u16) -> u16 {
     let next = generation.wrapping_add(1);
     if next == 0 { 1 } else { next }
-}
-
-fn vector3(values: [f32; 3]) -> ScePspFVector3 {
-    ScePspFVector3 {
-        x: values[0],
-        y: values[1],
-        z: values[2],
-    }
 }
 
 fn psp_matrix(matrix: &Matrix4) -> ScePspFMatrix4 {

@@ -1146,8 +1146,7 @@ fn append_rect(
         [x + width, y - height, depth],
         [x, y - height, depth],
     ];
-    // Reverse the screen-plane winding so the GU's back-face culler sees the
-    // panel and glyphs from the camera side.
+    // Keep screen-space panels counter-clockwise for the GU's visible face.
     for index in [0, 3, 2, 0, 2, 1] {
         vertices.push(RenderVertex::new([0.0, 0.0], color, corners[index]));
     }
@@ -1155,13 +1154,26 @@ fn append_rect(
 
 fn make_stone_texture(pixels: &mut [u8; RENDERER_TEXTURE_BYTES]) {
     for y in 0..16 {
+        let row = y / 6;
+        let local_y = y % 6;
+        let stagger = if row % 2 == 0 { 0 } else { 4 };
         for x in 0..16 {
-            let tile = (x / 4 + y / 4) % 2;
-            let noise = ((x * 13 + y * 7) % 19) as u8;
-            let base = if tile == 0 { 112_u8 } else { 137_u8 };
-            let shade = base.saturating_add(noise);
+            let local_x = (x + stagger) % 8;
+            let block = ((x + stagger) / 8 + row * 2) % 4;
+            let base = [104_i16, 117, 128, 140][block];
+            let noise = ((x * 13 + y * 7) % 31) as i16 - 15;
+            let rough = (base + noise).clamp(72, 172) as u8;
+            let shade = if local_y == 0 || local_x == 0 {
+                58_u8
+            } else if local_y == 1 || local_x == 1 {
+                rough.saturating_sub(18)
+            } else {
+                rough
+            };
             let index = (y * 16 + x) * 4;
-            pixels[index..index + 4].copy_from_slice(&[shade, shade, shade, 255]);
+            let tint = if (x * 3 + y * 5) % 23 == 0 { 5 } else { 0 };
+            let channel = shade.saturating_add(tint);
+            pixels[index..index + 4].copy_from_slice(&[channel, channel, channel, 255]);
         }
     }
 }

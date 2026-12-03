@@ -25,11 +25,15 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Hold Start for about one second | Exit to XMB |
 | HOME | Use the PSP system exit flow |
 
+### PPSSPP on a computer
+
+The default PPSSPP keyboard mapping sends the arrow keys to the D-pad, which moves the player. If you want WASD, open **Settings → Controls → Control Mapping** and bind W/S/A/D to **Analog Stick Up/Down/Left/Right**. Bind other actions there as well, then make sure the PPSSPP window has focus. The game itself only receives PSP buttons and analog-stick input.
+
 Block edits exist only for this run and are not saved. Attack/place use press events; this is a hardware exercise, not survival mining or an inventory system.
 
 ## Expected view and diagnostics
 
-The arena uses an independently generated gray stone texture, a blue sky, flat ground across four neighboring chunks, a broken wall, raised platforms, steps and collision obstacles. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts visible and Select toggles it.
+The arena uses an independently generated gray masonry texture, a blue sky, flat ground across four neighboring chunks, a broken wall, raised platforms, steps and collision obstacles. The original Minecraft texture atlas is not connected yet. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts visible and Select toggles it.
 
 The overlay reports FPS, last frame time, measured simulation TPS, current free user RAM, largest contiguous user-memory block, tracked engine-pool usage and peak, framebuffer eDRAM usage/free space, chunk/section counts, vertices/triangles, player coordinates, CPU clock, active input and build ID. The tracked engine-pool number is a partial lower bound: it includes the fixed renderer object and `ChunkStore` section payload, not every small `alloc` allocation. eDRAM values describe the renderer's framebuffer allocation.
 

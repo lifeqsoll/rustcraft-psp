@@ -874,6 +874,9 @@ pub enum RenderPass {
 }
 
 /// A borrowed triangle-list mesh with an optional uploaded texture.
+///
+/// Renderers may cull back faces; visible exterior faces use counter-clockwise
+/// vertex order when viewed from outside the mesh.
 #[derive(Clone, Copy, Debug)]
 pub struct MeshData<'a> {
     vertices: &'a [RenderVertex],
@@ -1045,6 +1048,74 @@ impl Camera {
     pub const fn up(&self) -> [f32; 3] {
         self.up
     }
+
+    /// Builds a normalized column-major view transform for this camera.
+    pub fn view_matrix(&self) -> PlatformResult<Matrix4> {
+        let forward = normalize3(subtract3(self.target, self.eye))
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::InvalidValue))?;
+        let nominal_up = normalize3(self.up)
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::InvalidValue))?;
+        let side = normalize3(cross3(forward, nominal_up))
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::InvalidValue))?;
+        let up = cross3(side, forward);
+        let matrix = Matrix4([
+            side[0],
+            up[0],
+            -forward[0],
+            0.0,
+            side[1],
+            up[1],
+            -forward[1],
+            0.0,
+            side[2],
+            up[2],
+            -forward[2],
+            0.0,
+            -dot3(side, self.eye),
+            -dot3(up, self.eye),
+            dot3(forward, self.eye),
+            1.0,
+        ]);
+        if matrix.0.iter().any(|value| !value.is_finite()) {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        Ok(matrix)
+    }
+}
+
+fn normalize3(vector: [f32; 3]) -> Option<[f32; 3]> {
+    let scale = vector
+        .iter()
+        .map(|component| component.abs())
+        .fold(0.0_f32, f32::max);
+    if !scale.is_finite() || scale == 0.0 {
+        return None;
+    }
+    let scaled = vector.map(|component| component / scale);
+    let magnitude = libm::sqrtf(dot3(scaled, scaled));
+    if !magnitude.is_finite() || magnitude == 0.0 {
+        return None;
+    }
+    Some(scaled.map(|component| component / magnitude))
+}
+
+fn subtract3(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [left[0] - right[0], left[1] - right[1], left[2] - right[2]]
+}
+
+fn cross3(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
+}
+
+fn dot3(left: [f32; 3], right: [f32; 3]) -> f32 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
 /// Fixed-capacity PCM block limit. Drivers may split a block into hardware DMA
