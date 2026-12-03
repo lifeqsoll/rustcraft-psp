@@ -9,4 +9,5 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 

@@ -8,6 +8,12 @@
 
 extern crate alloc;
 
+mod compression;
+mod region;
+
+pub use compression::{CompressionError, CompressionKind, CompressionLimits, compress, decompress};
+pub use region::{RegionChunk, RegionError, RegionFile, RegionLimits};
+
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 
