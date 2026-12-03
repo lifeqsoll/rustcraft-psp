@@ -187,3 +187,14 @@ fn analog_axis_center_deadzone_inversion_and_extremes_are_bounded() {
     assert_eq!(normalize_analog_axis(0, true), 127);
     assert_eq!(normalize_analog_axis(255, true), -127);
 }
+
+#[test]
+fn left_and_right_controls_match_the_default_camera_strafe_direction() {
+    use rustcraft_core::player::player_strafe_input;
+
+    assert_eq!(player_strafe_input(128, true, false), 127);
+    assert_eq!(player_strafe_input(128, false, true), -127);
+    assert_eq!(player_strafe_input(0, false, false), 127);
+    assert_eq!(player_strafe_input(255, false, false), -127);
+    assert_eq!(player_strafe_input(128, true, true), 0);
+}

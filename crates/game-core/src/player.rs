@@ -80,6 +80,16 @@ pub fn normalize_analog_axis(raw: u8, invert: bool) -> i8 {
     (if delta < 0 { -magnitude } else { magnitude }).clamp(-127, 127) as i8
 }
 
+/// Maps physical left/right controls to the player's strafe axis.
+///
+/// Positive player strafe points toward screen-left for the default camera
+/// facing +Z, so the horizontal stick and digital directions are inverted.
+pub fn player_strafe_input(analog_x: u8, left: bool, right: bool) -> i8 {
+    let analog = normalize_analog_axis(analog_x, true);
+    let digital = i16::from(left) * 127 - i16::from(right) * 127;
+    (i16::from(analog) + digital).clamp(-127, 127) as i8
+}
+
 /// Invalid player controller input or state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlayerError {

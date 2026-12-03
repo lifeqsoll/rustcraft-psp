@@ -17,7 +17,10 @@ use rustcraft_core::{
     },
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     math::{Aabb, DVec3},
-    player::{PlayerController, PlayerError, PlayerInput, normalize_analog_axis},
+    player::{
+        PlayerController, PlayerError, PlayerInput, normalize_analog_axis,
+        player_strafe_input,
+    },
     world::{BlockPos, ChunkPos},
 };
 use rustcraft_platform_api::{
@@ -715,10 +718,10 @@ fn player_input(state: InputState, pending_jump: bool) -> PlayerInput {
         state.held.contains(Buttons::UP),
         state.held.contains(Buttons::DOWN),
     );
-    let strafe = combine_axis(
-        normalize_analog_axis(state.analog_x, false),
-        state.held.contains(Buttons::RIGHT),
+    let strafe = player_strafe_input(
+        state.analog_x,
         state.held.contains(Buttons::LEFT),
+        state.held.contains(Buttons::RIGHT),
     );
     let yaw = (i16::from(state.held.contains(Buttons::CIRCLE))
         - i16::from(state.held.contains(Buttons::SQUARE)))

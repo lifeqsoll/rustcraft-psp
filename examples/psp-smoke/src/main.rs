@@ -20,7 +20,10 @@ use rustcraft_core::{
     },
     java_compat::{d01_random_replay_digest, d01_semantics_replay_digest},
     math::{Aabb, DVec3, Ray, RayError},
-    player::{PlayerController, PlayerError, PlayerInput, normalize_analog_axis},
+    player::{
+        PlayerController, PlayerError, PlayerInput, normalize_analog_axis,
+        player_strafe_input,
+    },
     world::BlockPos,
 };
 use rustcraft_platform_api::{
@@ -728,10 +731,10 @@ fn player_input_from_state(state: InputState) -> PlayerInput {
         state.held.contains(Buttons::UP),
         state.held.contains(Buttons::DOWN),
     );
-    let strafe = combine_digital_axis(
-        normalize_analog_axis(state.analog_x, false),
-        state.held.contains(Buttons::RIGHT),
+    let strafe = player_strafe_input(
+        state.analog_x,
         state.held.contains(Buttons::LEFT),
+        state.held.contains(Buttons::RIGHT),
     );
     let yaw_delta = match (
         state.held.contains(Buttons::SQUARE),
