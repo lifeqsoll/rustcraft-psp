@@ -29,6 +29,8 @@ pub enum Operation {
     Remove,
     Memory,
     Heap,
+    Render,
+    Audio,
 }
 
 /// Stable error category independent of any particular platform SDK.
@@ -581,4 +583,554 @@ impl HeapAccounting {
             .ok_or_else(|| PlatformError::contract(Operation::Heap, ErrorKind::InvalidValue))?;
         Ok(())
     }
+}
+
+/// Checked byte layout for front color, back color, and depth surfaces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FramebufferLayout {
+    width: u16,
+    height: u16,
+    stride_pixels: u16,
+    front_color_offset: u32,
+    back_color_offset: u32,
+    depth_offset: u32,
+    total_bytes: u32,
+    vram_capacity: u32,
+}
+
+impl FramebufferLayout {
+    /// Calculates three equally sized surfaces with checked arithmetic.
+    /// Offsets and each surface end are rounded up to the requested
+    /// power-of-two alignment. The returned size is the exact reserved span.
+    pub fn new(
+        width: u16,
+        height: u16,
+        stride_pixels: u16,
+        color_bytes_per_pixel: u8,
+        depth_bytes_per_pixel: u8,
+        alignment: u32,
+        vram_capacity: u32,
+    ) -> PlatformResult<Self> {
+        if width == 0
+            || height == 0
+            || stride_pixels < width
+            || color_bytes_per_pixel == 0
+            || depth_bytes_per_pixel == 0
+            || !alignment.is_power_of_two()
+        {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+
+        let row_bytes = u32::from(stride_pixels)
+            .checked_mul(u32::from(color_bytes_per_pixel))
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+        let color_bytes = row_bytes
+            .checked_mul(u32::from(height))
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+        let depth_bytes = u32::from(stride_pixels)
+            .checked_mul(u32::from(depth_bytes_per_pixel))
+            .and_then(|bytes| bytes.checked_mul(u32::from(height)))
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+
+        let front_color_offset = 0;
+        let back_color_offset = align_up(color_bytes, alignment)?;
+        let depth_offset = align_up(
+            back_color_offset
+                .checked_add(color_bytes)
+                .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?,
+            alignment,
+        )?;
+        let total_bytes = align_up(
+            depth_offset
+                .checked_add(depth_bytes)
+                .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?,
+            alignment,
+        )?;
+
+        if total_bytes > vram_capacity {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::BudgetExceeded,
+            ));
+        }
+
+        Ok(Self {
+            width,
+            height,
+            stride_pixels,
+            front_color_offset,
+            back_color_offset,
+            depth_offset,
+            total_bytes,
+            vram_capacity,
+        })
+    }
+
+    pub const fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub const fn height(&self) -> u16 {
+        self.height
+    }
+
+    pub const fn stride_pixels(&self) -> u16 {
+        self.stride_pixels
+    }
+
+    pub const fn front_color_offset(&self) -> u32 {
+        self.front_color_offset
+    }
+
+    pub const fn back_color_offset(&self) -> u32 {
+        self.back_color_offset
+    }
+
+    pub const fn depth_offset(&self) -> u32 {
+        self.depth_offset
+    }
+
+    pub const fn total_bytes(&self) -> u32 {
+        self.total_bytes
+    }
+
+    pub const fn remaining_bytes(&self) -> u32 {
+        self.vram_capacity - self.total_bytes
+    }
+}
+
+fn align_up(value: u32, alignment: u32) -> PlatformResult<u32> {
+    value
+        .checked_add(alignment - 1)
+        .map(|rounded| rounded & !(alignment - 1))
+        .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))
+}
+
+/// Count, total, and worst observed frame interval. A failed update leaves the
+/// previous measurements intact instead of wrapping counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FrameMetrics {
+    frame_count: u64,
+    total_frame_micros: u64,
+    worst_frame_micros: u64,
+}
+
+impl FrameMetrics {
+    pub fn record_frame(&mut self, elapsed_micros: u64) -> PlatformResult<()> {
+        let frame_count = self
+            .frame_count
+            .checked_add(1)
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+        let total_frame_micros = self
+            .total_frame_micros
+            .checked_add(elapsed_micros)
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+        self.frame_count = frame_count;
+        self.total_frame_micros = total_frame_micros;
+        self.worst_frame_micros = self.worst_frame_micros.max(elapsed_micros);
+        Ok(())
+    }
+
+    pub const fn frame_count(&self) -> u64 {
+        self.frame_count
+    }
+
+    pub const fn total_frame_micros(&self) -> u64 {
+        self.total_frame_micros
+    }
+
+    pub const fn worst_frame_micros(&self) -> u64 {
+        self.worst_frame_micros
+    }
+
+    pub const fn average_frame_micros(&self) -> Option<u64> {
+        self.total_frame_micros.checked_div(self.frame_count)
+    }
+}
+
+/// GU-compatible position/UV/color data, in the order consumed by the PSP GE.
+/// UVs are normalized floats; positions use local floating-point coordinates.
+/// The 24-byte representation is four-byte aligned and omits unused normals.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderVertex {
+    pub uv: [f32; 2],
+    /// Packed PSP GU RGBA8888 color.
+    pub color: u32,
+    pub position: [f32; 3],
+}
+
+impl RenderVertex {
+    pub const fn new(uv: [f32; 2], color: u32, position: [f32; 3]) -> Self {
+        Self {
+            uv,
+            color,
+            position,
+        }
+    }
+}
+
+/// Opaque GU format supported by the PSP backend for the initial textured pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextureFormat {
+    Rgba8888,
+    Rgb5650,
+}
+
+impl TextureFormat {
+    const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8888 => 4,
+            Self::Rgb5650 => 2,
+        }
+    }
+}
+
+/// Validated, caller-owned power-of-two texture data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextureData<'a> {
+    width: u16,
+    height: u16,
+    stride_pixels: u16,
+    format: TextureFormat,
+    pixels: &'a [u8],
+}
+
+impl<'a> TextureData<'a> {
+    pub fn new(
+        width: u16,
+        height: u16,
+        stride_pixels: u16,
+        format: TextureFormat,
+        pixels: &'a [u8],
+    ) -> PlatformResult<Self> {
+        if width == 0
+            || height == 0
+            || !width.is_power_of_two()
+            || !height.is_power_of_two()
+            || stride_pixels < width
+            || !stride_pixels.is_power_of_two()
+            || (pixels.as_ptr() as usize) & 15 != 0
+        {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        let expected_len = usize::from(stride_pixels)
+            .checked_mul(usize::from(height))
+            .and_then(|pixels| pixels.checked_mul(format.bytes_per_pixel()))
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+        if pixels.len() != expected_len {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            stride_pixels,
+            format,
+            pixels,
+        })
+    }
+
+    pub const fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub const fn height(&self) -> u16 {
+        self.height
+    }
+
+    pub const fn stride_pixels(&self) -> u16 {
+        self.stride_pixels
+    }
+
+    pub const fn format(&self) -> TextureFormat {
+        self.format
+    }
+
+    pub const fn pixels(&self) -> &'a [u8] {
+        self.pixels
+    }
+
+    pub const fn byte_len(&self) -> usize {
+        self.pixels.len()
+    }
+}
+
+/// Mesh pass order matches the expected world renderer submission order.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum RenderPass {
+    Opaque,
+    Cutout,
+    Translucent,
+}
+
+/// A borrowed triangle-list mesh with an optional uploaded texture.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshData<'a> {
+    vertices: &'a [RenderVertex],
+    texture: Option<TextureHandle>,
+    pass: RenderPass,
+}
+
+impl<'a> MeshData<'a> {
+    pub fn new(
+        vertices: &'a [RenderVertex],
+        texture: Option<TextureHandle>,
+        pass: RenderPass,
+    ) -> PlatformResult<Self> {
+        if vertices.is_empty() || !vertices.len().is_multiple_of(3) {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        Ok(Self {
+            vertices,
+            texture,
+            pass,
+        })
+    }
+
+    pub const fn vertices(&self) -> &'a [RenderVertex] {
+        self.vertices
+    }
+
+    pub const fn texture(&self) -> Option<TextureHandle> {
+        self.texture
+    }
+
+    pub const fn pass(&self) -> RenderPass {
+        self.pass
+    }
+}
+
+/// Opaque index/generation pair that rejects stale mesh references.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MeshHandle {
+    pub index: u16,
+    pub generation: u16,
+}
+
+/// Opaque index/generation pair that rejects stale texture references.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextureHandle {
+    pub index: u16,
+    pub generation: u16,
+}
+
+/// Column-major transform matrix consumed by GU/GUM.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Matrix4(pub [f32; 16]);
+
+impl Matrix4 {
+    pub const fn identity() -> Self {
+        Self([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+
+    pub fn translation(x: f32, y: f32, z: f32) -> PlatformResult<Self> {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        let mut matrix = Self::identity();
+        matrix.0[12] = x;
+        matrix.0[13] = y;
+        matrix.0[14] = z;
+        Ok(matrix)
+    }
+}
+
+/// Perspective and view parameters passed to a renderer for each frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    fov_y_degrees: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+    eye: [f32; 3],
+    target: [f32; 3],
+    up: [f32; 3],
+}
+
+impl Camera {
+    pub fn new(
+        fov_y_degrees: f32,
+        aspect: f32,
+        near: f32,
+        far: f32,
+        eye: [f32; 3],
+        target: [f32; 3],
+        up: [f32; 3],
+    ) -> PlatformResult<Self> {
+        let finite = [fov_y_degrees, aspect, near, far]
+            .into_iter()
+            .chain(eye)
+            .chain(target)
+            .chain(up)
+            .all(f32::is_finite);
+        let forward = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+        let cross = [
+            forward[1] * up[2] - forward[2] * up[1],
+            forward[2] * up[0] - forward[0] * up[2],
+            forward[0] * up[1] - forward[1] * up[0],
+        ];
+        let non_collinear = cross
+            .iter()
+            .map(|component| component * component)
+            .sum::<f32>();
+        if !finite
+            || fov_y_degrees <= 0.0
+            || fov_y_degrees >= 180.0
+            || aspect <= 0.0
+            || near <= 0.0
+            || far <= near
+            || forward == [0.0; 3]
+            || !non_collinear.is_finite()
+            || non_collinear <= f32::EPSILON
+        {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        Ok(Self {
+            fov_y_degrees,
+            aspect,
+            near,
+            far,
+            eye,
+            target,
+            up,
+        })
+    }
+
+    pub const fn fov_y_degrees(&self) -> f32 {
+        self.fov_y_degrees
+    }
+
+    pub const fn aspect(&self) -> f32 {
+        self.aspect
+    }
+
+    pub const fn near(&self) -> f32 {
+        self.near
+    }
+
+    pub const fn far(&self) -> f32 {
+        self.far
+    }
+
+    pub const fn eye(&self) -> [f32; 3] {
+        self.eye
+    }
+
+    pub const fn target(&self) -> [f32; 3] {
+        self.target
+    }
+
+    pub const fn up(&self) -> [f32; 3] {
+        self.up
+    }
+}
+
+/// Fixed-capacity PCM block limit. Drivers may split a block into hardware DMA
+/// buffers, but the platform contract never accepts unbounded audio data.
+pub const MAX_PCM_BLOCK_FRAMES: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioChannels {
+    Mono,
+    Stereo,
+}
+
+impl AudioChannels {
+    pub const fn count(self) -> usize {
+        match self {
+            Self::Mono => 1,
+            Self::Stereo => 2,
+        }
+    }
+}
+
+/// Borrowed interleaved signed 16-bit PCM block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Pcm16Block<'a> {
+    sample_rate: u32,
+    channels: AudioChannels,
+    samples: &'a [i16],
+}
+
+impl<'a> Pcm16Block<'a> {
+    pub fn new(
+        sample_rate: u32,
+        channels: AudioChannels,
+        samples: &'a [i16],
+    ) -> PlatformResult<Self> {
+        if sample_rate == 0
+            || samples.is_empty()
+            || !samples.len().is_multiple_of(channels.count())
+            || samples.len() / channels.count() > MAX_PCM_BLOCK_FRAMES
+        {
+            return Err(PlatformError::contract(
+                Operation::Audio,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        Ok(Self {
+            sample_rate,
+            channels,
+            samples,
+        })
+    }
+
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub const fn channels(&self) -> AudioChannels {
+        self.channels
+    }
+
+    pub const fn samples(&self) -> &'a [i16] {
+        self.samples
+    }
+
+    pub const fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub const fn frame_count(&self) -> usize {
+        self.samples.len() / self.channels.count()
+    }
+}
+
+/// Portable mesh/texture submission contract. A backend owns copied uploads;
+/// the caller may release each handle when its section data is replaced.
+pub trait Renderer {
+    fn upload_texture(&mut self, texture: TextureData<'_>) -> PlatformResult<TextureHandle>;
+    fn release_texture(&mut self, texture: TextureHandle) -> PlatformResult<()>;
+    fn upload_mesh(&mut self, mesh: MeshData<'_>) -> PlatformResult<MeshHandle>;
+    fn release_mesh(&mut self, mesh: MeshHandle) -> PlatformResult<()>;
+    fn begin_frame(&mut self, camera: &Camera, clear_color: u32) -> PlatformResult<()>;
+    fn draw_mesh(&mut self, mesh: MeshHandle, model: &Matrix4) -> PlatformResult<()>;
+    fn submit_frame(&mut self) -> PlatformResult<FrameMetrics>;
+}
+
+/// Bounded PCM submission interface, independent of simulation ticking.
+pub trait Audio {
+    fn queue_pcm(&mut self, block: Pcm16Block<'_>) -> PlatformResult<()>;
 }

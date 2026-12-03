@@ -15,9 +15,14 @@ use psp::sys::{
 };
 use rustcraft_platform_api::{
     Buttons, Clock, Diagnostics, DirectoryEntry, ErrorKind, HeapAccounting, Input, Lifecycle,
-    LifecycleEvents, MemorySnapshot, OpenOptions, Operation, PlatformError, PlatformResult,
-    RawInput, SeekFrom, Storage,
+    LifecycleEvents, MemorySnapshot, MonotonicClock, OpenOptions, Operation, PlatformError,
+    PlatformResult, RawInput, SeekFrom, Storage,
 };
+
+mod graphics;
+pub use graphics::{PspAudio, PspRenderer};
+
+type PspMonotonicClock = MonotonicClock<PspClock>;
 
 static LIFECYCLE_EVENTS: AtomicU8 = AtomicU8::new(0);
 static LIFECYCLE_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -102,18 +107,42 @@ impl Input for PspInput {
 
         let source = self.sample.buttons;
         let mut buttons = Buttons::NONE;
-        if source.contains(PspButtons::SELECT) { buttons |= Buttons::SELECT; }
-        if source.contains(PspButtons::START) { buttons |= Buttons::START; }
-        if source.contains(PspButtons::UP) { buttons |= Buttons::UP; }
-        if source.contains(PspButtons::RIGHT) { buttons |= Buttons::RIGHT; }
-        if source.contains(PspButtons::DOWN) { buttons |= Buttons::DOWN; }
-        if source.contains(PspButtons::LEFT) { buttons |= Buttons::LEFT; }
-        if source.contains(PspButtons::LTRIGGER) { buttons |= Buttons::L_TRIGGER; }
-        if source.contains(PspButtons::RTRIGGER) { buttons |= Buttons::R_TRIGGER; }
-        if source.contains(PspButtons::TRIANGLE) { buttons |= Buttons::TRIANGLE; }
-        if source.contains(PspButtons::CIRCLE) { buttons |= Buttons::CIRCLE; }
-        if source.contains(PspButtons::CROSS) { buttons |= Buttons::CROSS; }
-        if source.contains(PspButtons::SQUARE) { buttons |= Buttons::SQUARE; }
+        if source.contains(PspButtons::SELECT) {
+            buttons |= Buttons::SELECT;
+        }
+        if source.contains(PspButtons::START) {
+            buttons |= Buttons::START;
+        }
+        if source.contains(PspButtons::UP) {
+            buttons |= Buttons::UP;
+        }
+        if source.contains(PspButtons::RIGHT) {
+            buttons |= Buttons::RIGHT;
+        }
+        if source.contains(PspButtons::DOWN) {
+            buttons |= Buttons::DOWN;
+        }
+        if source.contains(PspButtons::LEFT) {
+            buttons |= Buttons::LEFT;
+        }
+        if source.contains(PspButtons::LTRIGGER) {
+            buttons |= Buttons::L_TRIGGER;
+        }
+        if source.contains(PspButtons::RTRIGGER) {
+            buttons |= Buttons::R_TRIGGER;
+        }
+        if source.contains(PspButtons::TRIANGLE) {
+            buttons |= Buttons::TRIANGLE;
+        }
+        if source.contains(PspButtons::CIRCLE) {
+            buttons |= Buttons::CIRCLE;
+        }
+        if source.contains(PspButtons::CROSS) {
+            buttons |= Buttons::CROSS;
+        }
+        if source.contains(PspButtons::SQUARE) {
+            buttons |= Buttons::SQUARE;
+        }
 
         Ok(RawInput::new(buttons, self.sample.lx, self.sample.ly))
     }
@@ -209,7 +238,11 @@ impl PspLifecycle {
             return Err(backend_error(Operation::Lifecycle, result));
         }
 
-        Ok(Self { exit_callback, power_callback, power_slot })
+        Ok(Self {
+            exit_callback,
+            power_callback,
+            power_slot,
+        })
     }
 
     /// Callback identifiers are retained for the lifetime of the EBOOT. The
@@ -252,9 +285,15 @@ impl Storage for PspStorage {
         } else {
             IoOpenFlags::WR_ONLY
         };
-        if options.create { flags |= IoOpenFlags::CREAT; }
-        if options.truncate { flags |= IoOpenFlags::TRUNC; }
-        if options.append { flags |= IoOpenFlags::APPEND; }
+        if options.create {
+            flags |= IoOpenFlags::CREAT;
+        }
+        if options.truncate {
+            flags |= IoOpenFlags::TRUNC;
+        }
+        if options.append {
+            flags |= IoOpenFlags::APPEND;
+        }
 
         // SAFETY: `path` is NUL-terminated and flags/permissions follow the SDK.
         let file = unsafe { sys::sceIoOpen(path.as_ptr(), flags, 0o777) };
@@ -268,9 +307,8 @@ impl Storage for PspStorage {
     fn read(&mut self, file: Self::File, output: &mut [u8]) -> PlatformResult<usize> {
         let size = u32::try_from(output.len()).map_err(|_| invalid_value(Operation::Read))?;
         // SAFETY: output is writable for `size` bytes and file is an open UID.
-        let result = unsafe {
-            sys::sceIoRead(SceUid(file), output.as_mut_ptr().cast::<c_void>(), size)
-        };
+        let result =
+            unsafe { sys::sceIoRead(SceUid(file), output.as_mut_ptr().cast::<c_void>(), size) };
         if result < 0 {
             return Err(backend_error(Operation::Read, result));
         }
@@ -283,9 +321,8 @@ impl Storage for PspStorage {
 
     fn write(&mut self, file: Self::File, input: &[u8]) -> PlatformResult<usize> {
         // SAFETY: input is readable for its stated length and file is an open UID.
-        let result = unsafe {
-            sys::sceIoWrite(SceUid(file), input.as_ptr().cast::<c_void>(), input.len())
-        };
+        let result =
+            unsafe { sys::sceIoWrite(SceUid(file), input.as_ptr().cast::<c_void>(), input.len()) };
         if result < 0 {
             return Err(backend_error(Operation::Write, result));
         }
@@ -324,7 +361,11 @@ impl Storage for PspStorage {
     fn close(&mut self, file: Self::File) -> PlatformResult<()> {
         // SAFETY: Close the caller-owned open file descriptor.
         let result = unsafe { sys::sceIoClose(SceUid(file)) };
-        if result < 0 { Err(backend_error(Operation::Close, result)) } else { Ok(()) }
+        if result < 0 {
+            Err(backend_error(Operation::Close, result))
+        } else {
+            Ok(())
+        }
     }
 
     fn open_dir(&mut self, path: &str) -> PlatformResult<Self::Directory> {
@@ -355,7 +396,11 @@ impl Storage for PspStorage {
         if result == 0 {
             return Ok(false);
         }
-        let name_len = dirent.d_name.iter().position(|byte| *byte == 0).unwrap_or(dirent.d_name.len());
+        let name_len = dirent
+            .d_name
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(dirent.d_name.len());
         entry.set_name(&dirent.d_name[..name_len])?;
         if dirent.d_stat.st_size < 0 {
             return Err(invalid_value(Operation::ReadDirectory));
@@ -368,14 +413,22 @@ impl Storage for PspStorage {
     fn close_dir(&mut self, directory: Self::Directory) -> PlatformResult<()> {
         // SAFETY: Close the caller-owned open directory descriptor.
         let result = unsafe { sys::sceIoDclose(SceUid(directory)) };
-        if result < 0 { Err(backend_error(Operation::CloseDirectory, result)) } else { Ok(()) }
+        if result < 0 {
+            Err(backend_error(Operation::CloseDirectory, result))
+        } else {
+            Ok(())
+        }
     }
 
     fn create_dir(&mut self, path: &str) -> PlatformResult<()> {
         let path = c_path(path, Operation::CreateDirectory)?;
         // SAFETY: `path` is NUL-terminated and mode is a standard permission mask.
         let result = unsafe { sys::sceIoMkdir(path.as_ptr(), 0o777) };
-        if result < 0 { Err(backend_error(Operation::CreateDirectory, result)) } else { Ok(()) }
+        if result < 0 {
+            Err(backend_error(Operation::CreateDirectory, result))
+        } else {
+            Ok(())
+        }
     }
 
     fn rename(&mut self, from: &str, to: &str) -> PlatformResult<()> {
@@ -383,14 +436,22 @@ impl Storage for PspStorage {
         let to = c_path(to, Operation::Rename)?;
         // SAFETY: Both path buffers are NUL-terminated.
         let result = unsafe { sys::sceIoRename(from.as_ptr(), to.as_ptr()) };
-        if result < 0 { Err(backend_error(Operation::Rename, result)) } else { Ok(()) }
+        if result < 0 {
+            Err(backend_error(Operation::Rename, result))
+        } else {
+            Ok(())
+        }
     }
 
     fn remove_file(&mut self, path: &str) -> PlatformResult<()> {
         let path = c_path(path, Operation::Remove)?;
         // SAFETY: `path` is NUL-terminated and this removes only the named file.
         let result = unsafe { sys::sceIoRemove(path.as_ptr()) };
-        if result < 0 { Err(backend_error(Operation::Remove, result)) } else { Ok(()) }
+        if result < 0 {
+            Err(backend_error(Operation::Remove, result))
+        } else {
+            Ok(())
+        }
     }
 }
 

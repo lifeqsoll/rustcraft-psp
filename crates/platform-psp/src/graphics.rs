@@ -1,0 +1,594 @@
+//! PSP GU/GUM rendering and bounded PCM output.
+
+use core::{ffi::c_void, mem::size_of, ptr};
+
+use psp::{
+    Align16,
+    audio::{AudioChannel, AudioFormat},
+    cache::dcache_writeback_range,
+    sys::{
+        self, ClearBuffer, DepthFunc, DisplayPixelFormat, DisplaySetBufSync, FrontFaceDirection,
+        GuContextType, GuPrimitive, GuState, GuSyncBehavior, GuSyncMode, MatrixMode, MipmapLevel,
+        ScePspFMatrix4, ScePspFVector3, ScePspFVector4, ShadingModel, TextureColorComponent,
+        TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
+    },
+};
+use rustcraft_platform_api::{
+    Audio, Camera, Clock, ErrorKind, FrameMetrics, FramebufferLayout, Matrix4, MeshData,
+    MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass, RenderVertex,
+    Renderer, TextureData, TextureFormat, TextureHandle,
+};
+
+const SCREEN_WIDTH: u16 = 480;
+const SCREEN_HEIGHT: u16 = 272;
+const FRAME_STRIDE: u16 = 512;
+const SURFACE_ALIGNMENT: u32 = 16;
+const COMMAND_LIST_WORDS: usize = 4096;
+const AUDIO_FRAMES: usize = 256;
+const AUDIO_RATE: u32 = 44_100;
+
+fn error(operation: Operation, kind: ErrorKind, code: i32) -> PlatformError {
+    PlatformError::new(operation, kind, code)
+}
+
+struct MeshSlot<const VERTICES: usize> {
+    vertices: [RenderVertex; VERTICES],
+    vertex_count: usize,
+    texture: Option<TextureHandle>,
+    pass: Option<RenderPass>,
+    generation: u16,
+}
+
+impl<const VERTICES: usize> MeshSlot<VERTICES> {
+    fn new() -> Self {
+        Self {
+            vertices: [RenderVertex::default(); VERTICES],
+            vertex_count: 0,
+            texture: None,
+            pass: None,
+            generation: 1,
+        }
+    }
+}
+
+struct TextureSlot<const BYTES: usize> {
+    pixels: Align16<[u8; BYTES]>,
+    byte_len: usize,
+    width: u16,
+    height: u16,
+    stride_pixels: u16,
+    format: Option<TextureFormat>,
+    generation: u16,
+}
+
+impl<const BYTES: usize> TextureSlot<BYTES> {
+    fn new() -> Self {
+        Self {
+            pixels: Align16([0; BYTES]),
+            byte_len: 0,
+            width: 0,
+            height: 0,
+            stride_pixels: 0,
+            format: None,
+            generation: 1,
+        }
+    }
+}
+
+/// Fixed-capacity PSP renderer. Capacities are supplied by the caller, so
+/// memory use is explicit and does not depend on a general-purpose allocator.
+pub struct PspRenderer<
+    const MESHES: usize,
+    const VERTICES_PER_MESH: usize,
+    const TEXTURES: usize,
+    const TEXTURE_BYTES: usize,
+> {
+    command_list: Align16<[u32; COMMAND_LIST_WORDS]>,
+    meshes: [MeshSlot<VERTICES_PER_MESH>; MESHES],
+    textures: [TextureSlot<TEXTURE_BYTES>; TEXTURES],
+    framebuffer: FramebufferLayout,
+    draw_offset: u32,
+    display_offset: u32,
+    clock: crate::PspMonotonicClock,
+    frame_started: Option<u64>,
+    metrics: FrameMetrics,
+    last_pass: Option<RenderPass>,
+}
+
+impl<
+    const MESHES: usize,
+    const VERTICES_PER_MESH: usize,
+    const TEXTURES: usize,
+    const TEXTURE_BYTES: usize,
+> PspRenderer<MESHES, VERTICES_PER_MESH, TEXTURES, TEXTURE_BYTES>
+{
+    pub fn new() -> PlatformResult<Self> {
+        if MESHES == 0
+            || MESHES > usize::from(u16::MAX)
+            || VERTICES_PER_MESH == 0
+            || TEXTURES > usize::from(u16::MAX)
+            || TEXTURE_BYTES == 0
+        {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+
+        // SAFETY: sceGeEdramGetSize is a zero-argument system query.
+        let vram_capacity = unsafe { sys::sceGeEdramGetSize() };
+        let framebuffer = FramebufferLayout::new(
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+            FRAME_STRIDE,
+            2,
+            2,
+            SURFACE_ALIGNMENT,
+            vram_capacity,
+        )?;
+        if framebuffer.front_color_offset() % SURFACE_ALIGNMENT != 0
+            || framebuffer.back_color_offset() % SURFACE_ALIGNMENT != 0
+            || framebuffer.depth_offset() % SURFACE_ALIGNMENT != 0
+        {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+
+        let mut renderer = Self {
+            command_list: Align16([0; COMMAND_LIST_WORDS]),
+            meshes: core::array::from_fn(|_| MeshSlot::new()),
+            textures: core::array::from_fn(|_| TextureSlot::new()),
+            framebuffer,
+            draw_offset: framebuffer.front_color_offset(),
+            display_offset: framebuffer.back_color_offset(),
+            clock: crate::PspMonotonicClock::new(crate::PspClock),
+            frame_started: None,
+            metrics: FrameMetrics::default(),
+            last_pass: None,
+        };
+        renderer.initialize_gu();
+        Ok(renderer)
+    }
+
+    pub const fn framebuffer_layout(&self) -> FramebufferLayout {
+        self.framebuffer
+    }
+
+    fn initialize_gu(&mut self) {
+        // SAFETY: This renderer is the sole GU/eDRAM owner in the diagnostic.
+        // All framebuffer offsets were checked against sceGeEdramGetSize.
+        unsafe {
+            sys::sceGuInit();
+            sys::sceGuStart(
+                GuContextType::Direct,
+                ptr::addr_of_mut!(self.command_list.0).cast::<c_void>(),
+            );
+            sys::sceGuDrawBuffer(
+                DisplayPixelFormat::Psm5650,
+                self.framebuffer.front_color_offset() as *mut c_void,
+                i32::from(FRAME_STRIDE),
+            );
+            sys::sceGuDispBuffer(
+                i32::from(SCREEN_WIDTH),
+                i32::from(SCREEN_HEIGHT),
+                self.framebuffer.back_color_offset() as *mut c_void,
+                i32::from(FRAME_STRIDE),
+            );
+            sys::sceGuDepthBuffer(
+                self.framebuffer.depth_offset() as *mut c_void,
+                i32::from(FRAME_STRIDE),
+            );
+            sys::sceGuOffset(
+                2048 - (u32::from(SCREEN_WIDTH) / 2),
+                2048 - (u32::from(SCREEN_HEIGHT) / 2),
+            );
+            sys::sceGuViewport(
+                2048,
+                2048,
+                i32::from(SCREEN_WIDTH),
+                i32::from(SCREEN_HEIGHT),
+            );
+            sys::sceGuDepthRange(65_535, 0);
+            sys::sceGuScissor(0, 0, i32::from(SCREEN_WIDTH), i32::from(SCREEN_HEIGHT));
+            sys::sceGuEnable(GuState::ScissorTest);
+            sys::sceGuDepthFunc(DepthFunc::GreaterOrEqual);
+            sys::sceGuEnable(GuState::DepthTest);
+            sys::sceGuEnable(GuState::CullFace);
+            sys::sceGuFrontFace(FrontFaceDirection::Clockwise);
+            sys::sceGuShadeModel(ShadingModel::Smooth);
+            sys::sceGuDisable(GuState::Texture2D);
+            sys::sceGuFinish();
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+            sys::sceDisplayWaitVblankStart();
+            sys::sceGuDisplay(true);
+        }
+    }
+
+    fn mesh_slot(&self, handle: MeshHandle) -> PlatformResult<&MeshSlot<VERTICES_PER_MESH>> {
+        self.meshes
+            .get(usize::from(handle.index))
+            .filter(|slot| slot.pass.is_some() && slot.generation == handle.generation)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))
+    }
+
+    fn texture_slot(&self, handle: TextureHandle) -> PlatformResult<&TextureSlot<TEXTURE_BYTES>> {
+        self.textures
+            .get(usize::from(handle.index))
+            .filter(|slot| slot.format.is_some() && slot.generation == handle.generation)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))
+    }
+}
+
+impl<
+    const MESHES: usize,
+    const VERTICES_PER_MESH: usize,
+    const TEXTURES: usize,
+    const TEXTURE_BYTES: usize,
+> Renderer for PspRenderer<MESHES, VERTICES_PER_MESH, TEXTURES, TEXTURE_BYTES>
+{
+    fn upload_texture(&mut self, texture: TextureData<'_>) -> PlatformResult<TextureHandle> {
+        if self.frame_started.is_some() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        if texture.byte_len() > TEXTURE_BYTES {
+            return Err(error(Operation::Render, ErrorKind::BudgetExceeded, 0));
+        }
+        let (index, slot) = self
+            .textures
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.format.is_none())
+            .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        slot.pixels.0[..texture.byte_len()].copy_from_slice(texture.pixels());
+        slot.byte_len = texture.byte_len();
+        slot.width = texture.width();
+        slot.height = texture.height();
+        slot.stride_pixels = texture.stride_pixels();
+        slot.format = Some(texture.format());
+
+        let flush_len = u32::try_from(slot.byte_len)
+            .map_err(|_| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        // SAFETY: The destination is owned aligned main RAM with flush_len
+        // bytes initialized by the preceding copy.
+        unsafe {
+            dcache_writeback_range(slot.pixels.0.as_ptr().cast(), flush_len);
+        }
+        Ok(TextureHandle {
+            index: index as u16,
+            generation: slot.generation,
+        })
+    }
+
+    fn release_texture(&mut self, texture: TextureHandle) -> PlatformResult<()> {
+        if self.frame_started.is_some()
+            || self
+                .meshes
+                .iter()
+                .any(|mesh| mesh.pass.is_some() && mesh.texture == Some(texture))
+        {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        let slot = self
+            .textures
+            .get_mut(usize::from(texture.index))
+            .filter(|slot| slot.format.is_some() && slot.generation == texture.generation)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
+        slot.format = None;
+        slot.byte_len = 0;
+        slot.generation = next_generation(slot.generation);
+        Ok(())
+    }
+
+    fn upload_mesh(&mut self, mesh: MeshData<'_>) -> PlatformResult<MeshHandle> {
+        if self.frame_started.is_some() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        if mesh.vertices().len() > VERTICES_PER_MESH {
+            return Err(error(Operation::Render, ErrorKind::BudgetExceeded, 0));
+        }
+        if let Some(texture) = mesh.texture() {
+            self.texture_slot(texture)?;
+        }
+        let (index, slot) = self
+            .meshes
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.pass.is_none())
+            .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        slot.vertices[..mesh.vertices().len()].copy_from_slice(mesh.vertices());
+        slot.vertex_count = mesh.vertices().len();
+        slot.texture = mesh.texture();
+        slot.pass = Some(mesh.pass());
+        let flush_bytes = slot
+            .vertex_count
+            .checked_mul(size_of::<RenderVertex>())
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        // SAFETY: The slot is four-byte aligned and the copied vertex slice is
+        // exactly flush_bytes long. The GE reads it only after this writeback.
+        unsafe {
+            dcache_writeback_range(slot.vertices.as_ptr().cast(), flush_bytes);
+        }
+        Ok(MeshHandle {
+            index: index as u16,
+            generation: slot.generation,
+        })
+    }
+
+    fn release_mesh(&mut self, mesh: MeshHandle) -> PlatformResult<()> {
+        if self.frame_started.is_some() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        let slot = self
+            .meshes
+            .get_mut(usize::from(mesh.index))
+            .filter(|slot| slot.pass.is_some() && slot.generation == mesh.generation)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
+        slot.vertex_count = 0;
+        slot.texture = None;
+        slot.pass = None;
+        slot.generation = next_generation(slot.generation);
+        Ok(())
+    }
+
+    fn begin_frame(&mut self, camera: &Camera, clear_color: u32) -> PlatformResult<()> {
+        if self.frame_started.is_some() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        let started = self.clock.now_micros()?;
+        // SAFETY: The list is 16-byte aligned and was synchronized before its
+        // previous reuse. rust-psp maps its GU command list to the uncached
+        // KSEG1 alias; uploaded mesh/texture data uses explicit writeback.
+        unsafe {
+            sys::sceGuStart(
+                GuContextType::Direct,
+                ptr::addr_of_mut!(self.command_list.0).cast::<c_void>(),
+            );
+            sys::sceGuDrawBuffer(
+                DisplayPixelFormat::Psm5650,
+                self.draw_offset as *mut c_void,
+                i32::from(FRAME_STRIDE),
+            );
+            sys::sceGuClearColor(clear_color);
+            sys::sceGuClearDepth(0);
+            sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
+
+            sys::sceGumMatrixMode(MatrixMode::Projection);
+            sys::sceGumLoadIdentity();
+            sys::sceGumPerspective(
+                camera.fov_y_degrees(),
+                camera.aspect(),
+                camera.near(),
+                camera.far(),
+            );
+
+            let eye = vector3(camera.eye());
+            let target = vector3(camera.target());
+            let up = vector3(camera.up());
+            sys::sceGumMatrixMode(MatrixMode::View);
+            sys::sceGumLoadIdentity();
+            sys::sceGumLookAt(&eye, &target, &up);
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadIdentity();
+        }
+        self.frame_started = Some(started);
+        self.last_pass = None;
+        Ok(())
+    }
+
+    fn draw_mesh(&mut self, mesh: MeshHandle, model: &Matrix4) -> PlatformResult<()> {
+        if self.frame_started.is_none() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        let slot = self.mesh_slot(mesh)?;
+        let pass = slot.pass.expect("validated mesh slot has a pass");
+        if pass != RenderPass::Opaque {
+            return Err(error(Operation::Render, ErrorKind::Unsupported, 0));
+        }
+        if self.last_pass.is_some_and(|last| pass < last) {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        let texture = slot
+            .texture
+            .map(|handle| self.texture_slot(handle))
+            .transpose()?;
+        let vertex_ptr = slot.vertices.as_ptr();
+        let vertex_count = slot.vertex_count;
+        let texture_info = texture.map(|slot| {
+            (
+                slot.pixels.0.as_ptr(),
+                slot.width,
+                slot.height,
+                slot.stride_pixels,
+                slot.format.expect("validated texture slot has a format"),
+            )
+        });
+        let model = psp_matrix(model);
+
+        // SAFETY: vertex_ptr and any texture pointer refer to owned, aligned
+        // upload slots kept alive until their handles are released. Each is
+        // written back before GE submission; render submission is fenced.
+        unsafe {
+            if let Some((pixels, width, height, stride, format)) = texture_info {
+                sys::sceGuEnable(GuState::Texture2D);
+                sys::sceGuTexMode(psp_texture_format(format), 0, 0, 0);
+                sys::sceGuTexImage(
+                    MipmapLevel::None,
+                    i32::from(width),
+                    i32::from(height),
+                    i32::from(stride),
+                    pixels.cast(),
+                );
+                sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
+                sys::sceGuTexFilter(TextureFilter::Nearest, TextureFilter::Nearest);
+                sys::sceGuTexScale(1.0, 1.0);
+                sys::sceGuTexOffset(0.0, 0.0);
+                sys::sceGuTexFlush();
+            } else {
+                sys::sceGuDisable(GuState::Texture2D);
+            }
+            sys::sceGumMatrixMode(MatrixMode::Model);
+            sys::sceGumLoadMatrix(&model);
+            sys::sceGumDrawArray(
+                GuPrimitive::Triangles,
+                VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF,
+                vertex_count as i32,
+                ptr::null(),
+                vertex_ptr.cast(),
+            );
+        }
+        self.last_pass = Some(pass);
+        Ok(())
+    }
+
+    fn submit_frame(&mut self) -> PlatformResult<FrameMetrics> {
+        let started = self
+            .frame_started
+            .take()
+            .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
+        // SAFETY: sceGuFinish closes the direct list. The SDK uses its
+        // uncached list alias; Wait ensures GE completion before next reuse.
+        // The pinned sceGuSwapBuffers hardcodes Immediate mode, which PPSSPP
+        // rejects while a framebuffer change is latched. Use explicit
+        // NextFrame mode and alternate the already checked eDRAM offsets.
+        unsafe {
+            let list_bytes = sys::sceGuFinish();
+            if list_bytes < 0 || list_bytes as usize > size_of::<[u32; COMMAND_LIST_WORDS]>() {
+                return Err(error(
+                    Operation::Render,
+                    ErrorKind::InvalidValue,
+                    list_bytes,
+                ));
+            }
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+            sys::sceDisplayWaitVblankStart();
+            let direct_vram = sys::sceGeEdramGetAddr().cast::<u8>();
+            let new_display = direct_vram.add(self.draw_offset as usize);
+            sys::sceDisplaySetFrameBuf(
+                new_display,
+                usize::from(FRAME_STRIDE),
+                DisplayPixelFormat::Psm5650,
+                DisplaySetBufSync::NextFrame,
+            );
+            core::mem::swap(&mut self.draw_offset, &mut self.display_offset);
+        }
+        let elapsed = self
+            .clock
+            .now_micros()?
+            .checked_sub(started)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::ClockRegression, 0))?;
+        self.metrics.record_frame(elapsed)?;
+        Ok(self.metrics)
+    }
+}
+
+impl<
+    const MESHES: usize,
+    const VERTICES_PER_MESH: usize,
+    const TEXTURES: usize,
+    const TEXTURE_BYTES: usize,
+> Drop for PspRenderer<MESHES, VERTICES_PER_MESH, TEXTURES, TEXTURE_BYTES>
+{
+    fn drop(&mut self) {
+        // SAFETY: Drop runs after all frame submissions have been synchronously
+        // completed; this renderer owns the one active GU context.
+        unsafe {
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
+            sys::sceGuDisplay(false);
+            sys::sceGuTerm();
+        }
+    }
+}
+
+/// PSP hardware audio channel adapter. Long blocks are split into bounded
+/// 256-frame writes; a short final block is zero-padded for the hardware API.
+pub struct PspAudio {
+    channel: AudioChannel,
+    scratch: [i16; AUDIO_FRAMES * 2],
+}
+
+impl PspAudio {
+    pub fn new() -> PlatformResult<Self> {
+        let channel = AudioChannel::reserve(AUDIO_FRAMES as i32, AudioFormat::Stereo)
+            .map_err(|failure| error(Operation::Audio, ErrorKind::Backend, failure.0))?;
+        Ok(Self {
+            channel,
+            scratch: [0; AUDIO_FRAMES * 2],
+        })
+    }
+}
+
+impl Audio for PspAudio {
+    fn queue_pcm(&mut self, block: Pcm16Block<'_>) -> PlatformResult<()> {
+        if block.sample_rate() != AUDIO_RATE {
+            return Err(error(Operation::Audio, ErrorKind::Unsupported, 0));
+        }
+        let channels = block.channels().count();
+        let mut frame_start = 0;
+        while frame_start < block.frame_count() {
+            self.scratch.fill(0);
+            let frames = (block.frame_count() - frame_start).min(AUDIO_FRAMES);
+            for frame in 0..frames {
+                let source = (frame_start + frame) * channels;
+                let left = block.samples()[source];
+                let right = if channels == 2 {
+                    block.samples()[source + 1]
+                } else {
+                    left
+                };
+                self.scratch[frame * 2] = left;
+                self.scratch[frame * 2 + 1] = right;
+            }
+            self.channel
+                .output_blocking(0x6000, &self.scratch)
+                .map_err(|failure| error(Operation::Audio, ErrorKind::Backend, failure.0))?;
+            frame_start += frames;
+        }
+        Ok(())
+    }
+}
+
+fn next_generation(generation: u16) -> u16 {
+    let next = generation.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
+fn vector3(values: [f32; 3]) -> ScePspFVector3 {
+    ScePspFVector3 {
+        x: values[0],
+        y: values[1],
+        z: values[2],
+    }
+}
+
+fn psp_matrix(matrix: &Matrix4) -> ScePspFMatrix4 {
+    ScePspFMatrix4 {
+        x: ScePspFVector4 {
+            x: matrix.0[0],
+            y: matrix.0[1],
+            z: matrix.0[2],
+            w: matrix.0[3],
+        },
+        y: ScePspFVector4 {
+            x: matrix.0[4],
+            y: matrix.0[5],
+            z: matrix.0[6],
+            w: matrix.0[7],
+        },
+        z: ScePspFVector4 {
+            x: matrix.0[8],
+            y: matrix.0[9],
+            z: matrix.0[10],
+            w: matrix.0[11],
+        },
+        w: ScePspFVector4 {
+            x: matrix.0[12],
+            y: matrix.0[13],
+            z: matrix.0[14],
+            w: matrix.0[15],
+        },
+    }
+}
+
+fn psp_texture_format(format: TextureFormat) -> TexturePixelFormat {
+    match format {
+        TextureFormat::Rgba8888 => TexturePixelFormat::Psm8888,
+        TextureFormat::Rgb5650 => TexturePixelFormat::Psm5650,
+    }
+}

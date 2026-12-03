@@ -4,26 +4,31 @@
 psp::module!("rustcraft_smoke", 1, 0);
 
 use rustcraft_platform_api::{
-    Clock, Diagnostics, DirectoryEntry, ErrorKind, HeapAccounting, InputTracker, Lifecycle,
-    LifecycleEvents, MonotonicClock, OpenOptions, Operation, PlatformError, PlatformResult,
-    SeekFrom, Storage, read_exact, write_all,
+    Audio, AudioChannels, Camera, Clock, Diagnostics, DirectoryEntry, ErrorKind, FrameMetrics,
+    HeapAccounting, InputTracker, Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock,
+    OpenOptions, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass, RenderVertex,
+    Renderer, SeekFrom, Storage, TextureData, TextureFormat, read_exact, write_all,
 };
-use rustcraft_platform_psp::{PspClock, PspDiagnostics, PspInput, PspLifecycle, PspStorage};
+use rustcraft_platform_psp::{
+    PspAudio, PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
+};
 
-const DIAGNOSTIC_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCRAFT_A03";
-const TEMP_FILE: &str = "ms0:/PSP/SAVEDATA/RUSTCRAFT_A03/platform-probe.tmp";
-const FINAL_FILE: &str = "ms0:/PSP/SAVEDATA/RUSTCRAFT_A03/platform-probe.bin";
+const DIAGNOSTIC_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCRAFT_A04";
+const TEMP_FILE: &str = "ms0:/PSP/SAVEDATA/RUSTCRAFT_A04/platform-probe.tmp";
+const FINAL_FILE: &str = "ms0:/PSP/SAVEDATA/RUSTCRAFT_A04/platform-probe.bin";
 const FINAL_NAME: &[u8] = b"platform-probe.bin";
-const PROBE: &[u8] = b"RustCraft PSP A03 storage probe\n";
-const PASS_MARKER: &[u8] = b"A03_DIAGNOSTIC_PASS\n";
-const RUN_WINDOW_MICROS: u64 = 3_000_000;
+const PROBE: &[u8] = b"RustCraft PSP A04 platform probe\n";
+const PASS_MARKER: &[u8] = b"A04_DIAGNOSTIC_PASS\n";
+const RUN_WINDOW_MICROS: u64 = 10_000_000;
+const AUDIO_TEST_FRAMES: usize = 2048;
+const AUDIO_TEST_BLOCKS: usize = 11;
 
 fn psp_main() {
-    psp::dprintln!("RustCraft PSP A03 diagnostic start");
+    psp::dprintln!("RustCraft PSP A04 GU/audio diagnostic start");
     match run_diagnostic() {
-        Ok(()) => psp::dprintln!("A03_DIAGNOSTIC_PASS"),
+        Ok(()) => psp::dprintln!("A04_DIAGNOSTIC_PASS"),
         Err(error) => psp::dprintln!(
-            "A03_DIAGNOSTIC_FAIL operation={:?} kind={:?} code={:#x}",
+            "A04_DIAGNOSTIC_FAIL operation={:?} kind={:?} code={:#x}",
             error.operation,
             error.kind,
             error.code as u32
@@ -41,7 +46,7 @@ fn run_diagnostic() -> PlatformResult<()> {
     let mut diagnostics = PspDiagnostics::new(&heap);
     let memory = diagnostics.memory_snapshot()?;
     psp::dprintln!(
-        "A03_MEMORY free_ram={} largest_ram={} vram={} managed_heap={}",
+        "A04_MEMORY free_ram={} largest_ram={} vram={} managed_heap={}",
         memory.free_user_ram,
         memory.largest_contiguous_user_ram,
         memory.vram_capacity,
@@ -52,6 +57,49 @@ fn run_diagnostic() -> PlatformResult<()> {
     let started = clock.now_micros()?;
     let mut input = InputTracker::new(PspInput::initialize()?);
     let mut lifecycle = PspLifecycle::register()?;
+
+    let mut renderer = PspRenderer::<2, 36, 1, 1024>::new()?;
+    let mut diagnostic_pixels = AlignedPixels([0; 16 * 16 * 4]);
+    for y in 0..16 {
+        for x in 0..16 {
+            let shade = if (x / 4 + y / 4) % 2 == 0 { 0xd8 } else { 0x58 };
+            let offset = (y * 16 + x) * 4;
+            diagnostic_pixels.0[offset..offset + 4].copy_from_slice(&[shade, shade, shade, 0xff]);
+        }
+    }
+    let texture = renderer.upload_texture(TextureData::new(
+        16,
+        16,
+        16,
+        TextureFormat::Rgba8888,
+        &diagnostic_pixels.0,
+    )?)?;
+    let triangle_vertices = triangle_vertices();
+    let triangle =
+        renderer.upload_mesh(MeshData::new(&triangle_vertices, None, RenderPass::Opaque)?)?;
+    let cube_vertices = cube_vertices();
+    let cube = renderer.upload_mesh(MeshData::new(
+        &cube_vertices,
+        Some(texture),
+        RenderPass::Opaque,
+    )?)?;
+
+    let mut audio = PspAudio::new()?;
+    let mut tone = [0_i16; AUDIO_TEST_FRAMES * 2];
+    for frame in 0..AUDIO_TEST_FRAMES {
+        let sample = if frame % 32 < 16 { 3_000 } else { -3_000 };
+        tone[frame * 2] = sample;
+        tone[frame * 2 + 1] = sample;
+    }
+    let tone_block = Pcm16Block::new(44_100, AudioChannels::Stereo, &tone)?;
+    for _ in 0..AUDIO_TEST_BLOCKS {
+        audio.queue_pcm(tone_block)?;
+    }
+    psp::dprintln!(
+        "A04_AUDIO_PASS sample_rate=44100 channels=2 frames={} blocks={} duration_ms=510 synthetic_tone",
+        AUDIO_TEST_FRAMES,
+        AUDIO_TEST_BLOCKS
+    );
 
     if storage.open_dir(DIAGNOSTIC_DIRECTORY).is_err() {
         storage.create_dir(DIAGNOSTIC_DIRECTORY)?;
@@ -158,27 +206,52 @@ fn run_diagnostic() -> PlatformResult<()> {
         let _ = storage.close(file);
         return Err(error);
     }
-    psp::dprintln!("A03_STORAGE_PASS read_write_seek_flush_directory_rename");
+    psp::dprintln!("A04_STORAGE_PASS read_write_seek_flush_directory_rename");
 
+    let mut frame_metrics = FrameMetrics::default();
     let lifecycle_result = (|| {
+        let camera = Camera::new(
+            70.0,
+            480.0 / 272.0,
+            0.1,
+            100.0,
+            [0.18, 0.20, 0.0],
+            [0.0, 0.0, -3.0],
+            [0.0, 1.0, 0.0],
+        )?;
+        let identity = Matrix4::identity();
+        let cube_transform = cube_model();
         loop {
             let events = lifecycle.poll_events()?;
             if events.contains(LifecycleEvents::SUSPENDED) {
                 storage.flush(file)?;
-                psp::dprintln!("A03_LIFECYCLE_SUSPEND_FLUSHED");
+                psp::dprintln!("A04_LIFECYCLE_SUSPEND_FLUSHED");
             }
             if events.contains(LifecycleEvents::RESUMED) {
-                psp::dprintln!("A03_LIFECYCLE_RESUMED");
+                psp::dprintln!("A04_LIFECYCLE_RESUMED");
             }
             if events.contains(LifecycleEvents::EXIT_REQUESTED) {
-                psp::dprintln!("A03_LIFECYCLE_EXIT_REQUESTED");
+                psp::dprintln!("A04_LIFECYCLE_EXIT_REQUESTED");
                 break;
+            }
+
+            renderer.begin_frame(&camera, rgba(112, 163, 213, 255))?;
+            renderer.draw_mesh(triangle, &identity)?;
+            renderer.draw_mesh(cube, &cube_transform)?;
+            frame_metrics = renderer.submit_frame()?;
+            if frame_metrics.frame_count() % 60 == 0 {
+                psp::dprintln!(
+                    "A04_FRAME_METRICS frames={} avg_us={:?} worst_us={}",
+                    frame_metrics.frame_count(),
+                    frame_metrics.average_frame_micros(),
+                    frame_metrics.worst_frame_micros()
+                );
             }
 
             let state = input.sample()?;
             if !state.pressed.is_empty() || !state.released.is_empty() {
                 psp::dprintln!(
-                    "A03_INPUT held={:#x} pressed={:#x} released={:#x} analog=({}, {})",
+                    "A04_INPUT held={:#x} pressed={:#x} released={:#x} analog=({}, {})",
                     state.held.bits(),
                     state.pressed.bits(),
                     state.released.bits(),
@@ -201,11 +274,49 @@ fn run_diagnostic() -> PlatformResult<()> {
                 ));
             }
         }
+        psp::dprintln!(
+            "A04_GU_PASS width={} height={} stride={} front={} back={} depth={} bytes={} vram_remaining={}",
+            renderer.framebuffer_layout().width(),
+            renderer.framebuffer_layout().height(),
+            renderer.framebuffer_layout().stride_pixels(),
+            renderer.framebuffer_layout().front_color_offset(),
+            renderer.framebuffer_layout().back_color_offset(),
+            renderer.framebuffer_layout().depth_offset(),
+            renderer.framebuffer_layout().total_bytes(),
+            renderer.framebuffer_layout().remaining_bytes()
+        );
+        psp::dprintln!(
+            "A04_RENDER_PASS frames={} average_us={:?} worst_us={}",
+            frame_metrics.frame_count(),
+            frame_metrics.average_frame_micros(),
+            frame_metrics.worst_frame_micros()
+        );
+        renderer.release_mesh(cube)?;
+        renderer.release_mesh(triangle)?;
+        renderer.release_texture(texture)?;
         Ok(())
     })();
 
     let completion_result = lifecycle_result.and_then(|()| {
         storage.seek(file, 0, SeekFrom::End)?;
+        let layout = renderer.framebuffer_layout();
+        let mut render_record = [0_u8; 64];
+        render_record[..8].copy_from_slice(b"A04MET1\0");
+        render_record[8..16].copy_from_slice(&frame_metrics.frame_count().to_le_bytes());
+        render_record[16..24].copy_from_slice(&frame_metrics.total_frame_micros().to_le_bytes());
+        render_record[24..32].copy_from_slice(&frame_metrics.worst_frame_micros().to_le_bytes());
+        render_record[32..40].copy_from_slice(
+            &frame_metrics
+                .average_frame_micros()
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        render_record[40..44].copy_from_slice(&layout.front_color_offset().to_le_bytes());
+        render_record[44..48].copy_from_slice(&layout.back_color_offset().to_le_bytes());
+        render_record[48..52].copy_from_slice(&layout.depth_offset().to_le_bytes());
+        render_record[52..56].copy_from_slice(&layout.total_bytes().to_le_bytes());
+        render_record[56..60].copy_from_slice(&layout.remaining_bytes().to_le_bytes());
+        write_all(&mut storage, file, &render_record)?;
         write_all(&mut storage, file, PASS_MARKER)
     });
     let flush_result = storage.flush(file);
@@ -222,4 +333,76 @@ fn remove_if_present(storage: &mut PspStorage, path: &str) -> PlatformResult<()>
         storage.remove_file(path)?;
     }
     Ok(())
+}
+
+#[repr(align(16))]
+struct AlignedPixels([u8; 16 * 16 * 4]);
+
+fn rgba(red: u8, green: u8, blue: u8, alpha: u8) -> u32 {
+    u32::from(red) | (u32::from(green) << 8) | (u32::from(blue) << 16) | (u32::from(alpha) << 24)
+}
+
+fn triangle_vertices() -> [RenderVertex; 3] {
+    [
+        RenderVertex::new([0.0, 0.0], rgba(255, 48, 48, 255), [-1.55, -0.65, -3.0]),
+        RenderVertex::new([0.0, 0.0], rgba(48, 255, 48, 255), [-1.00, 0.65, -3.0]),
+        RenderVertex::new([0.0, 0.0], rgba(48, 80, 255, 255), [-0.45, -0.65, -3.0]),
+    ]
+}
+
+fn cube_vertices() -> [RenderVertex; 36] {
+    let half = 0.55;
+    let corners = [
+        [-half, -half, half],
+        [-half, half, half],
+        [half, half, half],
+        [half, -half, half],
+        [-half, -half, -half],
+        [-half, half, -half],
+        [half, half, -half],
+        [half, -half, -half],
+    ];
+    let faces = [
+        [0, 3, 2, 1], // front, normal toward the camera
+        [4, 5, 6, 7], // back
+        [4, 0, 1, 5], // left
+        [3, 7, 6, 2], // right
+        [1, 2, 6, 5], // top
+        [0, 4, 7, 3], // bottom
+    ];
+    let face_uv = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let triangle_corners = [0, 1, 2, 0, 2, 3];
+    let mut vertices = [RenderVertex::default(); 36];
+    let mut output = 0;
+    for face in faces {
+        for index in triangle_corners {
+            let corner = face[index];
+            vertices[output] =
+                RenderVertex::new(face_uv[index], rgba(255, 255, 255, 255), corners[corner]);
+            output += 1;
+        }
+    }
+    vertices
+}
+
+fn cube_model() -> Matrix4 {
+    // R_y(30°) * R_x(20°), followed by a translation to z=-3.
+    Matrix4([
+        0.866_025_4,
+        0.0,
+        -0.5,
+        0.0,
+        0.171_010_08,
+        0.939_692_6,
+        0.296_198_13,
+        0.0,
+        0.469_846_3,
+        -0.342_020_15,
+        0.813_797_65,
+        0.0,
+        0.68,
+        0.0,
+        -3.0,
+        1.0,
+    ])
 }
