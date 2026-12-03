@@ -1,14 +1,16 @@
 # Interactive PSP hardware-test build
 
-This temporary build exercises RustCraft's chunk storage, renderer, fixed-tick player controller, collision, block targeting and edit path on a PSP-3000. Its four adjacent chunks contain a synthetic full-cube stone arena; it is not a generated Minecraft world and does not represent complete Minecraft gameplay. The source engine also has bounded slab/stair collision and targeting with host tests against original 1.5.2 behavior, but this arena does not place those blocks.
+This temporary build exercises RustCraft's chunk storage, renderer, fixed-tick player controller, collision, block targeting and edit path on a PSP-3000. It reads four adjacent chunks from a real Minecraft Java Edition 1.5.2 Anvil region and renders their populated sections. This is a bounded saved-world slice, not complete Minecraft gameplay. The source engine also has bounded slab/stair collision and targeting with host tests against original 1.5.2 behavior.
 
 ## Install and launch
 
 The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 already configured to run homebrew.
 
 1. Copy the complete `RustCraft-PSP-Hardware-Test` folder into `ms0:/PSP/GAME/` without renaming `EBOOT.PBP`.
-2. On the PSP, open **Game → Memory Stick**, select **RustCraft PSP Hardware Test**, and launch it.
-3. The arena should remain open until you hold Start for about one second or use the PSP HOME exit flow.
+2. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` on the Memory Stick.
+3. Copy a 1.5.2 `r.-1.-1.mca` region file there. This build reads chunks `(-25,-22)`, `(-24,-22)`, `(-25,-21)`, and `(-24,-21)` from that region. Keep the original Minecraft save intact; copy the region file into this RustCraft folder.
+4. On the PSP, open **Game → Memory Stick**, select **RustCraft PSP Hardware Test**, and launch it.
+5. The game should remain open until you hold Start for about one second or use the PSP HOME exit flow. The profile cannot start if the region file is missing or malformed.
 
 ## Controls
 
@@ -18,8 +20,8 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | L trigger / R trigger | Turn camera left / right; rotation begins after the short chord-recognition window |
 | D-pad Up / Down | Look up / down |
 | D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine slots; the diagnostics line shows the selected slot |
-| Cross (×) | Use/place a synthetic stone block on the selected face (gameplay right-click) |
-| Circle (○) | Attack the selected synthetic stone block (gameplay left-click; one action per press in this test build) |
+| Cross (×) | Use/place a stone block on the selected face (gameplay right-click) |
+| Circle (○) | Attack the selected block (gameplay left-click; one action per press in this test build) |
 | Square | Sneak input; sneak movement physics are not implemented in this test build |
 | Triangle | Jump |
 | Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
@@ -35,7 +37,7 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 
 The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a single trigger held longer than that turns the camera, while a recognized L+R chord suppresses camera rotation for the chord cycle.
 
-Block edits exist only for this run and are not saved. Attack/place use press events; this is a hardware exercise, not survival mining or an inventory system.
+Block edits exist only for this run and are not saved back to Anvil. Attack/place use press events; this is not survival mining or an inventory system.
 
 The gameplay-only Cross/Circle swap supports **Square + Cross** to sneak while placing/using and **Triangle + Circle** to jump while attacking. It does not change interface controls: Cross remains confirm/pick up in menus and inventory, while Circle remains back/cancel. This build does not yet include an inventory or container screen.
 
@@ -43,7 +45,7 @@ Short jump, attack, and use presses are retained in order until the next 20 TPS 
 
 ## Expected view and diagnostics
 
-The arena uses an independently generated gray masonry texture, a blue sky, flat ground across four neighboring chunks, a broken wall, raised platforms, steps and collision obstacles. The original Minecraft texture atlas is not connected yet. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts visible and Select toggles it.
+The current view uses four adjacent saved chunks, with a blue sky and the temporary gray masonry texture. The original Minecraft texture atlas is not connected yet; the same texture is applied to all supported opaque blocks. Water/lava rendering and unsupported block families are still omitted. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts visible and Select toggles it.
 
 The overlay reports FPS, last frame time, measured simulation TPS, current free user RAM, largest contiguous user-memory block, tracked engine-pool usage and peak, framebuffer eDRAM usage/free space, chunk/section counts, vertices/triangles, player coordinates, CPU clock, active input and build ID. The tracked engine-pool number is a partial lower bound: it includes the fixed renderer object and `ChunkStore` section payload, not every small `alloc` allocation. eDRAM values describe the renderer's framebuffer allocation.
 
@@ -73,8 +75,8 @@ Please record what actually happens; emulator results do not count as PSP result
 
 ## Known limits and issue reports
 
-Only the four preloaded synthetic chunks are present. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Sneak physics, sprint acceleration/cancellation, terrain generation/streaming, persistence, remaining vanilla block shapes and materials, lighting, fluids, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. Stair/slab collision fixtures are host-only; the synthetic arena contains no such blocks. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
+Only the four preloaded saved chunks are present; this build does not dynamically stream regions or load the saved player record. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Sneak physics, sprint acceleration/cancellation, terrain generation/streaming, persistence, remaining vanilla block shapes and materials, lighting, fluids, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. Stair/slab collision fixtures are host-only; the saved view may contain only the currently verified cube shapes. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
 
 If it crashes or the picture is corrupt, report the PSP-3000 firmware, the step immediately before the problem, the button/input used, whether it reproduces, and whether the issue happened at a chunk boundary. Include the CSV if it was written and the EBOOT hash. Do not overwrite or delete any Minecraft save data; this test creates no Minecraft world saves.
 
-The recorded PPSSPP run only establishes that the EBOOT stayed active for 15 seconds and wrote periodic metrics. It injected no live controller input and does not establish physical PSP compatibility.
+The recorded PPSSPP run established that the EBOOT stayed active for 15 seconds and reported 4 loaded chunks, 18 resident sections, and 65,160 world vertices from the staged saved region. It does not establish physical PSP compatibility or visual quality on the owner's PSP-3000.
