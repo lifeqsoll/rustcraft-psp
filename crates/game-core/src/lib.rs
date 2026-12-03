@@ -216,6 +216,8 @@ pub enum ActionStreamError {
     TickOrder,
     /// The sequence number space is exhausted.
     SequenceExhausted,
+    /// The requested next tick overflows the simulation tick index.
+    TickOverflow,
 }
 
 /// Bounded FIFO for deterministic, tick-stamped input actions.
@@ -273,6 +275,18 @@ impl<const CAPACITY: usize> ActionStream<CAPACITY> {
         self.last_enqueued_tick = Some(tick);
         self.next_sequence = sequence.checked_add(1);
         Ok(sequence)
+    }
+
+    /// Schedules an input sampled after `current_tick` for the next simulation tick.
+    pub fn enqueue_next_tick(
+        &mut self,
+        current_tick: u64,
+        action: InputAction,
+    ) -> Result<u64, ActionStreamError> {
+        let tick = current_tick
+            .checked_add(1)
+            .ok_or(ActionStreamError::TickOverflow)?;
+        self.enqueue(tick, action)
     }
 
     /// Removes the oldest event only when its scheduled tick is due.

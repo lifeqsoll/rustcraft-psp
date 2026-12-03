@@ -1,4 +1,6 @@
-use rustcraft_core::{ActionStream, ActionStreamError, InputAction, SemanticButton};
+use rustcraft_core::{
+    ActionStream, ActionStreamError, InputAction, SemanticButton, TICK_DURATION_MICROS, TickClock,
+};
 
 fn jump(pressed: bool) -> InputAction {
     InputAction::SetButton {
@@ -72,4 +74,36 @@ fn action_stream_rejects_tick_zero_without_consuming_a_sequence() {
         Err(ActionStreamError::InvalidTick)
     );
     assert_eq!(stream.enqueue(1, jump(true)), Ok(0));
+}
+
+#[test]
+fn input_edge_scheduled_for_next_tick_survives_frames_with_no_simulation_tick() {
+    let mut clock = TickClock::new();
+    clock.advance_to(0, 4).unwrap();
+    let mut stream = ActionStream::<4>::new();
+    assert_eq!(
+        stream.enqueue_next_tick(clock.tick_index(), jump(true)),
+        Ok(0)
+    );
+
+    let no_tick = clock.advance_to(TICK_DURATION_MICROS - 1, 4).unwrap();
+    assert_eq!(no_tick.executed_ticks, 0);
+    assert_eq!(stream.pop_due(clock.tick_index()), None);
+    assert_eq!(stream.len(), 1);
+
+    let due_tick = clock.advance_to(TICK_DURATION_MICROS, 4).unwrap();
+    assert_eq!(due_tick.first_tick, Some(1));
+    let event = stream.pop_due(due_tick.first_tick.unwrap()).unwrap();
+    assert_eq!((event.tick, event.action), (1, jump(true)));
+    assert!(stream.is_empty());
+}
+
+#[test]
+fn action_stream_next_tick_schedule_rejects_tick_index_overflow() {
+    let mut stream = ActionStream::<1>::new();
+    assert_eq!(
+        stream.enqueue_next_tick(u64::MAX, jump(true)),
+        Err(ActionStreamError::TickOverflow)
+    );
+    assert!(stream.is_empty());
 }

@@ -44,6 +44,7 @@ const B03_VERTICAL_PASS_MARKER: &[u8] = b"B03_VERTICAL_PASS\n";
 const B03_WALK_PASS_MARKER: &[u8] = b"B03_WALK_PASS\n";
 const B03_INTERACTION_PASS_MARKER: &[u8] = b"B03_INTERACTION_PASS\n";
 const B03_PLAYER_INPUT_PASS_MARKER: &[u8] = b"B03_PLAYER_INPUT_PASS\n";
+const B03_WORLD_LOOP_PASS_MARKER: &[u8] = b"B03_WORLD_LOOP_PASS\n";
 const CORE_RECORD_MAGIC: &[u8; 8] = b"B01MET1\0";
 const B03_RECORD_MAGIC: &[u8; 8] = b"B03MET1\0";
 const D01_RANDOM_EXPECTED: u64 = 0x18f3_b04f_5852_141b;
@@ -101,6 +102,8 @@ fn run_diagnostic() -> PlatformResult<()> {
         )
         .map_err(core_action_error)?;
     let mut core_actions_processed = 0_u32;
+    let mut interaction_actions = ActionStream::<64>::new();
+    let mut interaction_actions_processed = 0_u32;
     let mut input = InputTracker::new(PspInput::initialize()?);
     let mut player =
         PlayerController::new(DVec3::new(6.5, 2.6200000047683716, 7.5)).map_err(player_error)?;
@@ -325,12 +328,21 @@ fn run_diagnostic() -> PlatformResult<()> {
                 );
             }
             let player_input = player_input_from_state(state);
+            enqueue_player_interaction_edges(
+                &mut interaction_actions,
+                state,
+                tick_clock.tick_index(),
+            )?;
 
             lifecycle_stage = b"clock";
             let now = clock.now_micros()?;
             let tick_progress = tick_clock.advance_to(now, 4).map_err(core_clock_error)?;
             core_actions_processed += drain_core_actions(&mut core_actions, tick_progress);
-            for _ in 0..tick_progress.executed_ticks {
+            for tick_offset in 0..tick_progress.executed_ticks {
+                let tick = tick_progress
+                    .first_tick
+                    .and_then(|first_tick| first_tick.checked_add(u64::from(tick_offset)))
+                    .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::Overflow, 0))?;
                 lifecycle_stage = b"vertical-sweep";
                 let query = player
                     .swept_movement_collision_bounds(player_input)
@@ -346,7 +358,37 @@ fn run_diagnostic() -> PlatformResult<()> {
                         &collision_shape_buffer[..shape_count],
                     )
                     .map_err(player_error)?;
+                interaction_actions_processed = interaction_actions_processed
+                    .checked_add(drain_player_interaction_actions(
+                        &mut interaction_actions,
+                        tick,
+                        &chunk_scene,
+                        &player,
+                    )?)
+                    .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::Overflow, 0))?;
             }
+
+            lifecycle_stage = b"player-world-render";
+            let player_view = player.view().map_err(player_error)?;
+            let player_camera = Camera::new(
+                62.0,
+                480.0 / 272.0,
+                0.1,
+                100.0,
+                player_view.eye,
+                player_view.target,
+                player_view.up,
+            )?;
+            let mesh_origin = chunk_scene.mesh().origin();
+            let scene_transform = Matrix4::translation(
+                (i64::from(mesh_origin.x) - i64::from(player_view.render_origin.x)) as f32,
+                (i64::from(mesh_origin.y) - i64::from(player_view.render_origin.y)) as f32,
+                (i64::from(mesh_origin.z) - i64::from(player_view.render_origin.z)) as f32,
+            )?;
+            renderer.begin_frame(&player_camera, rgba(38, 56, 78, 255))?;
+            renderer.draw_mesh(chunk_scene_mesh, &scene_transform)?;
+            frame_metrics = renderer.submit_frame()?;
+
             if now.saturating_sub(started) >= RUN_WINDOW_MICROS {
                 break;
             }
@@ -377,6 +419,12 @@ fn run_diagnostic() -> PlatformResult<()> {
             frame_metrics.frame_count(),
             frame_metrics.average_frame_micros(),
             frame_metrics.worst_frame_micros()
+        );
+        psp::dprintln!(
+            "B03_WORLD_LOOP_PASS ticks={} interaction_press_edges={} world_mesh={} player_camera=true",
+            tick_clock.tick_index(),
+            interaction_actions_processed,
+            chunk_scene_record.vertex_count,
         );
         if core_actions_processed != 1
             || tick_clock.tick_index() == 0
@@ -607,6 +655,7 @@ fn run_diagnostic() -> PlatformResult<()> {
         write_all(&mut storage, file, B03_WALK_PASS_MARKER)?;
         write_all(&mut storage, file, B03_INTERACTION_PASS_MARKER)?;
         write_all(&mut storage, file, B03_PLAYER_INPUT_PASS_MARKER)?;
+        write_all(&mut storage, file, B03_WORLD_LOOP_PASS_MARKER)?;
         write_all(&mut storage, file, B03_PLAYER_PASS_MARKER)?;
         write_all(&mut storage, file, D01_PASS_MARKER)?;
         write_all(&mut storage, file, PASS_MARKER)
@@ -701,6 +750,7 @@ fn player_error(error: PlayerError) -> PlatformError {
 fn core_action_error(error: ActionStreamError) -> PlatformError {
     let kind = match error {
         ActionStreamError::Full => ErrorKind::BudgetExceeded,
+        ActionStreamError::TickOverflow => ErrorKind::Overflow,
         ActionStreamError::InvalidTick
         | ActionStreamError::TickOrder
         | ActionStreamError::SequenceExhausted => ErrorKind::InvalidValue,
@@ -1219,6 +1269,81 @@ fn drain_core_actions(stream: &mut ActionStream<2>, progress: TickProgress) -> u
         }
     }
     count
+}
+
+fn enqueue_player_interaction_edges<const CAPACITY: usize>(
+    stream: &mut ActionStream<CAPACITY>,
+    state: InputState,
+    current_tick: u64,
+) -> PlatformResult<u32> {
+    let mut queued = 0_u32;
+    for (device_button, semantic_button) in [
+        (Buttons::L_TRIGGER, SemanticButton::Attack),
+        (Buttons::R_TRIGGER, SemanticButton::Use),
+    ] {
+        if state.pressed.contains(device_button) {
+            stream
+                .enqueue_next_tick(
+                    current_tick,
+                    InputAction::SetButton {
+                        button: semantic_button,
+                        pressed: true,
+                    },
+                )
+                .map_err(core_action_error)?;
+            queued = queued
+                .checked_add(1)
+                .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::Overflow, 0))?;
+        }
+    }
+    Ok(queued)
+}
+
+fn drain_player_interaction_actions(
+    stream: &mut ActionStream<64>,
+    tick: u64,
+    scene: &ChunkBackedDebugScene,
+    player: &PlayerController,
+) -> PlatformResult<u32> {
+    let mut processed = 0_u32;
+    while let Some(event) = stream.pop_due(tick) {
+        let interaction_input = match event.action {
+            InputAction::SetButton {
+                button: SemanticButton::Attack,
+                pressed: true,
+            } => PlayerInteractionInput {
+                attack_pressed: true,
+                use_pressed: false,
+            },
+            InputAction::SetButton {
+                button: SemanticButton::Use,
+                pressed: true,
+            } => PlayerInteractionInput {
+                attack_pressed: false,
+                use_pressed: true,
+            },
+            _ => continue,
+        };
+        match scene.player_interaction_tick(player, interaction_input, SURVIVAL_BLOCK_REACH) {
+            Ok(result) => psp::dprintln!(
+                "B03_LIVE_INPUT sequence={} tick={} intent={:?} target={:?}",
+                event.sequence,
+                event.tick,
+                result.action,
+                result.target.map(|hit| (hit.block, hit.face)),
+            ),
+            Err(error) => psp::dprintln!(
+                "B03_LIVE_INPUT_REJECTED sequence={} tick={} error={:?}",
+                event.sequence,
+                event.tick,
+                error,
+            ),
+        }
+        processed = processed
+            .checked_add(1)
+            .ok_or_else(|| PlatformError::new(Operation::Input, ErrorKind::Overflow, 0))?;
+    }
+    Ok(processed)
 }
 
 fn remove_if_present(storage: &mut PspStorage, path: &str) -> PlatformResult<()> {
