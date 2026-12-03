@@ -533,10 +533,10 @@ impl ControllerMapper {
                 mapped.jump_held = held.contains(Buttons::TRIANGLE) && !chord.suppress_jump;
                 mapped.jump_pressed = pressed.contains(Buttons::TRIANGLE) && !chord.suppress_jump;
                 mapped.sneak_held = held.contains(Buttons::SQUARE) && !chord.suppress_sneak;
-                mapped.attack_held = held.contains(Buttons::CROSS);
-                mapped.attack_pressed = pressed.contains(Buttons::CROSS);
-                mapped.use_held = held.contains(Buttons::CIRCLE);
-                mapped.use_pressed = pressed.contains(Buttons::CIRCLE);
+                mapped.attack_held = held.contains(Buttons::CIRCLE);
+                mapped.attack_pressed = pressed.contains(Buttons::CIRCLE);
+                mapped.use_held = held.contains(Buttons::CROSS);
+                mapped.use_pressed = pressed.contains(Buttons::CROSS);
                 mapped.inventory_toggle = chord.inventory_toggle;
                 mapped.drop_one = chord.drop_one;
                 mapped.drop_stack = chord.drop_stack;

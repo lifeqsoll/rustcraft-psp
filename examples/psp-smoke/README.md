@@ -36,8 +36,8 @@ uses chunk storage; the fixture is not a Minecraft world generator or a
 playable world.
 
 The default first-person diagnostic maps the analog nub to movement, L/R to
-horizontal look, D-pad Up/Down to vertical look, Cross/Circle to block actions,
-and Triangle to jump. It does not implement the L/R chord actions. The separate
+horizontal look, D-pad Up/Down to vertical look, Cross to use/place, Circle to
+attack/mine, and Triangle to jump. The separate
 `interactive` profile adds the complete owner-approved button layout, including
 hotbar selection, pause/quick actions, trigger chords, and provisional
 double-forward sprint-request recognition; the sprint request is logged because

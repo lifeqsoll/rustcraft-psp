@@ -323,7 +323,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     );
     log.line(
         storage,
-        "controls,nub=move,L_R=horizontal_look,dpad_up_down=vertical_look,dpad_left_right=hotbar,cross=attack,circle=use,square=sneak,triangle=jump,L_R_chord=inventory_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
+        "controls,nub=move,L_R=horizontal_look,dpad_up_down=vertical_look,dpad_left_right=hotbar,cross=use_place,circle=attack_mine,square=sneak,triangle=jump,L_R_chord=inventory_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
     );
 
     let mut initial_diagnostics = PspDiagnostics::new(&heap);

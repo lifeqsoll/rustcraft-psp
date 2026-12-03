@@ -18,8 +18,8 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | L trigger / R trigger | Turn camera left / right; rotation begins after the short chord-recognition window |
 | D-pad Up / Down | Look up / down |
 | D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine slots; the diagnostics line shows the selected slot |
-| Cross | Attack the selected synthetic stone block (one action per press in this test build) |
-| Circle | Use/place a synthetic stone block on the selected face |
+| Cross | Use/place a synthetic stone block on the selected face (gameplay right-click) |
+| Circle | Attack the selected synthetic stone block (gameplay left-click; one action per press in this test build) |
 | Square | Sneak input; sneak movement physics are not implemented in this test build |
 | Triangle | Jump |
 | Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
@@ -36,6 +36,8 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a single trigger held longer than that turns the camera, while a recognized L+R chord suppresses camera rotation for the chord cycle.
 
 Block edits exist only for this run and are not saved. Attack/place use press events; this is a hardware exercise, not survival mining or an inventory system.
+
+The gameplay-only Cross/Circle swap does not change interface controls: Cross remains confirm/pick up in menus and inventory, while Circle remains back/cancel. This build does not yet include an inventory or container screen.
 
 Short jump, attack, and use presses are retained in order until the next 20 TPS simulation step, even when the controller press and release arrive between ticks. Opening a menu or resuming after PSP sleep discards pending gameplay input so a held menu button cannot trigger a later world action.
 

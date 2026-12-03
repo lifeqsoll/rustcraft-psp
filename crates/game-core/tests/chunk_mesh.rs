@@ -124,6 +124,110 @@ fn chunk_mesh_rejects_unready_chunks_and_empty_sections_are_empty() {
 }
 
 #[test]
+fn chunk_mesh_uses_the_legacy_stone_slab_metadata_for_vertical_shape() {
+    for (metadata, expected_min, expected_max) in [(0, 0.0, 0.5), (8, 0.5, 1.0)] {
+        let mut chunks = store(1, 1, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks
+            .set_block(
+                BlockPos::new(1, 1, 1),
+                BlockState::from_raw(44 | (metadata << 12)),
+            )
+            .unwrap();
+        make_ready(&mut chunks, handle);
+
+        let mesh = ChunkMesh::build(&chunks, handle, 0, 72).unwrap();
+        let min_y = mesh
+            .vertices()
+            .iter()
+            .map(|vertex| vertex.position[1])
+            .fold(f32::INFINITY, f32::min);
+        let max_y = mesh
+            .vertices()
+            .iter()
+            .map(|vertex| vertex.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(min_y, 1.0 + expected_min);
+        assert_eq!(max_y, 1.0 + expected_max);
+        assert_eq!(mesh.vertices().len(), 36);
+    }
+}
+
+#[test]
+fn chunk_mesh_treats_the_legacy_double_stone_slab_as_a_full_cube() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(43 | (7 << 12)))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+    assert_eq!(mesh.vertices().len(), 36);
+    assert!(mesh.vertices().iter().all(|vertex| {
+        (1.0..=2.0).contains(&vertex.position[0])
+            && (1.0..=2.0).contains(&vertex.position[1])
+            && (1.0..=2.0).contains(&vertex.position[2])
+    }));
+}
+
+#[test]
+fn chunk_mesh_culls_only_the_slab_covered_half_of_a_full_block_face() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(44))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(2, 1, 1), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 96).unwrap();
+    let mut lower_shared_quads = 0;
+    let mut upper_shared_quads = 0;
+    for quad in mesh.vertices().chunks_exact(6) {
+        if quad.iter().any(|vertex| vertex.position[0] != 2.0) {
+            continue;
+        }
+        let min_y = quad
+            .iter()
+            .map(|vertex| vertex.position[1])
+            .fold(f32::INFINITY, f32::min);
+        let max_y = quad
+            .iter()
+            .map(|vertex| vertex.position[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        if min_y == 1.0 && max_y == 1.5 {
+            lower_shared_quads += 1;
+        }
+        if min_y == 1.5 && max_y == 2.0 {
+            upper_shared_quads += 1;
+        }
+    }
+    assert_eq!(lower_shared_quads, 0);
+    assert_eq!(upper_shared_quads, 1);
+    assert_eq!(mesh.vertices().len(), 66);
+}
+
+#[test]
+fn chunk_mesh_rejects_block_states_without_a_verified_shape() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(2))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    assert_eq!(
+        ChunkMesh::build(&chunks, handle, 0, 128),
+        Err(ChunkMeshError::UnsupportedBlockState(BlockState::from_raw(
+            2
+        )))
+    );
+}
+
+#[test]
 fn chunk_mesh_culls_shared_faces_and_tracks_block_revision() {
     let mut chunks = store(1, 1, 8192);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
@@ -140,7 +244,7 @@ fn chunk_mesh_culls_shared_faces_and_tracks_block_revision() {
     assert_eq!(mesh.source_revision(), 2);
     assert!(!mesh.is_stale(&chunks));
     chunks
-        .set_block(BlockPos::new(1, 1, 0), BlockState::from_raw(2))
+        .set_block(BlockPos::new(1, 1, 0), BlockState::from_raw(0))
         .unwrap();
     assert!(mesh.is_stale(&chunks));
 }

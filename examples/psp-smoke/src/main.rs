@@ -1217,7 +1217,7 @@ fn verify_player_interaction_path(scene: &ChunkBackedDebugScene) -> PlatformResu
         ));
     }
     psp::dprintln!(
-        "B03_PLAYER_INPUT_PASS eye=({:.2},{:.2},{:.2}) target=({},{},{}) face={:?} survival_reach={:.1} jump_triangle=true attack_cross=true use_circle=true edits=delegated",
+        "B03_PLAYER_INPUT_PASS eye=({:.2},{:.2},{:.2}) target=({},{},{}) face={:?} survival_reach={:.1} jump_triangle=true attack_circle=true use_cross=true edits=delegated",
         player.position().x,
         player.position().y,
         player.position().z,
@@ -1287,8 +1287,8 @@ fn enqueue_player_interaction_edges<const CAPACITY: usize>(
 ) -> PlatformResult<u32> {
     let mut queued = 0_u32;
     for (device_button, semantic_button) in [
-        (Buttons::CROSS, SemanticButton::Attack),
-        (Buttons::CIRCLE, SemanticButton::Use),
+        (Buttons::CROSS, SemanticButton::Use),
+        (Buttons::CIRCLE, SemanticButton::Attack),
     ] {
         if state.pressed.contains(device_button) {
             stream

@@ -29,8 +29,18 @@ fn release(
 }
 
 #[test]
-fn owner_gameplay_layout_maps_buttons_to_the_requested_semantic_actions() {
+fn owner_gameplay_layout_maps_cross_to_use_and_circle_to_attack() {
     let mut mapper = ControllerMapper::default();
+    let cross = press(&mut mapper, Buttons::CROSS, 0);
+    assert!(cross.use_held && cross.use_pressed);
+    assert!(!cross.attack_held && !cross.attack_pressed);
+
+    release(&mut mapper, 1);
+    let circle = press(&mut mapper, Buttons::CIRCLE, 2);
+    assert!(circle.attack_held && circle.attack_pressed);
+    assert!(!circle.use_held && !circle.use_pressed);
+
+    release(&mut mapper, 3);
     let mapped = mapper.update(
         sample(
             Buttons::CROSS | Buttons::CIRCLE | Buttons::TRIANGLE | Buttons::SQUARE,
@@ -38,7 +48,7 @@ fn owner_gameplay_layout_maps_buttons_to_the_requested_semantic_actions() {
             128,
             128,
         ),
-        0,
+        4,
     );
     assert!(mapped.attack_held && mapped.attack_pressed);
     assert!(mapped.use_held && mapped.use_pressed);
@@ -47,6 +57,42 @@ fn owner_gameplay_layout_maps_buttons_to_the_requested_semantic_actions() {
     assert_eq!(mapped.look_yaw_per_tick, 0);
     assert_eq!(mapped.move_forward, 0);
     assert_eq!(mapped.move_strafe, 0);
+}
+
+#[test]
+fn cross_circle_gameplay_swap_does_not_change_inventory_or_menu_controls() {
+    for context in [InputContext::PlayerInventory, InputContext::Container] {
+        let mut mapper = ControllerMapper::default();
+        mapper.switch_context(context, Buttons::NONE);
+
+        let cross = press(&mut mapper, Buttons::CROSS, 0);
+        assert!(cross.inventory_pick_one && cross.menu_confirm);
+        assert!(!cross.attack_pressed && !cross.use_pressed);
+        release(&mut mapper, 1);
+
+        let circle = press(&mut mapper, Buttons::CIRCLE, 2);
+        assert!(circle.menu_back);
+        assert!(!circle.menu_confirm && !circle.attack_pressed && !circle.use_pressed);
+    }
+
+    for context in [
+        InputContext::QuickActions,
+        InputContext::PauseMenu,
+        InputContext::TextInput,
+        InputContext::MainMenu,
+    ] {
+        let mut mapper = ControllerMapper::default();
+        mapper.switch_context(context, Buttons::NONE);
+
+        let cross = press(&mut mapper, Buttons::CROSS, 0);
+        assert!(cross.menu_confirm);
+        assert!(!cross.menu_back && !cross.attack_pressed && !cross.use_pressed);
+        release(&mut mapper, 1);
+
+        let circle = press(&mut mapper, Buttons::CIRCLE, 2);
+        assert!(circle.menu_back);
+        assert!(!circle.menu_confirm && !circle.attack_pressed && !circle.use_pressed);
+    }
 }
 
 #[test]
