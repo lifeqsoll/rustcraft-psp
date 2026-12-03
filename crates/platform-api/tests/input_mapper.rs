@@ -79,6 +79,81 @@ fn analog_is_the_only_gameplay_movement_source_and_has_a_radial_deadzone() {
 }
 
 #[test]
+fn double_forward_gesture_requests_sprint_only_after_release_and_second_push() {
+    let mut mapper = ControllerMapper::default();
+    let first = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 0);
+    assert!(!first.sprint_requested);
+    let held = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 100_000);
+    assert!(!held.sprint_requested);
+    let returned = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 110_000);
+    assert!(!returned.sprint_requested);
+    let second = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 300_000);
+    assert!(second.sprint_requested);
+    let continuous = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 310_000);
+    assert!(!continuous.sprint_requested);
+}
+
+#[test]
+fn sprint_gesture_requires_a_return_and_restarts_after_an_expired_window() {
+    let mut mapper = ControllerMapper::default();
+    assert!(
+        !mapper
+            .update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 0)
+            .sprint_requested
+    );
+    mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 1);
+    assert!(
+        !mapper
+            .update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 350_001)
+            .sprint_requested
+    );
+    mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 350_002);
+    assert!(
+        mapper
+            .update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 400_000)
+            .sprint_requested
+    );
+}
+
+#[test]
+fn sprint_gesture_hysteresis_blocks_noise_and_a_trigger_chord_resets_it() {
+    let mut mapper = ControllerMapper::default();
+    assert!(
+        !mapper
+            .update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 0)
+            .sprint_requested
+    );
+    let between_thresholds = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 66), 100_000);
+    assert!(!between_thresholds.sprint_requested);
+    let still_forward = mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 150_000);
+    assert!(!still_forward.sprint_requested);
+    mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 160_000);
+
+    let left_right = Buttons::L_TRIGGER | Buttons::R_TRIGGER;
+    mapper.update(sample(left_right, left_right, 128, 0), 170_000);
+    mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 180_000);
+    assert!(
+        !mapper
+            .update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 200_000)
+            .sprint_requested
+    );
+}
+
+#[test]
+fn switching_context_clears_an_incomplete_sprint_gesture() {
+    let mut mapper = ControllerMapper::default();
+    mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 0);
+    mapper.update(sample(Buttons::NONE, Buttons::NONE, 128, 128), 1);
+    mapper.switch_context(InputContext::PauseMenu, Buttons::NONE);
+    mapper.switch_context(InputContext::Gameplay, Buttons::NONE);
+    assert!(
+        !mapper
+            .update(sample(Buttons::NONE, Buttons::NONE, 128, 0), 2)
+            .sprint_requested
+    );
+}
+
+#[test]
 fn camera_horizontal_and_vertical_inputs_apply_together_at_fixed_tick_rates() {
     let mut mapper = ControllerMapper::default();
     let left = Buttons::L_TRIGGER | Buttons::UP;
@@ -204,6 +279,27 @@ fn r_then_l_chord_and_same_sample_chord_use_the_same_window_rule() {
     press(&mut simultaneous, all, 0);
     let done = release(&mut simultaneous, 1);
     assert!(done.inventory_toggle);
+}
+
+#[test]
+fn third_drop_button_can_arrive_in_the_same_sample_as_both_triggers() {
+    let mut mapper = ControllerMapper::default();
+    let one = press(
+        &mut mapper,
+        Buttons::L_TRIGGER | Buttons::R_TRIGGER | Buttons::TRIANGLE,
+        0,
+    );
+    assert!(one.drop_one);
+    assert!(!one.jump_held);
+    assert!(!one.inventory_toggle);
+
+    let stack = press(
+        &mut ControllerMapper::default(),
+        Buttons::L_TRIGGER | Buttons::R_TRIGGER | Buttons::SQUARE,
+        0,
+    );
+    assert!(stack.drop_stack);
+    assert!(!stack.sneak_held);
 }
 
 #[test]
@@ -414,6 +510,14 @@ fn controller_settings_reject_unsafe_values() {
 
     let mut settings = ControllerSettings::DEFAULT;
     settings.trigger_chord_window_micros = 1;
+    assert!(ControllerMapper::new(settings).is_err());
+
+    let mut settings = ControllerSettings::DEFAULT;
+    settings.forward_release_threshold = settings.forward_activation_threshold;
+    assert!(ControllerMapper::new(settings).is_err());
+
+    let mut settings = ControllerSettings::DEFAULT;
+    settings.sprint_gesture_window_micros = u64::MAX;
     assert!(ControllerMapper::new(settings).is_err());
 }
 

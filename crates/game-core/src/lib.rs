@@ -180,6 +180,8 @@ pub enum SemanticButton {
 /// An input action after keyboard/controller mapping and before game rules.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputAction {
+    /// One-tick sprint intent from a platform gesture.
+    SprintRequest,
     SetButton {
         button: SemanticButton,
         pressed: bool,
@@ -348,6 +350,7 @@ pub struct TickButtonInput<const EDGE_CAPACITY: usize> {
     sneak_held: bool,
     attack_held: bool,
     use_held: bool,
+    sprint_requested: bool,
     interaction_edges: [Option<PlayerActionEdge>; EDGE_CAPACITY],
     interaction_edge_count: usize,
 }
@@ -366,6 +369,7 @@ impl<const EDGE_CAPACITY: usize> TickButtonInput<EDGE_CAPACITY> {
             sneak_held: false,
             attack_held: false,
             use_held: false,
+            sprint_requested: false,
             interaction_edges: [None; EDGE_CAPACITY],
             interaction_edge_count: 0,
         }
@@ -374,6 +378,7 @@ impl<const EDGE_CAPACITY: usize> TickButtonInput<EDGE_CAPACITY> {
     /// Begins a tick, clearing only one-shot edges and preserving held buttons.
     pub fn begin_tick(&mut self) {
         self.jump_pressed = false;
+        self.sprint_requested = false;
         self.interaction_edges = [None; EDGE_CAPACITY];
         self.interaction_edge_count = 0;
     }
@@ -382,8 +387,15 @@ impl<const EDGE_CAPACITY: usize> TickButtonInput<EDGE_CAPACITY> {
     /// ignored as duplicate state assignments; a full edge buffer leaves the
     /// corresponding button state unchanged.
     pub fn apply(&mut self, action: InputAction) -> Result<(), TickButtonInputError> {
-        let InputAction::SetButton { button, pressed } = action else {
-            return Ok(());
+        let (button, pressed) = match action {
+            InputAction::SprintRequest => {
+                self.sprint_requested = true;
+                return Ok(());
+            }
+            InputAction::SetButton { button, pressed } => (button, pressed),
+            InputAction::SetMoveAxes { .. }
+            | InputAction::LookDelta { .. }
+            | InputAction::SelectHotbar { .. } => return Ok(()),
         };
 
         match button {
@@ -430,6 +442,7 @@ impl<const EDGE_CAPACITY: usize> TickButtonInput<EDGE_CAPACITY> {
         self.sneak_held = false;
         self.attack_held = false;
         self.use_held = false;
+        self.sprint_requested = false;
         self.interaction_edges = [None; EDGE_CAPACITY];
         self.interaction_edge_count = 0;
     }
@@ -452,6 +465,10 @@ impl<const EDGE_CAPACITY: usize> TickButtonInput<EDGE_CAPACITY> {
 
     pub const fn use_held(&self) -> bool {
         self.use_held
+    }
+
+    pub const fn sprint_requested(&self) -> bool {
+        self.sprint_requested
     }
 
     pub const fn interaction_edge_count(&self) -> usize {

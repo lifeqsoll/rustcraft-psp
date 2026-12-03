@@ -22,6 +22,7 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Circle | Use/place a synthetic stone block on the selected face |
 | Square | Sneak input; sneak movement physics are not implemented in this test build |
 | Triangle | Jump |
+| Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
 | L + R | Request inventory open/close; no inventory is available in this test build |
 | L + R + Triangle | Request dropping one item; no item stack is available in this test build |
 | L + R + Square | Request dropping a stack; no item stack is available in this test build |
@@ -69,7 +70,7 @@ Please record what actually happens; emulator results do not count as PSP result
 
 ## Known limits and issue reports
 
-Only the four preloaded synthetic chunks are present. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. Sneak physics, sprint, terrain generation/streaming, persistence, vanilla block shapes and materials, lighting, fluids, stairs/slabs collision, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
+Only the four preloaded synthetic chunks are present. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Sneak physics, sprint acceleration/cancellation, terrain generation/streaming, persistence, vanilla block shapes and materials, lighting, fluids, stairs/slabs collision, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
 
 If it crashes or the picture is corrupt, report the PSP-3000 firmware, the step immediately before the problem, the button/input used, whether it reproduces, and whether the issue happened at a chunk boundary. Include the CSV if it was written and the EBOOT hash. Do not overwrite or delete any Minecraft save data; this test creates no Minecraft world saves.
 

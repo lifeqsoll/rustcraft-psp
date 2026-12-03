@@ -181,6 +181,21 @@ fn resetting_after_a_context_switch_clears_edges_and_prevents_stuck_buttons() {
     assert_eq!(input.interaction_edge_count(), 0);
 }
 
+#[test]
+fn sprint_request_survives_the_action_queue_until_its_tick_then_resets() {
+    let mut stream = ActionStream::<2>::new();
+    let mut input = TickButtonInput::<2>::new();
+    stream
+        .enqueue_next_tick(0, InputAction::SprintRequest)
+        .unwrap();
+    input.begin_tick();
+    input.apply(stream.pop_due(1).unwrap().action).unwrap();
+    assert!(input.sprint_requested());
+
+    input.begin_tick();
+    assert!(!input.sprint_requested());
+}
+
 fn button(button: SemanticButton, pressed: bool) -> InputAction {
     InputAction::SetButton { button, pressed }
 }

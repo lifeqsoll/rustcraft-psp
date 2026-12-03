@@ -32,6 +32,12 @@ pub struct ControllerSettings {
     pub horizontal_camera_units_per_tick: i16,
     pub vertical_camera_units_per_tick: i16,
     pub invert_vertical_look: bool,
+    /// Normalized forward-input level that begins a sprint gesture, 1..=127.
+    pub forward_activation_threshold: u8,
+    /// Normalized forward-input level at which the stick is considered released.
+    pub forward_release_threshold: u8,
+    /// Provisional gesture interval; historical 1.5.2 timing still needs oracle evidence.
+    pub sprint_gesture_window_micros: u64,
     pub trigger_chord_window_micros: u64,
 }
 
@@ -42,6 +48,9 @@ impl ControllerSettings {
         horizontal_camera_units_per_tick: 128,
         vertical_camera_units_per_tick: 128,
         invert_vertical_look: false,
+        forward_activation_threshold: 96,
+        forward_release_threshold: 48,
+        sprint_gesture_window_micros: 350_000,
         trigger_chord_window_micros: DEFAULT_TRIGGER_CHORD_WINDOW_MICROS,
     };
 
@@ -58,6 +67,15 @@ impl ControllerSettings {
             || self.vertical_camera_units_per_tick.unsigned_abs() > 8192
         {
             return Err(ControllerSettingsError::CameraSpeedOutOfRange);
+        }
+        if self.forward_activation_threshold == 0
+            || self.forward_activation_threshold > 127
+            || self.forward_release_threshold >= self.forward_activation_threshold
+        {
+            return Err(ControllerSettingsError::ForwardThresholdOutOfRange);
+        }
+        if !(50_000..=2_000_000).contains(&self.sprint_gesture_window_micros) {
+            return Err(ControllerSettingsError::SprintWindowOutOfRange);
         }
         if !(20_000..=250_000).contains(&self.trigger_chord_window_micros) {
             return Err(ControllerSettingsError::ChordWindowOutOfRange);
@@ -77,6 +95,8 @@ pub enum ControllerSettingsError {
     DeadzoneOutOfRange,
     SensitivityOutOfRange,
     CameraSpeedOutOfRange,
+    ForwardThresholdOutOfRange,
+    SprintWindowOutOfRange,
     ChordWindowOutOfRange,
 }
 
@@ -88,6 +108,7 @@ pub struct MappedControls {
     pub move_strafe: i8,
     pub look_yaw_per_tick: i16,
     pub look_pitch_per_tick: i16,
+    pub sprint_requested: bool,
     pub jump_held: bool,
     pub jump_pressed: bool,
     pub sneak_held: bool,
@@ -144,6 +165,45 @@ struct TriggerChordRecognizer {
     right_started_at: Option<u64>,
     left_single_emitted: bool,
     right_single_emitted: bool,
+}
+
+#[derive(Default)]
+struct ForwardGestureDetector {
+    forward_active: bool,
+    first_tap_at: Option<u64>,
+}
+
+impl ForwardGestureDetector {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn update(&mut self, now_micros: u64, forward: i8, settings: ControllerSettings) -> bool {
+        if self.forward_active {
+            if forward <= settings.forward_release_threshold as i8 {
+                self.forward_active = false;
+            }
+            return false;
+        }
+        if forward < settings.forward_activation_threshold as i8 {
+            return false;
+        }
+
+        self.forward_active = true;
+        match self.first_tap_at {
+            Some(first_tap)
+                if now_micros.saturating_sub(first_tap)
+                    <= settings.sprint_gesture_window_micros =>
+            {
+                self.first_tap_at = None;
+                true
+            }
+            _ => {
+                self.first_tap_at = Some(now_micros);
+                false
+            }
+        }
+    }
 }
 
 impl TriggerChordRecognizer {
@@ -359,6 +419,7 @@ pub struct ControllerMapper {
     blocked_until_release: Buttons,
     hotbar_slot: u8,
     chords: TriggerChordRecognizer,
+    forward_gesture: ForwardGestureDetector,
     analog_locked_until_center: bool,
 }
 
@@ -370,6 +431,7 @@ impl ControllerMapper {
             blocked_until_release: Buttons::NONE,
             hotbar_slot: 0,
             chords: TriggerChordRecognizer::new(),
+            forward_gesture: ForwardGestureDetector::default(),
             analog_locked_until_center: false,
         })
     }
@@ -388,6 +450,7 @@ impl ControllerMapper {
         self.context = context;
         self.blocked_until_release = currently_held;
         self.chords.reset();
+        self.forward_gesture.reset();
     }
 
     /// Discards chord/gesture state after suspend and waits for digital
@@ -395,6 +458,7 @@ impl ControllerMapper {
     pub fn reset_after_suspend(&mut self) {
         self.blocked_until_release = Buttons::ALL;
         self.chords.reset();
+        self.forward_gesture.reset();
         self.analog_locked_until_center = true;
     }
 
@@ -442,6 +506,18 @@ impl ControllerMapper {
                 }
 
                 let chord = self.chords.update(now_micros, held, pressed, self.settings);
+                mapped.sprint_requested = if (held.contains(Buttons::L_TRIGGER)
+                    && held.contains(Buttons::R_TRIGGER))
+                    || chord.inventory_toggle
+                    || chord.drop_one
+                    || chord.drop_stack
+                {
+                    self.forward_gesture.reset();
+                    false
+                } else {
+                    self.forward_gesture
+                        .update(now_micros, forward, self.settings)
+                };
                 let yaw_direction = i16::from(chord.rotate_left) - i16::from(chord.rotate_right);
                 let pitch_direction = if self.settings.invert_vertical_look {
                     i16::from(held.contains(Buttons::UP)) - i16::from(held.contains(Buttons::DOWN))

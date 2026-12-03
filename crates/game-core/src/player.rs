@@ -39,6 +39,8 @@ pub struct PlayerInput {
     pub strafe: i8,
     /// Jump held for this simulation tick. Only launches while grounded.
     pub jump: bool,
+    /// One-tick sprint intent; movement physics does not yet apply sprint rules.
+    pub sprint_requested: bool,
     /// Positive values turn left.
     pub yaw_delta: i16,
     /// Positive values look down.
@@ -51,6 +53,7 @@ impl PlayerInput {
             forward,
             strafe,
             jump: false,
+            sprint_requested: false,
             yaw_delta,
             pitch_delta,
         }
@@ -58,6 +61,11 @@ impl PlayerInput {
 
     pub const fn with_jump(mut self, jump: bool) -> Self {
         self.jump = jump;
+        self
+    }
+
+    pub const fn with_sprint_request(mut self, sprint_requested: bool) -> Self {
+        self.sprint_requested = sprint_requested;
         self
     }
 }

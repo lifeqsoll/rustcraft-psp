@@ -485,6 +485,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     mapped.attack_held,
                     mapped.use_held,
                 ],
+                mapped.sprint_requested,
                 tick_clock.tick_index(),
             )?;
         }
@@ -522,7 +523,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
         }
-
         let tick_progress = if pause_open || quick_actions_open {
             tick_clock.resync_after_suspend(now);
             rustcraft_core::TickProgress {
@@ -556,7 +556,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 mapped.look_yaw_per_tick,
                 mapped.look_pitch_per_tick,
             )
-            .with_jump(button_state.jump_requested());
+            .with_jump(button_state.jump_requested())
+            .with_sprint_request(button_state.sprint_requested());
+            if player_input.sprint_requested {
+                log.line(
+                    storage,
+                    format_args!(
+                        "input_action,tick={tick},action=sprint_request,applied=false,reason=sprint_physics_not_implemented"
+                    ),
+                );
+            }
 
             let query = player
                 .swept_movement_collision_bounds(player_input)
@@ -1529,13 +1538,15 @@ fn enqueue_gameplay_button_changes<const CAPACITY: usize>(
     stream: &mut ActionStream<CAPACITY>,
     previous: &mut [bool; 4],
     current: [bool; 4],
+    sprint_requested: bool,
     current_tick: u64,
 ) -> PlatformResult<()> {
     let changes = previous
         .iter()
         .zip(current)
         .filter(|(before, after)| **before != *after)
-        .count();
+        .count()
+        + usize::from(sprint_requested);
     if changes > stream.capacity().saturating_sub(stream.len()) {
         return Err(core_action_error(ActionStreamError::Full));
     }
@@ -1561,6 +1572,11 @@ fn enqueue_gameplay_button_changes<const CAPACITY: usize>(
             )
             .map_err(core_action_error)?;
         *before = after;
+    }
+    if sprint_requested {
+        stream
+            .enqueue_next_tick(current_tick, InputAction::SprintRequest)
+            .map_err(core_action_error)?;
     }
     Ok(())
 }

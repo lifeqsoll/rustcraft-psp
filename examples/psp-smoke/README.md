@@ -35,12 +35,18 @@ written after the frame is submitted. This proves the current renderer path
 uses chunk storage; the fixture is not a Minecraft world generator or a
 playable world.
 
-The current first-person diagnostic maps the analog nub and D-pad to horizontal
-movement and the face buttons to yaw/pitch. `TickClock` controls when movement
-steps occur. PPSSPP's virtual D-pad input produced a saved player position
-after a 200-tick run. This controller currently uses a diagnostic step rate and
-does not implement gravity, collisions, jumping, sprinting, sneaking, or
-historical 1.5.2 physics; those requirements remain open.
+The default first-person diagnostic maps the analog nub to movement, L/R to
+horizontal look, D-pad Up/Down to vertical look, Cross/Circle to block actions,
+and Triangle to jump. It does not implement the L/R chord actions. The separate
+`interactive` profile adds the complete owner-approved button layout, including
+hotbar selection, pause/quick actions, trigger chords, and provisional
+double-forward sprint-request recognition; the sprint request is logged because
+sprint physics and oracle-verified timing are still incomplete. See
+[`docs/hardware/interactive-test-build.md`](../../docs/hardware/interactive-test-build.md).
+`TickClock` controls when movement steps occur. The fixed-tick action queue
+retains short jump and block-action presses until the next simulation step.
+Sneak physics, sprint gesture/physics, historical 1.5.2 movement beyond the
+verified trajectories, and the complete inventory/menu systems remain open.
 
 `xtask package-psp` adds the required `MEMSIZE=1` metadata after `cargo psp`
 builds the PRX; see [`docs/toolchain.md`](../../docs/toolchain.md).

@@ -228,6 +228,7 @@ fn parse_button(value: &str) -> Result<SemanticButton, String> {
 
 fn describe_action(action: InputAction) -> String {
     match action {
+        InputAction::SprintRequest => "sprint request".to_owned(),
         InputAction::SetButton { button, pressed } => {
             format!("button={button:?} pressed={pressed}")
         }
