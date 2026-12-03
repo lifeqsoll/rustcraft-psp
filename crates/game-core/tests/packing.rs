@@ -67,6 +67,18 @@ fn palette_round_trips_every_section_index_and_reports_compact_width() {
 }
 
 #[test]
+fn compact_palette_memory_reports_retained_capacity_after_deduplication() {
+    let states: Vec<_> = (0..4096)
+        .map(|index| BlockState::from_raw((index % 17) as u16))
+        .collect();
+    let palette = PackedPalette::from_states(&states).unwrap();
+
+    assert_eq!(palette.palette_len(), 17);
+    assert!(palette.memory_bytes() < 4096 * core::mem::size_of::<BlockState>());
+    assert!(palette.memory_bytes() >= palette.palette_len() * 2 + palette.packed_bytes());
+}
+
+#[test]
 fn palette_uses_one_bit_for_uniform_or_two_state_sections_and_checks_indices() {
     let a = BlockState::from_raw(0);
     let b = BlockState::from_raw(1);

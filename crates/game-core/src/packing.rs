@@ -57,6 +57,11 @@ impl PackedBits {
         self.bytes.len()
     }
 
+    /// Retained byte-vector capacity used by this packed array.
+    pub const fn memory_bytes(&self) -> usize {
+        self.bytes.capacity()
+    }
+
     pub fn get(&self, index: usize) -> Result<u16, PackedBitsError> {
         let bit_offset = self.bit_offset(index)?;
         let mut value = 0_u16;
@@ -140,6 +145,14 @@ impl PackedPalette {
         if palette.len() > usize::from(u16::MAX) + 1 {
             return Err(PaletteError::TooManyStates);
         }
+        if palette.len() < states.len() {
+            let mut compact_palette = Vec::new();
+            compact_palette
+                .try_reserve_exact(palette.len())
+                .map_err(|_| PaletteError::AllocationFailed)?;
+            compact_palette.extend_from_slice(&palette);
+            palette = compact_palette;
+        }
 
         let palette_max_index = palette.len() - 1;
         let bits_per_entry = if palette_max_index == 0 {
@@ -175,6 +188,12 @@ impl PackedPalette {
 
     pub const fn packed_bytes(&self) -> usize {
         self.indices.packed_bytes()
+    }
+
+    /// Retained palette and packed-index capacity, excluding struct metadata.
+    pub const fn memory_bytes(&self) -> usize {
+        self.palette.capacity() * core::mem::size_of::<crate::blocks::BlockState>()
+            + self.indices.memory_bytes()
     }
 
     pub fn get(&self, index: usize) -> Result<crate::blocks::BlockState, PaletteError> {
