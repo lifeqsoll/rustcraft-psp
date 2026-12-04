@@ -9,6 +9,10 @@ This native Rust PSP EBOOT is built with the `generated-world` profile. It opens
 3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/` and copy all four files there with the same names. The generated profile keeps its worlds in `CREATIVE/` and `CREATIVE_02/` through `CREATIVE_08/`. The imported `WORLD/` folder remains separate and read-only.
 4. On the PSP, open **Game → Memory Stick** and launch the EBOOT. All four extracted assets must be present with their expected sizes.
 
+## Startup diagnostics
+
+The EBOOT appends and flushes `startup,stage=...` checkpoints to `ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV`, from `run_enter` through `interactive_ready`. If startup stops, the last checkpoint narrows down the stage. After the game exits, reconnect the PSP in USB mode and copy `DIAG.CSV` to the PC before launching again. The file is append-only and capped at 256 KiB; archive or clear it before a new capture when it approaches that size. USB mass-storage mode does not stream the running game's log live. The PSPLink host tools are not installed in this workspace.
+
 ## Controls
 
 | Input | Action |
