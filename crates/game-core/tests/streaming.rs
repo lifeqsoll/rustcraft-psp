@@ -84,6 +84,50 @@ fn one_chunk_step_reuses_six_and_loads_and_evicts_three() {
 }
 
 #[test]
+fn radius_two_window_one_axis_shift_loads_and_evicts_five_chunks() {
+    let window = ChunkWindow::new(2).unwrap();
+    let start = ChunkPos::new(0, 0);
+    let target = ChunkPos::new(1, 0);
+    let mut current = Vec::new();
+    for z in -2..=2 {
+        for x in -2..=2 {
+            current.push(ChunkPos::new(x, z));
+        }
+    }
+    let mut loads = [ChunkPos::new(99, 99); 5];
+    let mut evictions = [ChunkPos::new(88, 88); 5];
+
+    let delta = window
+        .plan(target, &current, &mut loads, &mut evictions)
+        .unwrap();
+
+    assert_eq!(delta.desired_count, 25);
+    assert_eq!(delta.load_count, 5);
+    assert_eq!(delta.evict_count, 5);
+    assert_eq!(
+        loads,
+        core::array::from_fn(|index| { ChunkPos::new(3, index as i32 - 2) })
+    );
+    assert_eq!(
+        evictions,
+        core::array::from_fn(|index| { ChunkPos::new(-2, index as i32 - 2) })
+    );
+
+    let mut transition = StreamingTransition::new(start);
+    transition.begin(target);
+    assert_eq!(
+        transition
+            .plan_step(window, &current, &mut loads, &mut evictions, 10)
+            .unwrap(),
+        StreamingStep::LoadChunk {
+            center: target,
+            position: ChunkPos::new(3, -2),
+            evict_count: 5,
+        }
+    );
+}
+
+#[test]
 fn diagonal_player_travel_stages_one_chunk_edge_at_a_time() {
     let active = ChunkPos::new(-24, -21);
     let requested = ChunkPos::new(-23, -20);

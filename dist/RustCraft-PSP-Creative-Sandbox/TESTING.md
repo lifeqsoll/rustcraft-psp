@@ -1,6 +1,6 @@
 # Creative Sandbox prototype
 
-This native Rust PSP EBOOT is built with the `generated-world` profile. It opens an on-device selector for eight isolated world slots before loading the 3×3 generated window. Existing slots keep their saved seed and player state. An empty slot opens a seed editor, initially set to `3`, and creates a world only after a second Cross confirmation. It enables the currently verified Creative flight slice. It is a partial playable build, not complete Minecraft gameplay.
+This native Rust PSP EBOOT is built with the `generated-world` profile. It opens an on-device selector for eight isolated world slots before loading the 5×5 generated window. Existing slots keep their saved seed and player state. An empty slot opens a seed editor, initially set to `3`, and creates a world only after a second Cross confirmation. It enables the currently verified Creative flight slice. It is a partial playable build, not complete Minecraft gameplay.
 
 ## Install and launch
 
@@ -21,8 +21,9 @@ The stack-safe build was launched on a physical PSP-3000 and remained active for
 |---|---|
 | Analog nub | Move and strafe |
 | L / R | Look right / left |
-| D-pad Up / Down | Look up / down |
-| D-pad Left / Right | Select previous / next hotbar slot; all nine have a 64-item block stack |
+| D-pad Up / Down | Look up / down; holding changes pitch continuously |
+| D-pad Left / Right | Turn camera left / right; diagonal directions are normalized |
+| L trigger / R trigger | Select previous / next hotbar slot; all nine have a 64-item block stack and each press changes one slot |
 | Cross (×) | Place the selected block; Creative placement does not consume the stack |
 | Circle (○) | Attack/break the targeted block |
 | L + R | Open the Creative inventory |

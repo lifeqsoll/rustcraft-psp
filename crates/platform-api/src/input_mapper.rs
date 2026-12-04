@@ -148,8 +148,6 @@ enum ChordState {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ChordEvents {
-    rotate_left: bool,
-    rotate_right: bool,
     inventory_toggle: bool,
     drop_one: bool,
     drop_stack: bool,
@@ -390,22 +388,6 @@ impl TriggerChordRecognizer {
             events.suppress_jump = self.suppress_jump_until_release;
             events.suppress_sneak = self.suppress_sneak_until_release;
         } else {
-            let chord_open = matches!(
-                self.state,
-                ChordState::PendingLeft(_) | ChordState::PendingRight(_)
-            );
-            let chord_active = matches!(self.state, ChordState::Active { .. });
-            let pair_held = left && right;
-            if !chord_open && !chord_active && !pair_held {
-                events.rotate_left = left
-                    && self.left_started_at.is_some_and(|start| {
-                        now_micros.saturating_sub(start) > settings.trigger_chord_window_micros
-                    });
-                events.rotate_right = right
-                    && self.right_started_at.is_some_and(|start| {
-                        now_micros.saturating_sub(start) > settings.trigger_chord_window_micros
-                    });
-            }
             events.suppress_jump = self.suppress_jump_until_release;
             events.suppress_sneak = self.suppress_sneak_until_release;
         }
@@ -414,7 +396,7 @@ impl TriggerChordRecognizer {
 }
 
 /// Maps PSP physical input into gameplay/menu controls and recognizes L/R
-/// chords before allowing their individual camera actions.
+/// chords before allowing their individual hotbar actions.
 pub struct ControllerMapper {
     settings: ControllerSettings,
     context: InputContext,
@@ -496,18 +478,15 @@ impl ControllerMapper {
                     return mapped;
                 }
 
-                let left_slot = pressed.contains(Buttons::LEFT);
-                let right_slot = pressed.contains(Buttons::RIGHT);
-                if left_slot != right_slot {
-                    self.hotbar_slot = if right_slot {
+                let chord = self.chords.update(now_micros, held, pressed, self.settings);
+                if chord.single_left_action != chord.single_right_action {
+                    self.hotbar_slot = if chord.single_right_action {
                         (self.hotbar_slot + 1) % 9
                     } else {
                         (self.hotbar_slot + 8) % 9
                     };
                     mapped.hotbar_changed = true;
                 }
-
-                let chord = self.chords.update(now_micros, held, pressed, self.settings);
                 mapped.sprint_requested = if (held.contains(Buttons::L_TRIGGER)
                     && held.contains(Buttons::R_TRIGGER))
                     || chord.inventory_toggle
@@ -520,18 +499,28 @@ impl ControllerMapper {
                     self.forward_gesture
                         .update(now_micros, forward, self.settings)
                 };
-                let yaw_direction = i16::from(chord.rotate_right) - i16::from(chord.rotate_left);
+                let yaw_direction = i16::from(held.contains(Buttons::LEFT))
+                    - i16::from(held.contains(Buttons::RIGHT));
                 let pitch_direction = if self.settings.invert_vertical_look {
                     i16::from(held.contains(Buttons::UP)) - i16::from(held.contains(Buttons::DOWN))
                 } else {
                     i16::from(held.contains(Buttons::DOWN)) - i16::from(held.contains(Buttons::UP))
                 };
+                let diagonal_scale = if yaw_direction != 0 && pitch_direction != 0 {
+                    181
+                } else {
+                    256
+                };
                 mapped.move_forward = forward;
                 mapped.move_strafe = strafe;
-                mapped.look_yaw_per_tick =
-                    yaw_direction * self.settings.horizontal_camera_units_per_tick;
-                mapped.look_pitch_per_tick =
-                    pitch_direction * self.settings.vertical_camera_units_per_tick;
+                mapped.look_yaw_per_tick = ((i32::from(yaw_direction)
+                    * i32::from(self.settings.horizontal_camera_units_per_tick)
+                    * diagonal_scale)
+                    / 256) as i16;
+                mapped.look_pitch_per_tick = ((i32::from(pitch_direction)
+                    * i32::from(self.settings.vertical_camera_units_per_tick)
+                    * diagonal_scale)
+                    / 256) as i16;
                 mapped.jump_held = held.contains(Buttons::TRIANGLE) && !chord.suppress_jump;
                 mapped.jump_pressed = pressed.contains(Buttons::TRIANGLE) && !chord.suppress_jump;
                 mapped.sneak_held = held.contains(Buttons::SQUARE) && !chord.suppress_sneak;

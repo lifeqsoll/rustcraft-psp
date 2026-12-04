@@ -15,6 +15,85 @@ const MESH_VERTEX_BUDGET: usize = 8192;
 const RUNTIME_MESH_CAPACITY: usize = 48;
 
 #[test]
+fn seed_three_radius_two_window_fits_expanded_runtime_mesh_capacity() {
+    const WINDOW_RADIUS: i32 = 2;
+    const WINDOW_CHUNKS: usize = 25;
+    const RESIDENT_CAPACITY: usize = WINDOW_CHUNKS + 5;
+    const MESH_CAPACITY: usize = 160;
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
+        RESIDENT_CAPACITY,
+        RESIDENT_CAPACITY * 16,
+        RESIDENT_CAPACITY * 16 * MESH_VERTEX_BUDGET,
+        RESIDENT_CAPACITY,
+    ))
+    .unwrap();
+    let mut generator = LegacyOverworldGenerator::new(3, LegacyWorldType::Default).unwrap();
+    let mut handles = Vec::with_capacity(WINDOW_CHUNKS);
+
+    for z in -WINDOW_RADIUS..=WINDOW_RADIUS {
+        for x in -WINDOW_RADIUS..=WINDOW_RADIUS {
+            let position = ChunkPos::new(x, z);
+            let handle = chunks.request_chunk(position).unwrap();
+            generator
+                .populate_chunk_store(&mut chunks, handle, position)
+                .unwrap();
+            for state in [
+                ChunkLifecycle::Lighting,
+                ChunkLifecycle::MeshPending,
+                ChunkLifecycle::Ready,
+            ] {
+                chunks.advance_lifecycle(handle, state).unwrap();
+            }
+            handles.push(handle);
+        }
+    }
+
+    let spawn = find_safe_spawn(&chunks, 0, 0).expect("seed three has a safe spawn near origin");
+    assert_eq!(spawn.x.fract(), 0.5);
+    assert_eq!(spawn.z.fract(), 0.5);
+
+    let mut mesh_count = 0;
+    let mut vertex_count = 0;
+    let mut section_count = 0;
+    for &handle in &handles {
+        for section_y in 0..16 {
+            if chunks
+                .section_storage_kind(handle, section_y)
+                .unwrap()
+                .is_none()
+            {
+                continue;
+            }
+            section_count += 1;
+            let mesh = ChunkMesh::build(&chunks, handle, section_y, MESH_VERTEX_BUDGET).unwrap();
+            for vertices in [mesh.vertices(), mesh.cutout_vertices()] {
+                assert!(vertices.len() <= MESH_VERTEX_BUDGET);
+                if !vertices.is_empty() {
+                    mesh_count += 1;
+                    vertex_count += vertices.len();
+                }
+            }
+        }
+    }
+
+    assert_eq!(handles.len(), WINDOW_CHUNKS);
+    assert!(section_count > 0);
+    assert!(
+        mesh_count <= MESH_CAPACITY,
+        "{mesh_count} meshes exceed expanded runtime capacity {MESH_CAPACITY}"
+    );
+    assert!(handles.iter().all(|&handle| {
+        chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready) && !chunks.is_dirty(handle).unwrap()
+    }));
+    println!(
+        "seed=3 radius=2 chunks={} sections={section_count} meshes={mesh_count} vertices={vertex_count} spawn={:?}",
+        handles.len(),
+        spawn
+    );
+}
+
+#[test]
 fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
     let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
         RESIDENT_CHUNKS,

@@ -60,10 +60,12 @@ use rustcraft_save_anvil::{
     import_region_chunk, legacy_152_block_light_properties, read_region_snapshot_recovering,
 };
 
-const CHUNK_WINDOW_RADIUS: u8 = 1;
-const CHUNK_WINDOW_CHUNKS: usize = 9;
-const RESIDENT_CHUNKS: usize = 12;
-const SAVED_WORLD_MESHES: usize = 48;
+const CHUNK_WINDOW_RADIUS: u8 = 2;
+const CHUNK_WINDOW_SIDE: usize = CHUNK_WINDOW_RADIUS as usize * 2 + 1;
+const CHUNK_WINDOW_CHUNKS: usize = CHUNK_WINDOW_SIDE * CHUNK_WINDOW_SIDE;
+const STREAM_STEP_CHUNKS: usize = CHUNK_WINDOW_SIDE;
+const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
+const SAVED_WORLD_MESHES: usize = 160;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 2;
 const RENDERER_VERTICES: usize = 8192;
@@ -399,8 +401,9 @@ impl InteractiveWorld {
             .map_err(|_| allocation_error())?;
         log.line(storage, "startup,stage=chunk_store_ready");
         log.flush(storage);
-        for z_offset in -1..=1 {
-            for x_offset in -1..=1 {
+        let window_radius = i32::from(CHUNK_WINDOW_RADIUS);
+        for z_offset in -window_radius..=window_radius {
+            for x_offset in -window_radius..=window_radius {
                 let position = ChunkPos::new(center.x + x_offset, center.z + z_offset);
                 log.line(
                     storage,
@@ -410,6 +413,16 @@ impl InteractiveWorld {
                     ),
                 );
                 log.flush(storage);
+                if !region_contains_chunk(&region_bytes, position)? {
+                    log.line(
+                        storage,
+                        format_args!(
+                            "startup,stage=chunk_missing,x={},z={},source=anvil",
+                            position.x, position.z
+                        ),
+                    );
+                    continue;
+                }
                 let report = import_region_chunk(&region_bytes, position, &mut chunks)
                     .map_err(|_| invalid_error(Operation::Read))?;
                 chunks
@@ -482,8 +495,9 @@ impl InteractiveWorld {
 
         log.line(storage, format_args!("generation,stage=begin,seed={seed}"));
         log.flush(storage);
-        for z_offset in -1..=1 {
-            for x_offset in -1..=1 {
+        let window_radius = i32::from(CHUNK_WINDOW_RADIUS);
+        for z_offset in -window_radius..=window_radius {
+            for x_offset in -window_radius..=window_radius {
                 let position = ChunkPos::new(x_offset, z_offset);
                 log.line(
                     storage,
@@ -1087,8 +1101,8 @@ impl InteractiveWorld {
         for (output, &handle) in current.iter_mut().zip(&self.chunk_handles) {
             *output = self.chunks.position(handle).map_err(chunk_error)?;
         }
-        let mut loads = [ChunkPos::new(0, 0); 3];
-        let mut evictions = [ChunkPos::new(0, 0); 3];
+        let mut loads = [ChunkPos::new(0, 0); STREAM_STEP_CHUNKS];
+        let mut evictions = [ChunkPos::new(0, 0); STREAM_STEP_CHUNKS];
         let step = self
             .streaming_transition
             .plan_step(
@@ -1161,7 +1175,7 @@ impl InteractiveWorld {
             }
         }
 
-        let mut outgoing_handles = [None; 3];
+        let mut outgoing_handles = [None; STREAM_STEP_CHUNKS];
         for (index, position) in evictions[..evict_count].iter().enumerate() {
             let Some(&handle) = self
                 .chunk_handles
@@ -2342,9 +2356,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             "session,build={},config={},profile=1.5.2-target,firmware=0x{:08x},model=not_exposed,started_us={},free_ram={},largest_block={},edram={}",
             BUILD_ID,
             if cfg!(feature = "generated-world") {
-                "interactive_generated_world_menu_3x3"
+                "interactive_generated_world_menu_5x5"
             } else {
-                "interactive_saved_3x3"
+                "interactive_saved_5x5"
             },
             unsafe { psp::sys::sceKernelDevkitVersion() },
             started,
@@ -2355,7 +2369,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     );
     log.line(
         storage,
-        "controls,nub=move,L_R=horizontal_look,dpad_up_down=vertical_look,dpad_left_right=hotbar,cross=use_place,circle=attack_mine,square=sneak,triangle=jump,L_R_chord=inventory_toggle_and_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
+        "controls,nub=move,dpad_left_right=yaw,dpad_up_down=pitch,L=hotbar_previous,R=hotbar_next,cross=use_place,circle=attack_mine,square=sneak,triangle=jump,L_R_chord=inventory_toggle_and_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
     );
 
     log.startup_stage(storage, "diagnostics_begin");

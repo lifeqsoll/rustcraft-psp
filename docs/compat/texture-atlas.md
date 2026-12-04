@@ -1,6 +1,6 @@
 # Original 1.5.2 block atlas and GUI slices
 
-This is a partial asset/rendering slice for a fixed 3x3 saved-world window. It does not satisfy MESH-01 or the full texture and block compatibility requirements in `SPEC.md`.
+This is a partial asset/rendering slice for the current bounded 5×5 world window. It does not satisfy MESH-01 or the full texture and block compatibility requirements in `SPEC.md`.
 
 ## Source and preparation
 
@@ -21,4 +21,4 @@ Each chunk-mesh vertex carries a tile ID. The PSP adapter converts its face-loca
 
 Host coverage checks deterministic pack output, missing resources, invalid dimensions, manifest/index agreement, UV bounds, observed saved-world block materials, face-specific grass/sandstone materials, and cutout geometry for dead bush, tall grass, fern and reeds. Feather Gen2 1.5.2+build.2 class files and original bytecode verify the plant sprite metadata and cross geometry. PSP GU has a partial alpha-tested cutout pass. Slab/stair icon assignments and UV orientation still need a dedicated mapped Java icon oracle; biome tint remains fixed. Plant pixels were not in the current PPSSPP camera view, and plant target boxes are missing. Water/lava, other cutout/translucent blocks, mipmaps, lighting, animation and the full 1.5.2 block set remain incomplete.
 
-PPSSPP 1.20.4 loaded the separately staged 36-tile atlas with the fixed 3x3 saved-world fixture. The run stayed active for 15 seconds and reported 9 chunks, 42 sections, 109,248 vertices, 59 FPS and 19 TPS, with 10,257,296 tracked heap bytes and no runtime error markers. The captured view showed textured terrain but did not include plants, so plant pixel appearance is not visually verified. This is emulator-only evidence; no PSP-3000 hardware measurement is claimed. Exact run files are under `.agent-private/runs/ppsspp/interactive-hardware-20261203-plants-cutout-20261204-r1/`.
+Earlier PPSSPP 1.20.4 evidence used the fixed 3×3 saved-world fixture: 9 chunks, 42 sections and 109,248 vertices at 59 FPS / 19 TPS. That screenshot did not include plants, and it predates the current 5×5 view; it is not evidence for the new window's visual quality or PSP-3000 performance. Exact historical run files are under `.agent-private/runs/ppsspp/interactive-hardware-20261203-plants-cutout-20261204-r1/`.

@@ -35,18 +35,18 @@ written after the frame is submitted. This proves the current renderer path
 uses chunk storage; the fixture is not a Minecraft world generator or a
 playable world.
 
-The default first-person diagnostic maps the analog nub to movement, L to turn
-right and R to turn left, D-pad Up/Down to vertical look, Cross to use/place,
-Circle to attack/mine, and Triangle to jump. The separate
-`interactive` profile adds the complete owner-approved button layout, including
-hotbar selection, pause/quick actions, trigger chords, and provisional
-double-forward sprint-request recognition; the sprint request is logged because
-sprint physics and oracle-verified timing are still incomplete. See
+The `interactive` gameplay profile maps the analog nub to movement, the D-pad
+to camera look, L/R to previous/next hotbar slot, Cross to use/place, Circle to
+attack/mine, Square to sneak, and Triangle to jump. L+R still opens the
+inventory, with the existing L+R+Triangle/Square drop combinations preserved.
+The profile also supports pause/quick actions and provisional double-forward
+sprint-request recognition; sprint requests are logged because sprint physics
+and oracle-verified timing are still incomplete. See
 [`docs/hardware/interactive-test-build.md`](../../docs/hardware/interactive-test-build.md).
 The default `interactive` profile reads a copied Minecraft 1.5.2
 `r.-1.-1.mca` from `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` and loads a
-player-centered 3×3 window around chunk `(-24,-21)`. The current staged view
-contains 42 populated sections. It loads a 66-tile atlas prepared locally from
+player-centered 5×5 chunk window around chunk `(-24,-21)`. It loads a 66-tile
+atlas prepared locally from
 the verified 1.5.2 client JAR at
 `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`; the EBOOT does not bundle the
 atlas. Grass tint is currently a fixed default approximation. The Anvil path
@@ -56,9 +56,9 @@ durable edits, and player-data loading remain unverified or incomplete.
 ### Seeded generated-world profile
 
 For a separate first generated-world slice, build the same interactive app with
-the `generated-world` feature. It selects seed `3`, creates nine chunks around
-the origin with the current 1.5.2 base/surface generator, finds a safe spawn,
-and uses the existing renderer and player-centered window. Missing chunks in
+the `generated-world` feature. It selects seed `3`, creates 25 chunks in a
+5×5 window around the origin with the current 1.5.2 base/surface generator,
+finds a safe spawn, and uses the existing renderer and player-centered window. Missing chunks in
 this mode are generated only from the stored seed. The default build continues
 to load the Anvil save above.
 

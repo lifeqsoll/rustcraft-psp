@@ -18,9 +18,9 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Input | Action |
 |---|---|
 | Analog nub | Move forward/back and strafe; it is reserved for movement during gameplay |
-| L trigger / R trigger | Turn camera right / left; rotation begins after the short chord-recognition window |
-| D-pad Up / Down | Look up / down |
-| D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine populated stacks |
+| D-pad Up / Down | Look up / down; holding changes pitch continuously |
+| D-pad Left / Right | Turn camera left / right; diagonal directions are normalized |
+| L trigger / R trigger | Select previous / next hotbar slot, wrapping across nine populated stacks; each press changes one slot |
 | Cross (×) | Place the selected block on the targeted face (gameplay right-click); Creative placement does not consume the 64-item stack |
 | Circle (○) | Attack the selected block (gameplay left-click; one action per press in this test build) |
 | Square | Sneak input; descends while Creative flight is enabled in the generated-world profile |
@@ -47,7 +47,7 @@ layout.
 
 ### PPSSPP on a computer
 
-The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a single trigger held longer than that turns the camera, while a recognized L+R chord suppresses camera rotation for the chord cycle.
+The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a quick single-trigger tap changes one slot on release, while a held trigger changes one slot after the chord window. Holding a trigger never repeats. A recognized L+R chord suppresses both slot actions for that chord.
 
 In the saved-world Hardware-Test profile, block edits exist only for this run and are not saved back to Anvil. The generated-world Creative profile attempts a save every 60 seconds and on clean exit: it journals dirty chunks and writes the nine supported hotbar slots, selected slot, player position, and view. Failed periodic saves are logged and retried at the next interval. The timed path has host build coverage but still needs PPSSPP and PSP-3000 validation. The carried cursor stack remains transient. Item drops and the remaining Creative catalog are incomplete.
 
@@ -75,7 +75,7 @@ Please record what actually happens; emulator results do not count as PSP result
 
 - Launch from the XMB and confirm the test remains open.
 - Check the blocks, sky, crosshair, selection outline and diagnostics for corruption or missing parts.
-- Move with both the analog nub and D-pad; turn and look up/down with the listed buttons.
+- Move with the analog nub while turning and looking up/down with D-pad; also check L/R slot cycling during movement.
 - Check that Square + Cross still sneaks while placing/using, and Triangle + Circle still jumps while attacking.
 - In the generated-world flight build, jump once, tap Triangle again within seven simulation ticks, then confirm Triangle rises and Square descends. Tap twice again to turn flight off.
 - Walk, jump, land, and approach the walls and raised obstacles from more than one direction.

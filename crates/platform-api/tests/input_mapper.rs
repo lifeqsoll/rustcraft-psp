@@ -152,6 +152,27 @@ fn cross_circle_gameplay_swap_does_not_change_inventory_or_menu_controls() {
 }
 
 #[test]
+fn dpad_camera_binding_is_gameplay_only_and_keeps_menu_contexts_isolated() {
+    for context in [
+        InputContext::PlayerInventory,
+        InputContext::Container,
+        InputContext::PauseMenu,
+        InputContext::MainMenu,
+    ] {
+        let mut mapper = ControllerMapper::default();
+        mapper.switch_context(context, Buttons::NONE);
+        let mapped = press(&mut mapper, Buttons::LEFT | Buttons::UP, 0);
+        assert_eq!(
+            (mapped.look_yaw_per_tick, mapped.look_pitch_per_tick),
+            (0, 0)
+        );
+        if matches!(context, InputContext::PauseMenu | InputContext::MainMenu) {
+            assert_eq!(mapped.menu_navigation, -1);
+        }
+    }
+}
+
+#[test]
 fn analog_is_the_only_gameplay_movement_source_and_has_a_radial_deadzone() {
     assert_eq!(normalize_analog_stick(128, 128, 12, 256), (0, 0));
     assert_eq!(normalize_analog_stick(136, 136, 12, 256), (0, 0));
@@ -175,9 +196,19 @@ fn analog_is_the_only_gameplay_movement_source_and_has_a_radial_deadzone() {
         0,
     );
     assert_eq!((mapped.move_forward, mapped.move_strafe), (0, 0));
-    assert_eq!(mapped.look_pitch_per_tick, -1536);
-    assert!(mapped.hotbar_changed);
-    assert_eq!(mapped.hotbar_slot, 1);
+    assert_eq!(mapped.look_yaw_per_tick, -1629);
+    assert_eq!(mapped.look_pitch_per_tick, -1086);
+    assert!(!mapped.hotbar_changed);
+    assert_eq!(mapped.hotbar_slot, 0);
+}
+
+#[test]
+fn analog_movement_and_dpad_camera_can_be_used_together() {
+    let mut mapper = ControllerMapper::default();
+    let mapped = mapper.update(sample(Buttons::LEFT, Buttons::LEFT, 128, 0), 0);
+    assert_eq!(mapped.move_forward, 127);
+    assert_eq!(mapped.move_strafe, 0);
+    assert_eq!(mapped.look_yaw_per_tick, 2304);
 }
 
 #[test]
@@ -256,7 +287,7 @@ fn switching_context_clears_an_incomplete_sprint_gesture() {
 }
 
 #[test]
-fn camera_horizontal_and_vertical_inputs_apply_together_at_fixed_tick_rates() {
+fn dpad_camera_axes_apply_together_and_normalize_diagonals() {
     let mut mapper = ControllerMapper::default();
     assert_eq!(
         ControllerSettings::DEFAULT.horizontal_camera_units_per_tick,
@@ -266,16 +297,24 @@ fn camera_horizontal_and_vertical_inputs_apply_together_at_fixed_tick_rates() {
         ControllerSettings::DEFAULT.vertical_camera_units_per_tick,
         1536
     );
-    let left = Buttons::L_TRIGGER | Buttons::UP;
+    let left = Buttons::LEFT | Buttons::UP;
     let initial = mapper.update(sample(left, left, 128, 128), 0);
-    assert_eq!(initial.look_yaw_per_tick, 0);
-    assert_eq!(initial.look_pitch_per_tick, -1536);
-    let before_chord_window = mapper.update(sample(left, Buttons::NONE, 128, 128), 80_000);
-    assert_eq!(before_chord_window.look_yaw_per_tick, 0);
-    assert_eq!(before_chord_window.look_pitch_per_tick, -1536);
-    let after_chord_window = mapper.update(sample(left, Buttons::NONE, 128, 128), 80_001);
-    assert_eq!(after_chord_window.look_yaw_per_tick, -2304);
-    assert_eq!(after_chord_window.look_pitch_per_tick, -1536);
+    assert_eq!(initial.look_yaw_per_tick, 1629);
+    assert_eq!(initial.look_pitch_per_tick, -1086);
+
+    for (button, yaw, pitch) in [
+        (Buttons::LEFT, 2304, 0),
+        (Buttons::RIGHT, -2304, 0),
+        (Buttons::UP, 0, -1536),
+        (Buttons::DOWN, 0, 1536),
+    ] {
+        let mut mapper = ControllerMapper::default();
+        let mapped = press(&mut mapper, button, 0);
+        assert_eq!(
+            (mapped.look_yaw_per_tick, mapped.look_pitch_per_tick),
+            (yaw, pitch)
+        );
+    }
 
     let mut settings = ControllerSettings::DEFAULT;
     settings.invert_vertical_look = true;
@@ -292,7 +331,7 @@ fn fixed_tick_camera_input_is_independent_of_render_sample_rate() {
         let mut next_tick = 50_000;
         let mut time = 0;
         while time <= 300_100 {
-            let held = Buttons::L_TRIGGER;
+            let held = Buttons::LEFT;
             let pressed = if time == 0 { held } else { Buttons::NONE };
             let mapped = mapper.update(sample(held, pressed, 128, 128), time);
             while next_tick <= time {
@@ -306,25 +345,41 @@ fn fixed_tick_camera_input_is_independent_of_render_sample_rate() {
         yaw_ticks
     }
 
-    assert_eq!(yaw_ticks(16_667), 5);
-    assert_eq!(yaw_ticks(50_000), 5);
+    assert_eq!(yaw_ticks(16_667), 6);
+    assert_eq!(yaw_ticks(50_000), 6);
 }
 
 #[test]
-fn hotbar_navigation_wraps_all_nine_slots_once_per_press() {
+fn l_r_hotbar_navigation_wraps_once_per_press_without_hold_repeat() {
     let mut mapper = ControllerMapper::default();
+    let mut now = 0;
     for expected in 1..=9 {
-        let mapped = press(&mut mapper, Buttons::RIGHT, u64::from(expected) * 100_000);
+        let pending = press(&mut mapper, Buttons::R_TRIGGER, now);
+        assert!(!pending.hotbar_changed);
+        let mapped = mapper.update(
+            sample(Buttons::R_TRIGGER, Buttons::NONE, 128, 128),
+            now + 80_001,
+        );
         assert!(mapped.hotbar_changed);
         assert_eq!(mapped.hotbar_slot, expected % 9);
-        release(&mut mapper, u64::from(expected) * 100_000 + 1);
+        let held = mapper.update(
+            sample(Buttons::R_TRIGGER, Buttons::NONE, 128, 128),
+            now + 90_000,
+        );
+        assert!(!held.hotbar_changed);
+        let released = release(&mut mapper, now + 100_000);
+        assert!(!released.hotbar_changed);
+        now += 200_000;
     }
-    let previous = press(&mut mapper, Buttons::LEFT, 1_000_000);
+
+    press(&mut mapper, Buttons::L_TRIGGER, now);
+    let previous = release(&mut mapper, now + 1);
+    assert!(previous.hotbar_changed);
     assert_eq!(previous.hotbar_slot, 8);
 }
 
 #[test]
-fn simultaneous_dpad_left_and_right_do_not_change_the_hotbar() {
+fn simultaneous_opposite_dpad_directions_cancel_camera_and_leave_hotbar_alone() {
     let mut mapper = ControllerMapper::default();
     let both = mapper.update(
         sample(
@@ -337,14 +392,15 @@ fn simultaneous_dpad_left_and_right_do_not_change_the_hotbar() {
     );
 
     assert!(!both.hotbar_changed);
+    assert_eq!(both.look_yaw_per_tick, 0);
     assert_eq!(both.hotbar_slot, 0);
 }
 
 #[test]
-fn l_then_r_chord_defers_rotation_and_toggles_inventory_only_after_release() {
+fn l_then_r_chord_defers_slot_selection_and_toggles_inventory_only_after_release() {
     let mut mapper = ControllerMapper::default();
     let l = press(&mut mapper, Buttons::L_TRIGGER, 0);
-    assert_eq!(l.look_yaw_per_tick, 0);
+    assert!(!l.hotbar_changed);
     let both = mapper.update(
         sample(
             Buttons::L_TRIGGER | Buttons::R_TRIGGER,
@@ -354,7 +410,7 @@ fn l_then_r_chord_defers_rotation_and_toggles_inventory_only_after_release() {
         ),
         79_999,
     );
-    assert_eq!(both.look_yaw_per_tick, 0);
+    assert!(!both.hotbar_changed);
     assert!(!both.inventory_toggle);
 
     let first_release = mapper.update(sample(Buttons::R_TRIGGER, Buttons::NONE, 128, 128), 90_000);
@@ -366,7 +422,7 @@ fn l_then_r_chord_defers_rotation_and_toggles_inventory_only_after_release() {
 }
 
 #[test]
-fn r_then_l_chord_and_same_sample_chord_use_the_same_window_rule() {
+fn r_then_l_chord_and_same_sample_chord_suppress_both_slot_actions() {
     let mut mapper = ControllerMapper::default();
     press(&mut mapper, Buttons::R_TRIGGER, 5);
     let mapped = mapper.update(
@@ -378,7 +434,7 @@ fn r_then_l_chord_and_same_sample_chord_use_the_same_window_rule() {
         ),
         80_005,
     );
-    assert_eq!(mapped.look_yaw_per_tick, 0);
+    assert!(!mapped.hotbar_changed);
     let done = release(&mut mapper, 90_000);
     assert!(done.inventory_toggle);
     let quiet = release(&mut mapper, 90_001);
@@ -558,20 +614,24 @@ fn trigger_presses_outside_the_window_do_not_form_a_chord() {
         ),
         80_001,
     );
-    assert_eq!(both.look_yaw_per_tick, 0);
+    assert!(!both.hotbar_changed);
     assert!(!both.inventory_toggle);
     let lone_l = mapper.update(sample(Buttons::L_TRIGGER, Buttons::NONE, 128, 128), 90_000);
-    assert_eq!(lone_l.look_yaw_per_tick, -2304);
+    assert!(!lone_l.hotbar_changed);
+    assert_eq!(lone_l.hotbar_slot, 0);
     let not_chord = release(&mut mapper, 100_000);
     assert!(!not_chord.inventory_toggle);
 }
 
 #[test]
-fn right_trigger_turns_left_after_the_chord_window() {
+fn right_trigger_selects_next_slot_once_after_the_chord_window() {
     let mut mapper = ControllerMapper::default();
     press(&mut mapper, Buttons::R_TRIGGER, 0);
     let mapped = mapper.update(sample(Buttons::R_TRIGGER, Buttons::NONE, 128, 128), 80_001);
-    assert_eq!(mapped.look_yaw_per_tick, 2304);
+    assert!(mapped.hotbar_changed);
+    assert_eq!(mapped.hotbar_slot, 1);
+    let held = mapper.update(sample(Buttons::R_TRIGGER, Buttons::NONE, 128, 128), 90_000);
+    assert!(!held.hotbar_changed);
 }
 
 #[test]
