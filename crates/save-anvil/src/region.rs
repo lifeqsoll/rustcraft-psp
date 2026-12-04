@@ -1,8 +1,13 @@
-//! Read-only parser for the 4096-byte legacy Anvil region layout.
+//! Bounded parser and copy-on-write record planner for legacy Anvil regions.
 
+use alloc::vec::Vec;
 use core::convert::TryFrom;
+use rustcraft_core::world::{ChunkPos, RegionChunkPos, RegionPos};
 
-use crate::CompressionKind;
+use crate::{
+    CompressionError, CompressionKind, CompressionLimits, NamedTag, NbtError, NbtLimits, Tag,
+    compress, encode,
+};
 
 pub const REGION_SECTOR_BYTES: usize = 4096;
 pub const REGION_HEADER_BYTES: usize = 8192;
@@ -26,6 +31,28 @@ impl Default for RegionLimits {
     }
 }
 
+/// Combined input/output budgets for one chunk record write plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RegionWriteLimits {
+    pub region: RegionLimits,
+    pub nbt: NbtLimits,
+    pub compression: CompressionLimits,
+}
+
+impl RegionWriteLimits {
+    pub const DEFAULT: Self = Self {
+        region: RegionLimits::DEFAULT,
+        nbt: NbtLimits::DEFAULT,
+        compression: CompressionLimits::DEFAULT,
+    };
+}
+
+impl Default for RegionWriteLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Malformed or unsupported data in an Anvil region index or chunk record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegionError {
@@ -38,6 +65,38 @@ pub enum RegionError {
     InvalidChunkLength,
     UnsupportedCompression(u8),
     LengthOverflow,
+}
+
+/// Failure while preparing a legacy chunk record for a copy-on-write commit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegionWriteError {
+    Region(RegionError),
+    Nbt(NbtError),
+    Compression(CompressionError),
+    InvalidChunkSchema,
+    ChunkOutsideRegion,
+    CoordinateMismatch,
+    SectorCountOverflow,
+    SectorOffsetOverflow,
+    AllocationFailed,
+}
+
+impl From<RegionError> for RegionWriteError {
+    fn from(error: RegionError) -> Self {
+        Self::Region(error)
+    }
+}
+
+impl From<NbtError> for RegionWriteError {
+    fn from(error: NbtError) -> Self {
+        Self::Nbt(error)
+    }
+}
+
+impl From<CompressionError> for RegionWriteError {
+    fn from(error: CompressionError) -> Self {
+        Self::Compression(error)
+    }
 }
 
 /// A validated view over the on-disk region bytes.
@@ -53,6 +112,196 @@ pub struct RegionChunk<'a> {
     pub timestamp: u32,
     pub compression: CompressionKind,
     pub compressed_data: &'a [u8],
+}
+
+/// Appended sectors and header entries for replacing one chunk record.
+///
+/// This is a preparation result only. A storage layer must write and flush
+/// `append_sectors()` before publishing the location and timestamp entries.
+/// It must add journaling or an equivalent recovery protocol before claiming
+/// crash-safe saves. The previous allocation remains untouched and becomes an
+/// orphan after a successful header update.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegionWritePlan {
+    header_index: usize,
+    sector_offset: u32,
+    sector_count: u8,
+    append_sectors: Vec<u8>,
+    location_entry: [u8; 4],
+    timestamp_entry: [u8; 4],
+}
+
+impl RegionWritePlan {
+    pub const fn header_index(&self) -> usize {
+        self.header_index
+    }
+
+    pub const fn sector_offset(&self) -> u32 {
+        self.sector_offset
+    }
+
+    pub const fn sector_count(&self) -> u8 {
+        self.sector_count
+    }
+
+    pub fn append_sectors(&self) -> &[u8] {
+        &self.append_sectors
+    }
+
+    pub const fn location_entry(&self) -> [u8; 4] {
+        self.location_entry
+    }
+
+    pub const fn timestamp_entry(&self) -> [u8; 4] {
+        self.timestamp_entry
+    }
+}
+
+/// Prepare a zlib-compressed chunk replacement without changing `region_bytes`.
+///
+/// New records are appended after the currently allocated region sectors. The
+/// returned location entry can be published only after the sector write has
+/// been flushed by the caller. Repeated replacements consume additional region
+/// sectors; a later transactional storage layer must compact or replace the
+/// region safely before space is exhausted.
+pub fn prepare_chunk_write(
+    region_bytes: &[u8],
+    region_position: RegionPos,
+    chunk_position: ChunkPos,
+    chunk_nbt: &NamedTag,
+    timestamp: u32,
+    limits: RegionWriteLimits,
+) -> Result<RegionWritePlan, RegionWriteError> {
+    let (actual_region, local_position) = chunk_position.region_and_local();
+    if actual_region != region_position {
+        return Err(RegionWriteError::ChunkOutsideRegion);
+    }
+
+    let root = parse_chunk_coordinates(chunk_nbt)?;
+    if root != chunk_position {
+        return Err(RegionWriteError::CoordinateMismatch);
+    }
+
+    let region = RegionFile::parse(region_bytes, limits.region)?;
+    let mut bounded_nbt_limits = limits.nbt;
+    bounded_nbt_limits.max_output_bytes = bounded_nbt_limits
+        .max_output_bytes
+        .min(limits.compression.max_input_bytes);
+    let nbt_bytes = encode(chunk_nbt, bounded_nbt_limits)?;
+    let compressed = compress(&nbt_bytes, CompressionKind::Zlib, limits.compression)?;
+    drop(nbt_bytes);
+    let length = compressed
+        .len()
+        .checked_add(1)
+        .ok_or(RegionWriteError::SectorCountOverflow)?;
+    let length_u32 = u32::try_from(length).map_err(|_| RegionWriteError::SectorCountOverflow)?;
+    let record_bytes = length
+        .checked_add(4)
+        .ok_or(RegionWriteError::SectorCountOverflow)?;
+    let sectors = record_bytes
+        .checked_add(REGION_SECTOR_BYTES - 1)
+        .ok_or(RegionWriteError::SectorCountOverflow)?
+        / REGION_SECTOR_BYTES;
+    let sector_count = u8::try_from(sectors).map_err(|_| RegionWriteError::SectorCountOverflow)?;
+    if sectors == 0 {
+        return Err(RegionWriteError::SectorCountOverflow);
+    }
+
+    let sector_offset = region.sector_count();
+    if sector_offset > 0x00ff_ffff {
+        return Err(RegionWriteError::SectorOffsetOverflow);
+    }
+    let end_sector = sector_offset
+        .checked_add(u32::from(sector_count))
+        .ok_or(RegionWriteError::SectorOffsetOverflow)?;
+    let end_bytes = usize::try_from(end_sector)
+        .ok()
+        .and_then(|count| count.checked_mul(REGION_SECTOR_BYTES))
+        .ok_or(RegionWriteError::SectorOffsetOverflow)?;
+    if end_bytes > limits.region.max_file_bytes {
+        return Err(RegionWriteError::Region(RegionError::FileTooLarge));
+    }
+
+    let append_len = sectors
+        .checked_mul(REGION_SECTOR_BYTES)
+        .ok_or(RegionWriteError::SectorCountOverflow)?;
+    let mut append_sectors = Vec::new();
+    append_sectors
+        .try_reserve_exact(append_len)
+        .map_err(|_| RegionWriteError::AllocationFailed)?;
+    append_sectors.resize(append_len, 0);
+    append_sectors[..4].copy_from_slice(&length_u32.to_be_bytes());
+    append_sectors[4] = CompressionKind::Zlib as u8;
+    append_sectors[5..5 + compressed.len()].copy_from_slice(&compressed);
+
+    let offset_bytes = sector_offset.to_be_bytes();
+    let location_entry = [
+        offset_bytes[1],
+        offset_bytes[2],
+        offset_bytes[3],
+        sector_count,
+    ];
+    let local = RegionChunkPos::new(local_position.x(), local_position.z())
+        .map_err(|_| RegionWriteError::ChunkOutsideRegion)?;
+    Ok(RegionWritePlan {
+        header_index: local.region_index(),
+        sector_offset,
+        sector_count,
+        append_sectors,
+        location_entry,
+        timestamp_entry: timestamp.to_be_bytes(),
+    })
+}
+
+fn parse_chunk_coordinates(root: &NamedTag) -> Result<ChunkPos, RegionWriteError> {
+    let Tag::Compound(root_fields) = &root.payload else {
+        return Err(RegionWriteError::InvalidChunkSchema);
+    };
+    let level = unique_named_payload(
+        root_fields,
+        &[
+            b'L' as u16,
+            b'e' as u16,
+            b'v' as u16,
+            b'e' as u16,
+            b'l' as u16,
+        ],
+    )?
+    .ok_or(RegionWriteError::InvalidChunkSchema)?;
+    let Tag::Compound(level_fields) = level else {
+        return Err(RegionWriteError::InvalidChunkSchema);
+    };
+    let x = match unique_named_payload(
+        level_fields,
+        &[b'x' as u16, b'P' as u16, b'o' as u16, b's' as u16],
+    )? {
+        Some(Tag::Int(value)) => *value,
+        _ => return Err(RegionWriteError::InvalidChunkSchema),
+    };
+    let z = match unique_named_payload(
+        level_fields,
+        &[b'z' as u16, b'P' as u16, b'o' as u16, b's' as u16],
+    )? {
+        Some(Tag::Int(value)) => *value,
+        _ => return Err(RegionWriteError::InvalidChunkSchema),
+    };
+    Ok(ChunkPos::new(x, z))
+}
+
+fn unique_named_payload<'a>(
+    fields: &'a [crate::NamedTag],
+    name: &[u16],
+) -> Result<Option<&'a Tag>, RegionWriteError> {
+    let mut found = None;
+    for field in fields {
+        if field.name.as_utf16() == name {
+            if found.is_some() {
+                return Err(RegionWriteError::InvalidChunkSchema);
+            }
+            found = Some(&field.payload);
+        }
+    }
+    Ok(found)
 }
 
 impl<'a> RegionFile<'a> {

@@ -1,8 +1,8 @@
 //! Bounded legacy Anvil/NBT primitives for offline world persistence.
 //!
-//! This first codec slice implements the 1.5.2 NBT tag tree and big-endian
-//! document encoding. Compression, region files, and chunk schemas are separate
-//! incomplete D02 work.
+//! This codec slice implements bounded 1.5.2 NBT and compression, region
+//! validation, chunk import, and append-only record planning. File-level commit
+//! and recovery remain incomplete D02 work.
 
 #![no_std]
 
@@ -16,7 +16,10 @@ pub use chunk_import::{
     ChunkImportError, ChunkImportReport, ChunkSchemaError, SectionArrayField, import_region_chunk,
 };
 pub use compression::{CompressionError, CompressionKind, CompressionLimits, compress, decompress};
-pub use region::{RegionChunk, RegionError, RegionFile, RegionLimits};
+pub use region::{
+    RegionChunk, RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits,
+    RegionWritePlan, prepare_chunk_write,
+};
 
 use alloc::vec::Vec;
 use core::convert::TryFrom;
