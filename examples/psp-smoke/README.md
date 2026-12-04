@@ -67,10 +67,12 @@ cd examples/psp-smoke
 cargo +nightly-2026-04-13 psp --locked --release --features generated-world
 ```
 
-This is a development profile, not a Creative alpha: seed selection, world
-creation UI, save/reload, caves, structures, lighting, complete biome stages,
-and the unchanged 256-block height release requirement are still open. It also
-requires the same separately staged atlas file.
+This is a development profile, not a Creative alpha: the selector and numeric
+seed entry are present, and the runtime attempts a timed save every 60 seconds
+plus a clean-exit save. PPSSPP/device save-and-reopen evidence, caves,
+structures, lighting, complete biome stages, and the unchanged 256-block height
+release requirement are still open. It also requires the same separately
+staged atlas file.
 `TickClock` controls when movement steps occur. The fixed-tick action queue
 retains short jump and block-action presses until the next simulation step.
 Sneak physics, sprint gesture/physics, historical 1.5.2 movement beyond the

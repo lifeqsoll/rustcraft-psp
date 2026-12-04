@@ -34,9 +34,9 @@ use rustcraft_core::{
 };
 use rustcraft_platform_api::{
     Buttons, Camera, Clock, Diagnostics, ErrorKind, FrameMetrics, HeapAccounting, InputState,
-    InputTracker, Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock, OpenOptions,
-    Operation, PlatformError, PlatformResult, RenderPass, RenderVertex, Renderer, SeekFrom,
-    Storage, TextureData, TextureFormat,
+    InputTracker, IntervalTimer, Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock,
+    OpenOptions, Operation, PlatformError, PlatformResult, RenderPass, RenderVertex, Renderer,
+    SeekFrom, Storage, TextureData, TextureFormat,
     input_mapper::{ControllerMapper, InputContext},
     read_exact, write_all,
 };
@@ -63,6 +63,7 @@ const RENDERER_TEXTURE_BYTES: usize = TEXTURE_ATLAS_BYTES;
 const COLLISION_SHAPES: usize = 256;
 const METRIC_INTERVAL_MICROS: u64 = 1_000_000;
 const LOG_INTERVAL_MICROS: u64 = 5_000_000;
+const GENERATED_AUTOSAVE_INTERVAL_MICROS: u64 = 60_000_000;
 const LOG_MAX_BYTES: u64 = 256 * 1024;
 const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
 const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
@@ -1370,6 +1371,33 @@ fn save_generated_world_metadata(
         .map_err(|error| world_directory_error(error, Operation::Write))
 }
 
+fn save_generated_session(
+    storage: &mut PspStorage,
+    world: &mut InteractiveWorld,
+    heap: &mut HeapAccounting,
+    session: &GeneratedWorldSession,
+    spawn: DVec3,
+    player: &PlayerController,
+    hotbar: &CreativeHotbar,
+) -> PlatformResult<()> {
+    world.save_generated_chunks(storage, heap, None)?;
+    let last_played = wall_clock_unix_millis()?;
+    session
+        .paths
+        .save_player_state(
+            storage,
+            RUNTIME_PLAYER_NAME,
+            LegacyPlayerSaveState {
+                motion: legacy_player_motion_state(player),
+                inventory: Some(legacy_player_inventory(hotbar)),
+            },
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .map_err(|error| world_directory_error(error, Operation::Write))?;
+    save_generated_world_metadata(storage, session, spawn, last_played)
+}
+
 fn world_directory_error(error: WorldDirectoryError, operation: Operation) -> PlatformError {
     match error {
         WorldDirectoryError::Storage(error) => error,
@@ -1947,6 +1975,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     sync_heap_usage(&world, renderer.memory_bytes() as u64, &mut heap)?;
     stats.observe_memory(memory_snapshot(&heap)?);
     let simulation_started = clock.now_micros()?;
+    let mut generated_autosave = IntervalTimer::new(
+        GENERATED_AUTOSAVE_INTERVAL_MICROS,
+        simulation_started,
+    )
+    .ok_or_else(|| invalid_error(Operation::Clock))?;
     let mut tick_clock = TickClock::new();
     tick_clock
         .advance_to(simulation_started, 0)
@@ -2578,6 +2611,42 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         stats.frame_micros = frame_end.saturating_sub(frame_started);
         last_frame_started = frame_end;
         stats.frames_in_window = stats.frames_in_window.saturating_add(1);
+
+        if let Some(session) = generated_session.as_ref()
+            && generated_autosave.due(frame_end)
+        {
+            match save_generated_session(
+                storage,
+                &mut world,
+                &mut heap,
+                session,
+                spawn,
+                &player,
+                &hotbar,
+            ) {
+                Ok(()) => log.line(
+                    storage,
+                    format_args!(
+                        "autosave,success=true,tick={},seed={}",
+                        tick_clock.tick_index(),
+                        session.seed
+                    ),
+                ),
+                Err(error) => log.line(
+                    storage,
+                    format_args!(
+                        "autosave,success=false,tick={},seed={},operation={:?},kind={:?},code={}",
+                        tick_clock.tick_index(),
+                        session.seed,
+                        error.operation,
+                        error.kind,
+                        error.code
+                    ),
+                ),
+            }
+            log.flush(storage);
+        }
+
         if stats.update_window(frame_end)
             || frame_end.saturating_sub(last_hud_update) >= METRIC_INTERVAL_MICROS
         {
@@ -2629,22 +2698,15 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
 
     let snapshot = player.snapshot().map_err(player_error)?;
     if let Some(session) = generated_session.as_ref() {
-        world.save_generated_chunks(storage, &mut heap, None)?;
-        let now_millis = wall_clock_unix_millis()?;
-        session
-            .paths
-            .save_player_state(
-                storage,
-                RUNTIME_PLAYER_NAME,
-                LegacyPlayerSaveState {
-                    motion: legacy_player_motion_state(&player),
-                    inventory: Some(legacy_player_inventory(&hotbar)),
-                },
-                NbtLimits::DEFAULT,
-                CompressionLimits::DEFAULT,
-            )
-            .map_err(|error| world_directory_error(error, Operation::Write))?;
-        save_generated_world_metadata(storage, session, spawn, now_millis)?;
+        save_generated_session(
+            storage,
+            &mut world,
+            &mut heap,
+            session,
+            spawn,
+            &player,
+            &hotbar,
+        )?;
         log.line(
             storage,
             format_args!(

@@ -86,6 +86,39 @@ pub trait Clock {
     fn now_micros(&mut self) -> PlatformResult<u64>;
 }
 
+/// Fixed interval timer driven by monotonic microseconds.
+///
+/// A due check records the attempt time, so a failed periodic operation waits
+/// one full interval before it retries instead of running every frame.
+pub struct IntervalTimer {
+    interval_micros: u64,
+    last_attempt_micros: u64,
+}
+
+impl IntervalTimer {
+    /// Creates a timer that becomes due `interval_micros` after `now_micros`.
+    /// A zero interval is rejected to prevent an every-frame retry loop.
+    pub const fn new(interval_micros: u64, now_micros: u64) -> Option<Self> {
+        if interval_micros == 0 {
+            None
+        } else {
+            Some(Self {
+                interval_micros,
+                last_attempt_micros: now_micros,
+            })
+        }
+    }
+
+    /// Returns true once the interval elapses and starts the next interval.
+    pub fn due(&mut self, now_micros: u64) -> bool {
+        if now_micros.saturating_sub(self.last_attempt_micros) < self.interval_micros {
+            return false;
+        }
+        self.last_attempt_micros = now_micros;
+        true
+    }
+}
+
 /// Validates a backend clock and rejects regressions without altering the last
 /// accepted timestamp. This keeps suspend handling explicit at the caller.
 pub struct MonotonicClock<C> {
