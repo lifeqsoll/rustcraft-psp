@@ -1209,8 +1209,15 @@ fn upload_window_meshes_from_store(
             {
                 continue;
             }
-            let mesh = ChunkMesh::build(chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
-                .map_err(mesh_error)?;
+            let mesh = ChunkMesh::build_in_window(
+                chunks,
+                chunk,
+                section_y,
+                CHUNK_MESH_VERTEX_BUDGET,
+                window,
+                center,
+            )
+            .map_err(mesh_error)?;
             for (source_vertices, pass) in [
                 (mesh.vertices(), RenderPass::Opaque),
                 (mesh.cutout_vertices(), RenderPass::Cutout),
@@ -1704,8 +1711,15 @@ fn preflight_window_meshes(
             {
                 continue;
             }
-            let mesh = ChunkMesh::build(chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
-                .map_err(mesh_error)?;
+            let mesh = ChunkMesh::build_in_window(
+                chunks,
+                chunk,
+                section_y,
+                CHUNK_MESH_VERTEX_BUDGET,
+                window,
+                center,
+            )
+            .map_err(mesh_error)?;
             mesh_count += usize::from(!mesh.vertices().is_empty());
             mesh_count += usize::from(!mesh.cutout_vertices().is_empty());
             if mesh_count > SAVED_WORLD_MESHES {
@@ -2391,7 +2405,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     {
         restore_creative_hotbar(inventory)?
     } else if cfg!(feature = "inventory-preview") {
-        CreativeHotbar::empty()
+        let mut slots = *CreativeHotbar::default().slots();
+        slots[0] = None;
+        CreativeHotbar::from_slots(slots, 0).map_err(|_| invalid_error(Operation::Render))?
     } else {
         CreativeHotbar::default()
     };
@@ -2605,9 +2621,22 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             );
             tick_clock.resync_after_suspend(now);
             update_hud = true;
+            let (carried_state, carried_count) = creative_inventory
+                .carried_stack()
+                .map(|stack| (stack.block_state().raw(), stack.count()))
+                .unwrap_or((0, 0));
+            let hotbar_slot = hotbar.selected_slot();
+            let (hotbar_state, hotbar_count) = hotbar.slots()[usize::from(hotbar_slot)]
+                .map(|stack| (stack.block_state().raw(), stack.count()))
+                .unwrap_or((0, 0));
             log.line(
                 storage,
-                format_args!("inventory_toggle,applied=true,open={inventory_open}"),
+                format_args!(
+                    "inventory_toggle,applied=true,open={inventory_open},selection={:?},tab={:?},scroll_row={},hotbar_slot={hotbar_slot},hotbar_state={hotbar_state},hotbar_count={hotbar_count},carried_state={carried_state},carried_count={carried_count}",
+                    creative_inventory.selection(),
+                    creative_inventory.tab(),
+                    creative_inventory.scroll_row()
+                ),
             );
         }
 

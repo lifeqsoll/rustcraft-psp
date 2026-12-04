@@ -7,6 +7,7 @@ use crate::chunks::{
     BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkMeshToken, ChunkStore,
 };
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
+use crate::streaming::ChunkWindow;
 use crate::texture_atlas::TextureTile;
 use crate::world::{BlockPos, ChunkPos};
 
@@ -42,6 +43,7 @@ pub struct ChunkMesh {
     cutout_vertices: Vec<MeshVertex>,
     source_revision: u64,
     neighbor_tokens: [(ChunkPos, Option<ChunkMeshToken>); 8],
+    visible_neighbors: [bool; 8],
 }
 
 impl ChunkMesh {
@@ -50,6 +52,36 @@ impl ChunkMesh {
         handle: ChunkHandle,
         section_y: u8,
         vertex_budget: usize,
+    ) -> Result<Self, ChunkMeshError> {
+        Self::build_inner(chunks, handle, section_y, vertex_budget, None)
+    }
+
+    /// Builds a section mesh as it will be drawn in `window` after transition.
+    /// Resident guard chunks outside that window must not occlude its boundary
+    /// faces or affect stair-corner shape queries.
+    pub fn build_in_window(
+        chunks: &ChunkStore,
+        handle: ChunkHandle,
+        section_y: u8,
+        vertex_budget: usize,
+        window: ChunkWindow,
+        center: ChunkPos,
+    ) -> Result<Self, ChunkMeshError> {
+        Self::build_inner(
+            chunks,
+            handle,
+            section_y,
+            vertex_budget,
+            Some((window, center)),
+        )
+    }
+
+    fn build_inner(
+        chunks: &ChunkStore,
+        handle: ChunkHandle,
+        section_y: u8,
+        vertex_budget: usize,
+        visible_window: Option<(ChunkWindow, ChunkPos)>,
     ) -> Result<Self, ChunkMeshError> {
         if usize::from(section_y) >= 16 {
             return Err(ChunkMeshError::Chunk(ChunkError::InvalidSectionY));
@@ -62,10 +94,17 @@ impl ChunkMesh {
         }
 
         let chunk_position = chunks.position(handle)?;
+        if visible_window.is_some_and(|(window, center)| !window.contains(center, chunk_position)) {
+            return Err(ChunkMeshError::ChunkNotReady);
+        }
         let chunk_origin = chunk_position
             .block_origin()
             .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
         let origin = BlockPos::new(chunk_origin.x, i32::from(section_y) * 16, chunk_origin.z);
+        let mesh_world = MeshWorld {
+            chunks,
+            visible_window,
+        };
         let neighbor_offsets = [
             (-1, 0),
             (1, 0),
@@ -77,6 +116,7 @@ impl ChunkMesh {
             (1, 1),
         ];
         let mut neighbor_tokens = [(ChunkPos::new(0, 0), None); 8];
+        let mut visible_neighbors = [true; 8];
         for (index, (dx, dz)) in neighbor_offsets.into_iter().enumerate() {
             let position = ChunkPos::new(
                 chunk_position
@@ -88,7 +128,13 @@ impl ChunkMesh {
                     .checked_add(dz)
                     .ok_or(ChunkMeshError::ArithmeticOverflow)?,
             );
-            neighbor_tokens[index] = (position, chunks.mesh_token(position));
+            let visible =
+                visible_window.is_none_or(|(window, center)| window.contains(center, position));
+            visible_neighbors[index] = visible;
+            neighbor_tokens[index] = (
+                position,
+                visible.then(|| chunks.mesh_token(position)).flatten(),
+            );
         }
         let mut vertices = Vec::new();
         vertices
@@ -122,7 +168,7 @@ impl ChunkMesh {
                         )?;
                         continue;
                     }
-                    let shape = shape_for_state(chunks, block, state)?;
+                    let shape = shape_for_mesh_world(&mesh_world, block, state)?;
                     if shape.is_empty() {
                         continue;
                     }
@@ -134,9 +180,9 @@ impl ChunkMesh {
                                 let neighbor = block
                                     .offset_checked(dx, dy, dz)
                                     .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
-                                match chunks.block(neighbor) {
+                                match mesh_world.block(neighbor) {
                                     BlockQuery::Loaded(neighbor_state) => {
-                                        shape_for_state(chunks, neighbor, neighbor_state)?
+                                        shape_for_mesh_world(&mesh_world, neighbor, neighbor_state)?
                                     }
                                     // Preserve the established section-boundary behavior:
                                     // an unloaded edge is exposed, world height is occluded.
@@ -194,6 +240,7 @@ impl ChunkMesh {
             cutout_vertices,
             source_revision: chunks.revision(handle)?,
             neighbor_tokens,
+            visible_neighbors,
         })
     }
 
@@ -227,7 +274,8 @@ impl ChunkMesh {
         }
         self.neighbor_tokens
             .iter()
-            .any(|(position, token)| chunks.mesh_token(*position) != *token)
+            .zip(self.visible_neighbors)
+            .any(|((position, token), visible)| visible && chunks.mesh_token(*position) != *token)
     }
 
     pub fn view(&self) -> MeshView<'_> {
@@ -239,6 +287,25 @@ impl ChunkMesh {
 
     pub fn draw_command(&self) -> DrawMeshCommand<'_> {
         DrawMeshCommand { mesh: self.view() }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MeshWorld<'a> {
+    chunks: &'a ChunkStore,
+    visible_window: Option<(ChunkWindow, ChunkPos)>,
+}
+
+impl MeshWorld<'_> {
+    fn block(self, position: BlockPos) -> BlockQuery {
+        if self
+            .visible_window
+            .is_some_and(|(window, center)| !window.contains(center, position.chunk()))
+        {
+            BlockQuery::Unloaded
+        } else {
+            self.chunks.block(position)
+        }
     }
 }
 
@@ -351,6 +418,21 @@ pub(crate) fn shape_for_state(
     position: BlockPos,
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
+    shape_for_mesh_world(
+        &MeshWorld {
+            chunks,
+            visible_window: None,
+        },
+        position,
+        state,
+    )
+}
+
+fn shape_for_mesh_world(
+    world: &MeshWorld<'_>,
+    position: BlockPos,
+    state: BlockState,
+) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
         0 | 8..=11 | 31 | 83 => BlockShape::EMPTY,
         1
@@ -382,7 +464,7 @@ pub(crate) fn shape_for_state(
         | 155 => BlockShape::FULL,
         44 if state.metadata() & 0x08 == 0 => BlockShape::LOWER_SLAB,
         44 => BlockShape::UPPER_SLAB,
-        id if is_stair_id(id) => stair_shape(chunks, position, state)?,
+        id if is_stair_id(id) => stair_shape(world, position, state)?,
         _ => return Err(ChunkMeshError::UnsupportedBlockState(state)),
     };
     Ok(shape)
@@ -542,7 +624,7 @@ const fn stair_facing(orientation: u8) -> (i32, i32) {
 }
 
 fn stair_shape(
-    chunks: &ChunkStore,
+    world: &MeshWorld<'_>,
     position: BlockPos,
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
@@ -569,12 +651,12 @@ fn stair_shape(
 
     let facing = stair_facing(orientation);
     let front = offset_horizontal(position, facing)?;
-    if let Some(neighbor_orientation) = matching_stair_neighbor(chunks, front, metadata)?
+    if let Some(neighbor_orientation) = matching_stair_neighbor(world, front, metadata)?
         .filter(|neighbor_orientation| (orientation < 2) != (*neighbor_orientation < 2))
     {
         let neighbor_facing = stair_facing(neighbor_orientation);
         let blocker = offset_horizontal(position, (-neighbor_facing.0, -neighbor_facing.1))?;
-        if !has_exact_stair_metadata(chunks, blocker, metadata)? {
+        if !has_exact_stair_metadata(world, blocker, metadata)? {
             return Ok(BlockShape(
                 base | stair_corner_bit(facing, neighbor_facing, step_y),
             ));
@@ -583,12 +665,12 @@ fn stair_shape(
 
     let back = offset_horizontal(position, (-facing.0, -facing.1))?;
     let mut result = base | step;
-    if let Some(neighbor_orientation) = matching_stair_neighbor(chunks, back, metadata)?
+    if let Some(neighbor_orientation) = matching_stair_neighbor(world, back, metadata)?
         .filter(|neighbor_orientation| (orientation < 2) != (*neighbor_orientation < 2))
     {
         let neighbor_facing = stair_facing(neighbor_orientation);
         let blocker = offset_horizontal(position, neighbor_facing)?;
-        if !has_exact_stair_metadata(chunks, blocker, metadata)? {
+        if !has_exact_stair_metadata(world, blocker, metadata)? {
             result |= stair_corner_bit((-facing.0, -facing.1), neighbor_facing, step_y);
         }
     }
@@ -605,10 +687,10 @@ fn offset_horizontal(
 }
 
 fn queried_state(
-    chunks: &ChunkStore,
+    world: &MeshWorld<'_>,
     position: BlockPos,
 ) -> Result<Option<BlockState>, ChunkMeshError> {
-    match chunks.block(position) {
+    match world.block(position) {
         BlockQuery::Loaded(state) => Ok(Some(state)),
         BlockQuery::Unloaded | BlockQuery::OutOfBounds => Ok(None),
         BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
@@ -616,11 +698,11 @@ fn queried_state(
 }
 
 fn matching_stair_neighbor(
-    chunks: &ChunkStore,
+    world: &MeshWorld<'_>,
     position: BlockPos,
     metadata: u8,
 ) -> Result<Option<u8>, ChunkMeshError> {
-    let Some(state) = queried_state(chunks, position)? else {
+    let Some(state) = queried_state(world, position)? else {
         return Ok(None);
     };
     if is_stair_id(state.legacy_id().raw()) && state.metadata() & 4 == metadata & 4 {
@@ -631,11 +713,11 @@ fn matching_stair_neighbor(
 }
 
 fn has_exact_stair_metadata(
-    chunks: &ChunkStore,
+    world: &MeshWorld<'_>,
     position: BlockPos,
     metadata: u8,
 ) -> Result<bool, ChunkMeshError> {
-    Ok(queried_state(chunks, position)?
+    Ok(queried_state(world, position)?
         .is_some_and(|state| is_stair_id(state.legacy_id().raw()) && state.metadata() == metadata))
 }
 
