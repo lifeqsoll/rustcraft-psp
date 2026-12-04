@@ -1,4 +1,10 @@
-use rustcraft_core::streaming::{ChunkWindow, ChunkWindowError, StreamingRetryGate};
+use rustcraft_core::blocks::BlockState;
+use rustcraft_core::chunks::{
+    ChunkError, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
+};
+use rustcraft_core::streaming::{
+    ChunkWindow, ChunkWindowError, StreamingRetryGate, StreamingTransition,
+};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
 #[test]
@@ -194,4 +200,58 @@ fn failed_transition_retry_deadline_saturates_at_the_tick_limit() {
     retry.schedule(u64::MAX - 5);
     assert!(retry.should_wait(u64::MAX - 1));
     assert!(!retry.should_wait(u64::MAX));
+}
+
+#[test]
+fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
+    let center = ChunkPos::new(0, 0);
+    let target = ChunkPos::new(1, 0);
+    let outgoing = ChunkPos::new(-1, 0);
+    let block = BlockPos::new(-1, 1, 1);
+    let mut transition = StreamingTransition::new(center);
+    transition.begin(target);
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
+    let handle = chunks.request_chunk(outgoing).unwrap();
+    chunks.enqueue_generation(handle).unwrap();
+    let job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for state in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, state).unwrap();
+    }
+    chunks.set_block(block, BlockState::from_raw(4)).unwrap();
+
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
+        .unwrap();
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::Saving)
+        .unwrap();
+    chunks.finish_save_failure(handle).unwrap();
+    transition.fail(outgoing, 100);
+
+    assert!(transition.wait_for_retry(119));
+    assert!(!transition.commit(target));
+    assert_eq!(transition.committed_center(), center);
+    assert_eq!(chunks.position(handle), Ok(outgoing));
+    assert!(chunks.is_dirty(handle).unwrap());
+    assert_eq!(chunks.evict_clean(handle), Err(ChunkError::DirtyChunk));
+
+    assert!(!transition.wait_for_retry(120));
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
+        .unwrap();
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::Saving)
+        .unwrap();
+    chunks.mark_saved_after_commit(handle).unwrap();
+    chunks.evict_clean(handle).unwrap();
+    assert!(transition.commit(target));
+    assert_eq!(transition.committed_center(), target);
 }

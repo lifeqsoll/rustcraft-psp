@@ -23,7 +23,7 @@ use rustcraft_core::{
     },
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
-    streaming::{ChunkWindow, StreamingRetryGate},
+    streaming::{ChunkWindow, StreamingTransition},
     texture_atlas::{TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH},
     world::{BlockPos, ChunkPos, RegionPos},
     worldgen::{
@@ -89,11 +89,8 @@ struct InteractiveWorld {
     chunk_handles: Vec<ChunkHandle>,
     meshes: Vec<WorldMesh>,
     window: ChunkWindow,
-    window_center: ChunkPos,
-    transition_center: Option<ChunkPos>,
+    streaming_transition: StreamingTransition,
     region_cache: Option<CachedRegion>,
-    blocked_position: Option<ChunkPos>,
-    stream_retry_gate: StreamingRetryGate,
     generator: Option<LegacyOverworldGenerator>,
     generated_seed: Option<i64>,
     generated_paths: Option<LegacyWorldPaths>,
@@ -212,11 +209,8 @@ impl InteractiveWorld {
                 chunk_handles,
                 meshes,
                 window,
-                window_center: center,
-                transition_center: None,
+                streaming_transition: StreamingTransition::new(center),
                 region_cache: None,
-                blocked_position: None,
-                stream_retry_gate: StreamingRetryGate::default(),
                 generator: None,
                 generated_seed: None,
                 generated_paths: None,
@@ -354,11 +348,8 @@ impl InteractiveWorld {
                 chunk_handles,
                 meshes,
                 window,
-                window_center: center,
-                transition_center: None,
+                streaming_transition: StreamingTransition::new(center),
                 region_cache,
-                blocked_position: None,
-                stream_retry_gate: StreamingRetryGate::default(),
                 generator: Some(generator),
                 generated_seed: Some(seed),
                 generated_paths: Some(paths),
@@ -383,7 +374,9 @@ impl InteractiveWorld {
             .map_err(|_| allocation_error())?;
         for &handle in &self.chunk_handles {
             let position = self.chunks.position(handle).map_err(chunk_error)?;
-            if !self.window.contains(self.window_center, position)
+            if !self
+                .window
+                .contains(self.streaming_transition.committed_center(), position)
                 || only.is_some_and(|requested| requested != handle)
                 || !self.chunks.is_dirty(handle).map_err(chunk_error)?
             {
@@ -405,7 +398,10 @@ impl InteractiveWorld {
             .ok_or_else(|| invalid_error(Operation::Write))?;
         for &handle in &self.chunk_handles {
             let position = self.chunks.position(handle).map_err(chunk_error)?;
-            if !self.window.contains(self.window_center, position) {
+            if !self
+                .window
+                .contains(self.streaming_transition.committed_center(), position)
+            {
                 continue;
             }
             if source_chunks.len() == CHUNK_WINDOW_CHUNKS {
@@ -666,11 +662,8 @@ impl InteractiveWorld {
             meshes: Vec::new(),
             window: ChunkWindow::new(CHUNK_WINDOW_RADIUS)
                 .map_err(|_| invalid_error(Operation::Memory))?,
-            window_center: ChunkPos::new(0, 0),
-            transition_center: None,
+            streaming_transition: StreamingTransition::new(ChunkPos::new(0, 0)),
             region_cache: None,
-            blocked_position: None,
-            stream_retry_gate: StreamingRetryGate::default(),
             generator: None,
             generated_seed: None,
             generated_paths: None,
@@ -687,7 +680,11 @@ impl InteractiveWorld {
         }
         self.meshes.clear();
 
-        self.upload_window_meshes(renderer, texture, self.window_center)
+        self.upload_window_meshes(
+            renderer,
+            texture,
+            self.streaming_transition.committed_center(),
+        )
     }
 
     fn upload_window_meshes(
@@ -760,28 +757,29 @@ impl InteractiveWorld {
         current_tick: u64,
     ) -> PlatformResult<StreamProgress> {
         let player_chunk = player_chunk(player_position)?;
-        if self.transition_center.is_none()
-            && !self.window.contains(self.window_center, player_chunk)
+        if self.streaming_transition.target_center().is_none()
+            && !self
+                .window
+                .contains(self.streaming_transition.committed_center(), player_chunk)
         {
-            self.transition_center =
-                Some(ChunkWindow::next_center(self.window_center, player_chunk));
-            self.blocked_position = None;
-            self.stream_retry_gate.reset();
+            self.streaming_transition.begin(ChunkWindow::next_center(
+                self.streaming_transition.committed_center(),
+                player_chunk,
+            ));
         }
-        let Some(center) = self.transition_center else {
+        let Some(center) = self.streaming_transition.target_center() else {
             return Ok(StreamProgress {
                 transitioning: false,
                 event: None,
             });
         };
-        if self.blocked_position.is_some() {
-            if self.stream_retry_gate.should_wait(current_tick) {
-                return Ok(StreamProgress {
-                    transitioning: true,
-                    event: None,
-                });
-            }
-            self.blocked_position = None;
+        if self.streaming_transition.blocked_position().is_some()
+            && self.streaming_transition.wait_for_retry(current_tick)
+        {
+            return Ok(StreamProgress {
+                transitioning: true,
+                event: None,
+            });
         }
 
         let mut current = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
@@ -991,10 +989,9 @@ impl InteractiveWorld {
             self.clear_meshes(renderer)?;
             return Err(error);
         }
-        self.window_center = center;
-        self.transition_center = None;
-        self.blocked_position = None;
-        self.stream_retry_gate.reset();
+        if !self.streaming_transition.commit(center) {
+            return Err(invalid_error(Operation::Memory));
+        }
         Ok(StreamProgress {
             transitioning: false,
             event: Some(StreamEvent::Committed(center)),
@@ -1002,8 +999,7 @@ impl InteractiveWorld {
     }
 
     fn block_streaming(&mut self, position: ChunkPos, current_tick: u64) {
-        self.blocked_position = Some(position);
-        self.stream_retry_gate.schedule(current_tick);
+        self.streaming_transition.fail(position, current_tick);
     }
 
     fn clear_meshes(&mut self, renderer: &mut HardwareRenderer) -> PlatformResult<()> {
@@ -2105,15 +2101,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 Ok(count) => count,
                 Err(CollisionQueryError::Unloaded) => {
                     let player_chunk = player_chunk(player.position())?;
-                    if world.transition_center.is_none() {
-                        let center = if world.window.contains(world.window_center, player_chunk) {
+                    if world.streaming_transition.target_center().is_none() {
+                        let committed_center = world.streaming_transition.committed_center();
+                        let center = if world.window.contains(committed_center, player_chunk) {
                             player_chunk
                         } else {
-                            ChunkWindow::next_center(world.window_center, player_chunk)
+                            ChunkWindow::next_center(committed_center, player_chunk)
                         };
-                        world.transition_center = Some(center);
-                        world.blocked_position = None;
-                        world.stream_retry_gate.reset();
+                        world.streaming_transition.begin(center);
                     }
                     streaming.transitioning = true;
                     update_hud = true;

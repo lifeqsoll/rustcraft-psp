@@ -41,6 +41,83 @@ impl StreamingRetryGate {
     }
 }
 
+/// Tracks the committed center and the one window shift currently being staged.
+///
+/// Failed transitions stay attached to their target until the retry deadline
+/// opens. A blocked or mismatched target cannot be committed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingTransition {
+    committed_center: ChunkPos,
+    target_center: Option<ChunkPos>,
+    blocked_position: Option<ChunkPos>,
+    retry_gate: StreamingRetryGate,
+}
+
+impl StreamingTransition {
+    pub const fn new(committed_center: ChunkPos) -> Self {
+        Self {
+            committed_center,
+            target_center: None,
+            blocked_position: None,
+            retry_gate: StreamingRetryGate {
+                retry_after_tick: None,
+            },
+        }
+    }
+
+    pub const fn committed_center(self) -> ChunkPos {
+        self.committed_center
+    }
+
+    pub const fn target_center(self) -> Option<ChunkPos> {
+        self.target_center
+    }
+
+    pub const fn blocked_position(self) -> Option<ChunkPos> {
+        self.blocked_position
+    }
+
+    /// Begins staging a window shift and clears failure state from an old shift.
+    pub fn begin(&mut self, target_center: ChunkPos) {
+        self.target_center = Some(target_center);
+        self.blocked_position = None;
+        self.retry_gate.reset();
+    }
+
+    /// Records a failed load/save attempt and schedules its next attempt.
+    pub fn fail(&mut self, position: ChunkPos, current_tick: u64) {
+        self.blocked_position = Some(position);
+        self.retry_gate.schedule(current_tick);
+    }
+
+    /// Returns whether the current transition must still wait.
+    ///
+    /// When the deadline opens, the blocked marker is cleared so the caller can
+    /// retry the pending work during this call.
+    pub fn wait_for_retry(&mut self, current_tick: u64) -> bool {
+        if self.blocked_position.is_none() {
+            return false;
+        }
+        if self.retry_gate.should_wait(current_tick) {
+            true
+        } else {
+            self.blocked_position = None;
+            false
+        }
+    }
+
+    /// Commits `target_center` only for the active, unblocked transition.
+    pub fn commit(&mut self, target_center: ChunkPos) -> bool {
+        if self.target_center != Some(target_center) || self.blocked_position.is_some() {
+            return false;
+        }
+        self.committed_center = target_center;
+        self.target_center = None;
+        self.retry_gate.reset();
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChunkWindowError {
     RadiusOutOfRange,
