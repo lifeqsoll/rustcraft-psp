@@ -15,12 +15,11 @@ use rustcraft_platform_api::{
 };
 use rustcraft_save_anvil::{
     CompressionKind, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
-    LegacyChunkBlockArrays, LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
-    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacySectionBlockArrays, LegacyWorldPaths,
-    NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
-    build_legacy_generated_chunk_nbt, commit_region_write, compress, encode,
-    export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
-    prepare_chunk_write, read_region_snapshot_recovering,
+    LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
+    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldPaths, NamedTag, NbtLimits,
+    NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag, build_legacy_generated_chunk_nbt,
+    commit_region_write, compress, encode, export_chunk_block_arrays, import_region_chunk,
+    legacy_152_block_light_properties, prepare_chunk_write, read_region_snapshot_recovering,
 };
 
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
@@ -786,15 +785,32 @@ fn creative_catalog_creates_selected_slot_and_reopens_it_without_touching_legacy
         .unwrap();
 
     let saved_chunk_position = ChunkPos::new(-1, -1);
-    let expected_chunk = LegacyChunkBlockArrays {
-        position: saved_chunk_position,
-        sections: vec![LegacySectionBlockArrays {
-            y: 4,
-            blocks: vec![1; 4096],
-            data: vec![0; 2048],
-            add: None,
-        }],
-    };
+    let mut generator =
+        LegacyOverworldGenerator::new(selected_seed, LegacyWorldType::Default).unwrap();
+    let mut generated_chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let generated_handle = generated_chunks
+        .request_chunk(saved_chunk_position)
+        .unwrap();
+    generator
+        .populate_chunk_store(
+            &mut generated_chunks,
+            generated_handle,
+            saved_chunk_position,
+        )
+        .unwrap();
+    for next in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        generated_chunks
+            .advance_lifecycle(generated_handle, next)
+            .unwrap();
+    }
+    let expected_chunk = export_chunk_block_arrays(&generated_chunks, generated_handle).unwrap();
+    let generated_biomes = generator
+        .biome_ids_for_chunk(saved_chunk_position.x, saved_chunk_position.z)
+        .unwrap();
     let mut opacity_by_block_id = [0; 4096];
     for (block_id, opacity) in opacity_by_block_id.iter_mut().enumerate().skip(1) {
         if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
@@ -804,7 +820,7 @@ fn creative_catalog_creates_selected_slot_and_reopens_it_without_touching_legacy
     let generated_document = build_legacy_generated_chunk_nbt(
         vec![LegacyGeneratedChunkData {
             blocks: expected_chunk.clone(),
-            biomes: vec![1; 256],
+            biomes: generated_biomes,
         }],
         19,
         &opacity_by_block_id,
