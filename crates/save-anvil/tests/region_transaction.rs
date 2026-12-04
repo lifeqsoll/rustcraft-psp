@@ -3,6 +3,7 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 use rustcraft_core::blocks::BlockState;
+use rustcraft_core::chunk_mesh::ChunkMesh;
 use rustcraft_core::chunks::{
     BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
 };
@@ -770,6 +771,22 @@ fn seeded_window_saves_dirty_chunks_before_reimport_across_signed_cardinal_edges
         .set_block(south_block, BlockState::from_raw(3))
         .unwrap();
 
+    let mut expected_meshes = Vec::new();
+    for position in [west_chunk, south_chunk] {
+        let (_, handle) = residents
+            .iter()
+            .find(|(resident, _)| *resident == position)
+            .copied()
+            .unwrap();
+        let mesh =
+            ChunkMesh::build_in_window(&chunks, handle, 4, 8192, window, initial_center).unwrap();
+        expected_meshes.push((
+            position,
+            mesh.vertices().to_vec(),
+            mesh.cutout_vertices().to_vec(),
+        ));
+    }
+
     let mut opacity_by_block_id = [0_u8; 4096];
     for (block_id, opacity) in opacity_by_block_id.iter_mut().enumerate().skip(1) {
         if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
@@ -919,6 +936,25 @@ fn seeded_window_saves_dirty_chunks_before_reimport_across_signed_cardinal_edges
         chunks.block(south_block),
         BlockQuery::Loaded(BlockState::from_raw(3))
     );
+    for (position, expected_opaque, expected_cutout) in expected_meshes {
+        let (_, handle) = residents
+            .iter()
+            .find(|(resident, _)| *resident == position)
+            .copied()
+            .unwrap();
+        let mesh =
+            ChunkMesh::build_in_window(&chunks, handle, 4, 8192, window, initial_center).unwrap();
+        assert_eq!(
+            mesh.vertices(),
+            expected_opaque,
+            "opaque section mesh changed after Anvil reload at {position:?}"
+        );
+        assert_eq!(
+            mesh.cutout_vertices(),
+            expected_cutout,
+            "cutout section mesh changed after Anvil reload at {position:?}"
+        );
+    }
     assert!(storage.get(JOURNAL_PATH).is_none());
 }
 
