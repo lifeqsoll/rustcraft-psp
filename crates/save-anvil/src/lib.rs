@@ -24,8 +24,9 @@ pub use chunk_import::{
     ChunkImportError, ChunkImportReport, ChunkSchemaError, SectionArrayField, import_region_chunk,
 };
 pub use chunk_nbt::{
-    ChunkNbtBuildError, LegacyChunkNbtMetadata, LegacyScheduledBlockTick, LegacySectionLightArrays,
-    build_legacy_chunk_nbt,
+    ChunkNbtBuildError, ChunkNbtRewriteError, LegacyChunkNbtMetadata, LegacyScheduledBlockTick,
+    LegacySectionLightArrays, build_legacy_chunk_nbt,
+    rewrite_legacy_chunk_blocks_preserving_fields,
 };
 pub use compaction::{CompactionError, compact_region, recover_region_compaction};
 pub use compression::{CompressionError, CompressionKind, CompressionLimits, compress, decompress};

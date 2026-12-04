@@ -6,10 +6,11 @@ use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 use rustcraft_save_anvil::{
-    CompressionKind, CompressionLimits, LegacyChunkNbtMetadata, LegacyScheduledBlockTick,
+    ChunkNbtRewriteError, CompressionKind, CompressionLimits, LegacyChunkBlockArrays,
+    LegacyChunkNbtMetadata, LegacyScheduledBlockTick, LegacySectionBlockArrays,
     LegacySectionLightArrays, NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, Tag,
     TagType, build_legacy_chunk_nbt, compress, decode, encode, export_chunk_block_arrays,
-    import_region_chunk,
+    import_region_chunk, rewrite_legacy_chunk_blocks_preserving_fields,
 };
 
 const CHUNK: ChunkPos = ChunkPos::new(-2, -1);
@@ -75,6 +76,78 @@ fn metadata() -> LegacyChunkNbtMetadata {
             priority: 1,
         }]),
     }
+}
+
+fn existing_section(y: u8) -> Tag {
+    Tag::Compound(vec![
+        named("Y", Tag::Byte(y as i8)),
+        named("Blocks", Tag::ByteArray(vec![0x5a; 4096])),
+        named("Add", Tag::ByteArray(vec![0xa5; 2048])),
+        named("Data", Tag::ByteArray(vec![0x3c; 2048])),
+        named("BlockLight", Tag::ByteArray(vec![0x12; 2048])),
+        named("SkyLight", Tag::ByteArray(vec![0x34; 2048])),
+        named("UnknownSectionField", Tag::Long(i64::from(y))),
+    ])
+}
+
+fn existing_chunk_document(section_ys: &[u8]) -> NamedTag {
+    let sections = section_ys.iter().copied().map(existing_section).collect();
+    named(
+        "",
+        Tag::Compound(vec![
+            named(
+                "UnknownRootField",
+                Tag::String(NbtString::from_utf8("root")),
+            ),
+            named(
+                "Level",
+                Tag::Compound(vec![
+                    named("xPos", Tag::Int(CHUNK.x)),
+                    named("zPos", Tag::Int(CHUNK.z)),
+                    named("HeightMap", Tag::IntArray(vec![7; 256])),
+                    named("Biomes", Tag::ByteArray(vec![9; 256])),
+                    named(
+                        "Sections",
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: sections,
+                        },
+                    ),
+                    named(
+                        "Entities",
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: vec![Tag::Compound(vec![named(
+                                "UnknownEntityField",
+                                Tag::Int(3),
+                            )])],
+                        },
+                    ),
+                    named(
+                        "TileEntities",
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: vec![Tag::Compound(vec![named(
+                                "UnknownTileField",
+                                Tag::Int(4),
+                            )])],
+                        },
+                    ),
+                    named(
+                        "TileTicks",
+                        Tag::List {
+                            element_type: TagType::Compound,
+                            values: vec![Tag::Compound(vec![named(
+                                "unknownTickField",
+                                Tag::Int(5),
+                            )])],
+                        },
+                    ),
+                    named("UnknownLevelField", Tag::Long(6)),
+                ]),
+            ),
+        ]),
+    )
 }
 
 fn region_with_chunk(chunk_nbt: &NamedTag, position: ChunkPos) -> Vec<u8> {
@@ -541,4 +614,200 @@ fn rejects_unrepresentable_chunk_coordinates_and_too_small_array_limits() {
         ),
         Err(rustcraft_save_anvil::ChunkNbtBuildError::Nbt(_))
     ));
+}
+
+#[test]
+fn rewrites_block_arrays_and_preserves_existing_chunk_metadata_and_unknown_fields() {
+    let (chunks, handle) = ready_chunk();
+    let arrays = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let rewritten = rewrite_legacy_chunk_blocks_preserving_fields(
+        existing_chunk_document(&[0]),
+        arrays.clone(),
+        Vec::new(),
+        NbtLimits::DEFAULT,
+    )
+    .unwrap();
+    let root_fields = match &rewritten.payload {
+        Tag::Compound(fields) => fields.as_slice(),
+        _ => panic!("root must remain a compound"),
+    };
+    assert_eq!(
+        field(root_fields, "UnknownRootField"),
+        &Tag::String(NbtString::from_utf8("root"))
+    );
+    let fields = level_fields(&rewritten);
+    assert_eq!(field(fields, "HeightMap"), &Tag::IntArray(vec![7; 256]));
+    assert_eq!(field(fields, "Biomes"), &Tag::ByteArray(vec![9; 256]));
+    assert_eq!(field(fields, "UnknownLevelField"), &Tag::Long(6));
+    assert!(matches!(field(fields, "Entities"), Tag::List { values, .. } if values.len() == 1));
+    assert!(matches!(field(fields, "TileEntities"), Tag::List { values, .. } if values.len() == 1));
+    assert!(matches!(field(fields, "TileTicks"), Tag::List { values, .. } if values.len() == 1));
+
+    let Tag::List { values, .. } = field(fields, "Sections") else {
+        panic!("Sections must remain a list");
+    };
+    let Tag::Compound(section) = &values[0] else {
+        panic!("section must remain a compound");
+    };
+    assert_eq!(
+        field(section, "Blocks"),
+        &Tag::ByteArray(arrays.sections[0].blocks.clone())
+    );
+    assert_eq!(
+        field(section, "Data"),
+        &Tag::ByteArray(arrays.sections[0].data.clone())
+    );
+    assert_eq!(
+        field(section, "Add"),
+        &Tag::ByteArray(arrays.sections[0].add.clone().unwrap())
+    );
+    assert_eq!(
+        field(section, "BlockLight"),
+        &Tag::ByteArray(vec![0x12; 2048])
+    );
+    assert_eq!(
+        field(section, "SkyLight"),
+        &Tag::ByteArray(vec![0x34; 2048])
+    );
+    assert_eq!(field(section, "UnknownSectionField"), &Tag::Long(0));
+}
+
+#[test]
+fn inserts_an_add_array_when_an_existing_section_gains_an_extended_block_id() {
+    let (chunks, handle) = ready_chunk();
+    let arrays = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let mut document = existing_chunk_document(&[0]);
+    let Tag::Compound(root) = &mut document.payload else {
+        panic!("root must be a compound");
+    };
+    let level = root
+        .iter_mut()
+        .find(|field| field.name.as_utf16() == "Level".encode_utf16().collect::<Vec<_>>())
+        .unwrap();
+    let Tag::Compound(level_tags) = &mut level.payload else {
+        panic!("Level must be a compound");
+    };
+    let sections = level_tags
+        .iter_mut()
+        .find(|field| field.name.as_utf16() == "Sections".encode_utf16().collect::<Vec<_>>())
+        .unwrap();
+    let Tag::List { values, .. } = &mut sections.payload else {
+        panic!("Sections must be a list");
+    };
+    let Tag::Compound(section) = &mut values[0] else {
+        panic!("section must be a compound");
+    };
+    section.retain(|field| field.name.as_utf16() != "Add".encode_utf16().collect::<Vec<_>>());
+
+    let rewritten = rewrite_legacy_chunk_blocks_preserving_fields(
+        document,
+        arrays.clone(),
+        Vec::new(),
+        NbtLimits::DEFAULT,
+    )
+    .unwrap();
+    let fields = level_fields(&rewritten);
+    let Tag::List { values, .. } = field(fields, "Sections") else {
+        panic!("Sections must be a list");
+    };
+    let Tag::Compound(section) = &values[0] else {
+        panic!("section must be a compound");
+    };
+    assert_eq!(
+        field(section, "Add"),
+        &Tag::ByteArray(arrays.sections[0].add.clone().unwrap())
+    );
+    let names: Vec<_> = section.iter().map(|field| field.name.as_utf16()).collect();
+    let blocks_index = names
+        .iter()
+        .position(|name| *name == "Blocks".encode_utf16().collect::<Vec<_>>())
+        .unwrap();
+    let add_index = names
+        .iter()
+        .position(|name| *name == "Add".encode_utf16().collect::<Vec<_>>())
+        .unwrap();
+    let data_index = names
+        .iter()
+        .position(|name| *name == "Data".encode_utf16().collect::<Vec<_>>())
+        .unwrap();
+    assert!(blocks_index < add_index && add_index < data_index);
+}
+
+#[test]
+fn retains_an_emptied_section_as_light_only_and_requires_light_for_new_sections() {
+    let block_only_section = LegacySectionBlockArrays {
+        y: 4,
+        blocks: vec![1; 4096],
+        data: vec![2; 2048],
+        add: None,
+    };
+    let arrays = LegacyChunkBlockArrays {
+        position: CHUNK,
+        sections: vec![block_only_section],
+    };
+    assert!(matches!(
+        rewrite_legacy_chunk_blocks_preserving_fields(
+            existing_chunk_document(&[0]),
+            arrays.clone(),
+            Vec::new(),
+            NbtLimits::DEFAULT,
+        ),
+        Err(ChunkNbtRewriteError::MissingSectionLighting(4))
+    ));
+
+    let rewritten = rewrite_legacy_chunk_blocks_preserving_fields(
+        existing_chunk_document(&[0, 2]),
+        arrays,
+        vec![lighting(4, 0x55, 0x66)],
+        NbtLimits::DEFAULT,
+    )
+    .unwrap();
+    let fields = level_fields(&rewritten);
+    let Tag::List { values, .. } = field(fields, "Sections") else {
+        panic!("Sections must be a list");
+    };
+    assert_eq!(values.len(), 3);
+    let Tag::Compound(emptied) = &values[0] else {
+        panic!("section 0 must be a compound");
+    };
+    let Tag::Compound(untouched_light) = &values[1] else {
+        panic!("section 2 must be a compound");
+    };
+    let Tag::Compound(new_section) = &values[2] else {
+        panic!("section 4 must be a compound");
+    };
+    assert_eq!(field(emptied, "Y"), &Tag::Byte(0));
+    assert_eq!(field(emptied, "Blocks"), &Tag::ByteArray(vec![0; 4096]));
+    assert_eq!(field(emptied, "Data"), &Tag::ByteArray(vec![0; 2048]));
+    assert!(
+        emptied
+            .iter()
+            .all(|tag| tag.name.as_utf16() != "Add".encode_utf16().collect::<Vec<_>>())
+    );
+    assert_eq!(field(untouched_light, "Y"), &Tag::Byte(2));
+    assert_eq!(
+        field(untouched_light, "Blocks"),
+        &Tag::ByteArray(vec![0; 4096])
+    );
+    assert_eq!(
+        field(untouched_light, "BlockLight"),
+        &Tag::ByteArray(vec![0x12; 2048])
+    );
+    assert_eq!(field(new_section, "Y"), &Tag::Byte(4));
+    assert_eq!(
+        field(new_section, "BlockLight"),
+        &Tag::ByteArray({
+            let mut v = vec![0; 2048];
+            v[0] = 0x55;
+            v
+        })
+    );
+    assert_eq!(
+        field(new_section, "SkyLight"),
+        &Tag::ByteArray({
+            let mut v = vec![0; 2048];
+            v[0] = 0x66;
+            v
+        })
+    );
 }

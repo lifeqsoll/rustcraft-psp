@@ -6,7 +6,10 @@
 use alloc::vec::Vec;
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
-use crate::{LegacyChunkBlockArrays, NamedTag, NbtError, NbtLimits, NbtString, Tag, TagType};
+use crate::{
+    LegacyChunkBlockArrays, LegacySectionBlockArrays, NamedTag, NbtError, NbtLimits, NbtString,
+    Tag, TagType,
+};
 
 const SECTION_COUNT: usize = 16;
 const BLOCKS_BYTES: usize = 4096;
@@ -62,6 +65,30 @@ pub enum ChunkNbtBuildError {
     TickOutsideChunk(BlockPos),
     TickYOutOfRange(BlockPos),
     InvalidBlockId(i32),
+    AllocationFailed,
+}
+
+/// Errors while replacing block arrays in an existing legacy chunk document.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChunkNbtRewriteError {
+    Nbt(NbtError),
+    ChunkCoordinateOutOfRange,
+    InvalidRoot,
+    MissingLevel,
+    DuplicateLevel,
+    InvalidLevel,
+    MissingField(&'static str),
+    DuplicateField(&'static str),
+    InvalidField(&'static str),
+    CoordinateMismatch,
+    InvalidSections,
+    InvalidSection,
+    InvalidSectionY,
+    DuplicateSection(u8),
+    InvalidBlockArrayLength(u8),
+    InvalidLightArrayLength(u8),
+    MissingSectionLighting(u8),
+    UnexpectedSectionLighting(u8),
     AllocationFailed,
 }
 
@@ -280,6 +307,346 @@ pub fn build_legacy_chunk_nbt(
         NbtString::default(),
         Tag::Compound(root_fields),
     ))
+}
+
+/// Replace only legacy section block arrays while preserving every other tag.
+///
+/// Existing sections retain their light arrays and unknown fields. Sections
+/// that become empty remain present as light-only sections with zeroed block
+/// and metadata arrays. A newly introduced section requires explicit light
+/// arrays; this function never fabricates those values.
+pub fn rewrite_legacy_chunk_blocks_preserving_fields(
+    mut document: NamedTag,
+    block_arrays: LegacyChunkBlockArrays,
+    mut new_section_lighting: Vec<LegacySectionLightArrays>,
+    limits: NbtLimits,
+) -> Result<NamedTag, ChunkNbtRewriteError> {
+    let chunk_position = block_arrays.position;
+    if chunk_position.block_origin().is_err() {
+        return Err(ChunkNbtRewriteError::ChunkCoordinateOutOfRange);
+    }
+
+    let mut replacement_sections: [Option<LegacySectionBlockArrays>; SECTION_COUNT] =
+        core::array::from_fn(|_| None);
+    for section in block_arrays.sections {
+        let y = usize::from(section.y);
+        if y >= SECTION_COUNT {
+            return Err(ChunkNbtRewriteError::InvalidSectionY);
+        }
+        if replacement_sections[y].is_some() {
+            return Err(ChunkNbtRewriteError::DuplicateSection(section.y));
+        }
+        if section.blocks.len() != BLOCKS_BYTES
+            || section.data.len() != NIBBLE_BYTES
+            || section
+                .add
+                .as_ref()
+                .is_some_and(|add| add.len() != NIBBLE_BYTES)
+        {
+            return Err(ChunkNbtRewriteError::InvalidBlockArrayLength(section.y));
+        }
+        replacement_sections[y] = Some(section);
+    }
+
+    let mut light_sections: [Option<LegacySectionLightArrays>; SECTION_COUNT] =
+        core::array::from_fn(|_| None);
+    for section in new_section_lighting.drain(..) {
+        let y = usize::from(section.y);
+        if y >= SECTION_COUNT {
+            return Err(ChunkNbtRewriteError::InvalidSectionY);
+        }
+        if light_sections[y].is_some() {
+            return Err(ChunkNbtRewriteError::DuplicateSection(section.y));
+        }
+        if section.block_light.len() != NIBBLE_BYTES || section.sky_light.len() != NIBBLE_BYTES {
+            return Err(ChunkNbtRewriteError::InvalidLightArrayLength(section.y));
+        }
+        light_sections[y] = Some(section);
+    }
+
+    let Tag::Compound(root_fields) = &mut document.payload else {
+        return Err(ChunkNbtRewriteError::InvalidRoot);
+    };
+    let level_index = match find_optional_field(root_fields, "Level") {
+        Ok(Some(index)) => index,
+        Ok(None) => return Err(ChunkNbtRewriteError::MissingLevel),
+        Err(ChunkNbtRewriteError::DuplicateField("Level")) => {
+            return Err(ChunkNbtRewriteError::DuplicateLevel);
+        }
+        Err(error) => return Err(error),
+    };
+    let Tag::Compound(level_fields) = &mut root_fields[level_index].payload else {
+        return Err(ChunkNbtRewriteError::InvalidLevel);
+    };
+    if read_int_field(level_fields, "xPos")? != chunk_position.x
+        || read_int_field(level_fields, "zPos")? != chunk_position.z
+    {
+        return Err(ChunkNbtRewriteError::CoordinateMismatch);
+    }
+
+    let sections_index = find_unique_field(level_fields, "Sections")?;
+    let Tag::List {
+        element_type,
+        values: section_values,
+    } = &mut level_fields[sections_index].payload
+    else {
+        return Err(ChunkNbtRewriteError::InvalidSections);
+    };
+    ensure_rewrite_collection(section_values.len(), limits)?;
+    if !section_values.is_empty() && *element_type != TagType::Compound {
+        return Err(ChunkNbtRewriteError::InvalidSections);
+    }
+
+    let mut existing_sections: [Option<Tag>; SECTION_COUNT] = core::array::from_fn(|_| None);
+    for tag in section_values.drain(..) {
+        let Tag::Compound(fields) = &tag else {
+            return Err(ChunkNbtRewriteError::InvalidSection);
+        };
+        let y = usize::from(read_section_y(fields)?);
+        if existing_sections[y].is_some() {
+            return Err(ChunkNbtRewriteError::DuplicateSection(y as u8));
+        }
+        validate_existing_section(fields, y as u8)?;
+        existing_sections[y] = Some(tag);
+    }
+
+    for y in 0..SECTION_COUNT {
+        if existing_sections[y].is_some() && light_sections[y].is_some() {
+            return Err(ChunkNbtRewriteError::UnexpectedSectionLighting(y as u8));
+        }
+        if existing_sections[y].is_none()
+            && replacement_sections[y].is_some()
+            && light_sections[y].is_none()
+        {
+            return Err(ChunkNbtRewriteError::MissingSectionLighting(y as u8));
+        }
+    }
+
+    let mut output_section_count = 0;
+    for y in 0..SECTION_COUNT {
+        if existing_sections[y].is_some()
+            || replacement_sections[y].is_some()
+            || light_sections[y].is_some()
+        {
+            output_section_count += 1;
+        }
+    }
+    ensure_rewrite_collection(output_section_count, limits)?;
+    if output_section_count != 0 {
+        ensure_rewrite_collection(BLOCKS_BYTES, limits)?;
+        ensure_rewrite_collection(NIBBLE_BYTES, limits)?;
+    }
+
+    let mut output_sections = Vec::new();
+    output_sections
+        .try_reserve_exact(output_section_count)
+        .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+    for y in 0..SECTION_COUNT {
+        if let Some(existing) = existing_sections[y].take() {
+            let Tag::Compound(mut fields) = existing else {
+                return Err(ChunkNbtRewriteError::InvalidSection);
+            };
+            let replacement = replacement_sections[y].take();
+            let (blocks, data, add) = match replacement {
+                Some(section) => (section.blocks, section.data, section.add),
+                None => (
+                    zeroed_rewrite_bytes(BLOCKS_BYTES)?,
+                    zeroed_rewrite_bytes(NIBBLE_BYTES)?,
+                    None,
+                ),
+            };
+            replace_section_arrays(&mut fields, blocks, data, add, limits)?;
+            output_sections.push(Tag::Compound(fields));
+        } else if replacement_sections[y].is_some() || light_sections[y].is_some() {
+            let light = light_sections[y]
+                .take()
+                .ok_or(ChunkNbtRewriteError::MissingSectionLighting(y as u8))?;
+            let (blocks, data, add) = match replacement_sections[y].take() {
+                Some(section) => (section.blocks, section.data, section.add),
+                None => (
+                    zeroed_rewrite_bytes(BLOCKS_BYTES)?,
+                    zeroed_rewrite_bytes(NIBBLE_BYTES)?,
+                    None,
+                ),
+            };
+            output_sections.push(new_section_tag(y as u8, blocks, data, add, light)?);
+        }
+    }
+    *section_values = output_sections;
+    *element_type = TagType::Compound;
+    Ok(document)
+}
+
+fn validate_existing_section(fields: &[NamedTag], y: u8) -> Result<(), ChunkNbtRewriteError> {
+    validate_byte_array_field(fields, "Blocks", BLOCKS_BYTES)
+        .map_err(|_| ChunkNbtRewriteError::InvalidBlockArrayLength(y))?;
+    validate_byte_array_field(fields, "Data", NIBBLE_BYTES)
+        .map_err(|_| ChunkNbtRewriteError::InvalidBlockArrayLength(y))?;
+    if find_optional_field(fields, "Add")?
+        .is_some_and(|index| !matches!(&fields[index].payload, Tag::ByteArray(values) if values.len() == NIBBLE_BYTES))
+    {
+        return Err(ChunkNbtRewriteError::InvalidBlockArrayLength(y));
+    }
+    for name in ["BlockLight", "SkyLight"] {
+        validate_byte_array_field(fields, name, NIBBLE_BYTES)
+            .map_err(|_| ChunkNbtRewriteError::InvalidLightArrayLength(y))?;
+    }
+    Ok(())
+}
+
+fn read_section_y(fields: &[NamedTag]) -> Result<u8, ChunkNbtRewriteError> {
+    let index = find_unique_field(fields, "Y")?;
+    let Tag::Byte(y) = fields[index].payload else {
+        return Err(ChunkNbtRewriteError::InvalidField("Y"));
+    };
+    if !(0..SECTION_COUNT as i8).contains(&y) {
+        return Err(ChunkNbtRewriteError::InvalidSectionY);
+    }
+    Ok(y as u8)
+}
+
+fn validate_byte_array_field(
+    fields: &[NamedTag],
+    name: &'static str,
+    expected_length: usize,
+) -> Result<(), ChunkNbtRewriteError> {
+    let index = find_unique_field(fields, name)?;
+    if !matches!(&fields[index].payload, Tag::ByteArray(values) if values.len() == expected_length)
+    {
+        return Err(ChunkNbtRewriteError::InvalidField(name));
+    }
+    Ok(())
+}
+
+fn read_int_field(fields: &[NamedTag], name: &'static str) -> Result<i32, ChunkNbtRewriteError> {
+    let index = find_unique_field(fields, name)?;
+    let Tag::Int(value) = fields[index].payload else {
+        return Err(ChunkNbtRewriteError::InvalidField(name));
+    };
+    Ok(value)
+}
+
+fn find_unique_field(
+    fields: &[NamedTag],
+    name: &'static str,
+) -> Result<usize, ChunkNbtRewriteError> {
+    let mut result = None;
+    for (index, field) in fields.iter().enumerate() {
+        if nbt_name_is(&field.name, name) {
+            if result.is_some() {
+                return Err(ChunkNbtRewriteError::DuplicateField(name));
+            }
+            result = Some(index);
+        }
+    }
+    result.ok_or(ChunkNbtRewriteError::MissingField(name))
+}
+
+fn find_optional_field(
+    fields: &[NamedTag],
+    name: &'static str,
+) -> Result<Option<usize>, ChunkNbtRewriteError> {
+    let mut result = None;
+    for (index, field) in fields.iter().enumerate() {
+        if nbt_name_is(&field.name, name) {
+            if result.is_some() {
+                return Err(ChunkNbtRewriteError::DuplicateField(name));
+            }
+            result = Some(index);
+        }
+    }
+    Ok(result)
+}
+
+fn replace_section_arrays(
+    fields: &mut Vec<NamedTag>,
+    blocks: Vec<u8>,
+    data: Vec<u8>,
+    add: Option<Vec<u8>>,
+    limits: NbtLimits,
+) -> Result<(), ChunkNbtRewriteError> {
+    let blocks_index = find_unique_field(fields, "Blocks")?;
+    let data_index = find_unique_field(fields, "Data")?;
+    fields[blocks_index].payload = Tag::ByteArray(blocks);
+    fields[data_index].payload = Tag::ByteArray(data);
+
+    match (find_optional_field(fields, "Add")?, add) {
+        (Some(index), Some(add)) => fields[index].payload = Tag::ByteArray(add),
+        (Some(index), None) => {
+            fields.remove(index);
+        }
+        (None, Some(add)) => {
+            ensure_rewrite_collection(fields.len().saturating_add(1), limits)?;
+            fields
+                .try_reserve(1)
+                .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+            let blocks_index = find_unique_field(fields, "Blocks")?;
+            let tag = new_named_tag("Add", Tag::ByteArray(add))?;
+            fields.insert(blocks_index + 1, tag);
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+fn new_section_tag(
+    y: u8,
+    blocks: Vec<u8>,
+    data: Vec<u8>,
+    add: Option<Vec<u8>>,
+    light: LegacySectionLightArrays,
+) -> Result<Tag, ChunkNbtRewriteError> {
+    let mut fields = Vec::new();
+    fields
+        .try_reserve_exact(if add.is_some() { 6 } else { 5 })
+        .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+    push_rewrite_field(&mut fields, "Y", Tag::Byte(y as i8))?;
+    push_rewrite_field(&mut fields, "Blocks", Tag::ByteArray(blocks))?;
+    if let Some(add) = add {
+        push_rewrite_field(&mut fields, "Add", Tag::ByteArray(add))?;
+    }
+    push_rewrite_field(&mut fields, "Data", Tag::ByteArray(data))?;
+    push_rewrite_field(&mut fields, "BlockLight", Tag::ByteArray(light.block_light))?;
+    push_rewrite_field(&mut fields, "SkyLight", Tag::ByteArray(light.sky_light))?;
+    Ok(Tag::Compound(fields))
+}
+
+fn push_rewrite_field(
+    fields: &mut Vec<NamedTag>,
+    name: &'static str,
+    payload: Tag,
+) -> Result<(), ChunkNbtRewriteError> {
+    fields.push(new_named_tag(name, payload)?);
+    Ok(())
+}
+
+fn new_named_tag(name: &'static str, payload: Tag) -> Result<NamedTag, ChunkNbtRewriteError> {
+    let mut utf16 = Vec::new();
+    utf16
+        .try_reserve_exact(name.len())
+        .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+    utf16.extend(name.encode_utf16());
+    Ok(NamedTag::new(NbtString::from_utf16(utf16), payload))
+}
+
+fn nbt_name_is(name: &NbtString, expected: &str) -> bool {
+    name.as_utf16().iter().copied().eq(expected.encode_utf16())
+}
+
+fn ensure_rewrite_collection(length: usize, limits: NbtLimits) -> Result<(), ChunkNbtRewriteError> {
+    if length > limits.max_collection_len {
+        return Err(ChunkNbtRewriteError::Nbt(NbtError::CollectionTooLarge));
+    }
+    Ok(())
+}
+
+fn zeroed_rewrite_bytes(length: usize) -> Result<Vec<u8>, ChunkNbtRewriteError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
+        .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+    bytes.resize(length, 0);
+    Ok(bytes)
 }
 
 fn validate_metadata(
