@@ -1,7 +1,11 @@
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::{ChunkMesh, ChunkMeshError};
 use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome};
-use rustcraft_core::texture_atlas::TextureTile;
+use rustcraft_core::inventory::CREATIVE_CATALOG;
+use rustcraft_core::texture_atlas::{
+    HOTBAR_BACKGROUND_RECT, HOTBAR_SELECTED_RECT, HOTBAR_SLOT_SPACING, HotbarBlockFace,
+    TextureTile, project_legacy_152_item_block_vertex,
+};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
 fn ready_chunk_with(state: BlockState) -> (ChunkStore, rustcraft_core::chunks::ChunkHandle) {
@@ -24,9 +28,115 @@ fn ready_chunk_with(state: BlockState) -> (ChunkStore, rustcraft_core::chunks::C
 }
 
 #[test]
+fn every_starter_catalog_item_has_a_dropped_sprite_tile() {
+    assert_eq!(
+        TextureTile::for_dropped_item(4),
+        Some(TextureTile::Cobblestone)
+    );
+    assert_eq!(
+        TextureTile::for_dropped_item(5),
+        Some(TextureTile::OakPlanks)
+    );
+    for state in CREATIVE_CATALOG {
+        assert!(
+            TextureTile::for_dropped_item(state.legacy_id().raw()).is_some(),
+            "legacy ID {} must have a dropped-item atlas tile",
+            state.legacy_id().raw()
+        );
+    }
+    assert_eq!(TextureTile::for_dropped_item(999), None);
+}
+
+#[test]
+fn hotbar_cube_faces_use_the_original_top_and_side_tiles() {
+    assert_eq!(
+        TextureTile::for_hotbar_block_face(2, HotbarBlockFace::Top),
+        Some(TextureTile::GrassTop)
+    );
+    assert_eq!(
+        TextureTile::for_hotbar_block_face(2, HotbarBlockFace::Left),
+        Some(TextureTile::GrassSide)
+    );
+    assert_eq!(
+        TextureTile::for_hotbar_block_face(2, HotbarBlockFace::Right),
+        Some(TextureTile::GrassSide)
+    );
+    for id in [1, 3, 4, 5, 7, 12, 13, 14, 15, 16] {
+        for face in [
+            HotbarBlockFace::Top,
+            HotbarBlockFace::Left,
+            HotbarBlockFace::Right,
+        ] {
+            assert!(
+                TextureTile::for_hotbar_block_face(id, face).is_some(),
+                "legacy ID {id} must map all hotbar cube faces"
+            );
+        }
+    }
+    assert_eq!(
+        TextureTile::for_hotbar_block_face(999, HotbarBlockFace::Top),
+        None
+    );
+}
+
+#[test]
+fn vanilla_hotbar_uses_the_original_gui_sprite_rectangles_and_slot_spacing() {
+    assert_eq!(HOTBAR_BACKGROUND_RECT, [0, 0, 182, 22]);
+    assert_eq!(HOTBAR_SELECTED_RECT, [0, 22, 24, 22]);
+    assert_eq!(HOTBAR_SLOT_SPACING, 20);
+}
+
+#[test]
+fn hotbar_block_faces_use_original_152_directional_shading() {
+    assert_eq!(
+        [
+            HotbarBlockFace::Top.legacy_152_shade(),
+            HotbarBlockFace::Left.legacy_152_shade(),
+            HotbarBlockFace::Right.legacy_152_shade(),
+        ],
+        [255, 153, 204]
+    );
+}
+
+#[test]
+fn hotbar_cube_projection_matches_the_original_full_block_icon_transform() {
+    let projected = [
+        project_legacy_152_item_block_vertex([0.0, 0.0, 0.0]),
+        project_legacy_152_item_block_vertex([0.0, 0.0, 1.0]),
+        project_legacy_152_item_block_vertex([0.0, 1.0, 0.0]),
+        project_legacy_152_item_block_vertex([0.0, 1.0, 1.0]),
+        project_legacy_152_item_block_vertex([1.0, 0.0, 0.0]),
+        project_legacy_152_item_block_vertex([1.0, 0.0, 1.0]),
+        project_legacy_152_item_block_vertex([1.0, 1.0, 0.0]),
+        project_legacy_152_item_block_vertex([1.0, 1.0, 1.0]),
+    ];
+    let min_x = projected
+        .iter()
+        .map(|point| point[0])
+        .fold(f32::INFINITY, f32::min);
+    let max_x = projected
+        .iter()
+        .map(|point| point[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_y = projected
+        .iter()
+        .map(|point| point[1])
+        .fold(f32::INFINITY, f32::min);
+    let max_y = projected
+        .iter()
+        .map(|point| point[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    assert!((max_x - min_x - 14.142_136).abs() < 0.001);
+    assert!((max_y - min_y - 15.732_05).abs() < 0.001);
+}
+
+#[test]
 fn saved_world_block_faces_get_original_152_material_tiles() {
     let cases = [
         (1, TextureTile::Stone),
+        (4, TextureTile::Cobblestone),
+        (5, TextureTile::OakPlanks),
         (3, TextureTile::Dirt),
         (7, TextureTile::Bedrock),
         (12, TextureTile::Sand),

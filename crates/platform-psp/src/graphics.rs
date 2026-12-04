@@ -8,9 +8,9 @@ use psp::{
     audio::{AudioChannel, AudioFormat},
     cache::dcache_writeback_range,
     sys::{
-        self, AlphaFunc, ClearBuffer, DepthFunc, DisplayPixelFormat, DisplaySetBufSync,
-        FrontFaceDirection, GuContextType, GuPrimitive, GuState, GuSyncBehavior, GuSyncMode,
-        MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector4, ShadingModel,
+        self, AlphaFunc, BlendFactor, BlendOp, ClearBuffer, DepthFunc, DisplayPixelFormat,
+        DisplaySetBufSync, FrontFaceDirection, GuContextType, GuPrimitive, GuState,
+        GuSyncBehavior, GuSyncMode, MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector4, ShadingModel,
         TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
     },
 };
@@ -413,9 +413,6 @@ impl<
         }
         let slot = self.mesh_slot(mesh)?;
         let pass = slot.pass.expect("validated mesh slot has a pass");
-        if pass == RenderPass::Translucent {
-            return Err(error(Operation::Render, ErrorKind::Unsupported, 0));
-        }
         if self.last_pass.is_some_and(|last| pass < last) {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
@@ -442,15 +439,29 @@ impl<
         unsafe {
             if self.last_pass != Some(pass) {
                 match pass {
-                    RenderPass::Opaque => sys::sceGuDisable(GuState::AlphaTest),
+                    RenderPass::Opaque => {
+                        sys::sceGuDisable(GuState::Blend);
+                        sys::sceGuDisable(GuState::AlphaTest);
+                    }
                     RenderPass::Cutout => {
+                        sys::sceGuDisable(GuState::Blend);
                         // Java 1.5.2 uses GL_GREATER with an alpha reference of
                         // 0.1. The PSP GU takes an 8-bit reference; 25 keeps
                         // the same accepted integer alpha range.
                         sys::sceGuAlphaFunc(AlphaFunc::Greater, 25, 0xff);
                         sys::sceGuEnable(GuState::AlphaTest);
                     }
-                    RenderPass::Translucent => unreachable!(),
+                    RenderPass::Translucent => {
+                        sys::sceGuDisable(GuState::AlphaTest);
+                        sys::sceGuBlendFunc(
+                            BlendOp::Add,
+                            BlendFactor::SrcAlpha,
+                            BlendFactor::OneMinusSrcAlpha,
+                            0,
+                            0,
+                        );
+                        sys::sceGuEnable(GuState::Blend);
+                    }
                 }
             }
             if let Some((pixels, width, height, stride, format)) = texture_info {
@@ -463,7 +474,12 @@ impl<
                     i32::from(stride),
                     pixels.cast(),
                 );
-                sys::sceGuTexFunc(TextureEffect::Replace, TextureColorComponent::Rgba);
+                let texture_effect = if pass == RenderPass::Translucent {
+                    TextureEffect::Modulate
+                } else {
+                    TextureEffect::Replace
+                };
+                sys::sceGuTexFunc(texture_effect, TextureColorComponent::Rgba);
                 sys::sceGuTexFilter(TextureFilter::Nearest, TextureFilter::Nearest);
                 sys::sceGuTexScale(1.0, 1.0);
                 sys::sceGuTexOffset(0.0, 0.0);

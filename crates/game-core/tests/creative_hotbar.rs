@@ -1,8 +1,8 @@
 use rustcraft_core::{
     blocks::BlockState,
     inventory::{
-        CreativeHotbar, CreativeInventory, CreativeInventoryAction, CreativeInventorySelection,
-        ItemStack,
+        CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
+        CreativeInventorySelection, ItemStack,
     },
 };
 
@@ -25,6 +25,23 @@ fn creative_hotbar_starts_with_nine_real_block_stacks() {
         hotbar.slots()[2].unwrap().block_state(),
         BlockState::from_raw(3)
     );
+}
+
+#[test]
+fn starter_catalog_selects_cobblestone_and_oak_planks() {
+    assert!(CREATIVE_CATALOG.contains(&BlockState::from_raw(4)));
+    assert!(CREATIVE_CATALOG.contains(&BlockState::from_raw(5)));
+
+    let mut inventory = CreativeInventory::default();
+    inventory.move_cursor(0, 1);
+    assert_eq!(inventory.selected_block_state(), BlockState::from_raw(4));
+    inventory.move_cursor(1, 0);
+    assert_eq!(inventory.selected_block_state(), BlockState::from_raw(5));
+
+    let hotbar = CreativeHotbar::default();
+    for (slot, expected) in CREATIVE_CATALOG.into_iter().enumerate() {
+        assert_eq!(hotbar.slots()[slot].unwrap().block_state(), expected);
+    }
 }
 
 #[test]

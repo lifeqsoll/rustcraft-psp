@@ -26,11 +26,12 @@ use rustcraft_core::{
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
     streaming::{
-        ChunkWindow, MeshReplacementError, MeshReplacementStage, StreamingStep,
-        StreamingTransition,
+        ChunkWindow, MeshReplacementError, MeshReplacementStage, StreamingStep, StreamingTransition,
     },
     texture_atlas::{
+        HOTBAR_BACKGROUND_RECT, HOTBAR_SELECTED_RECT, HOTBAR_SLOT_SPACING, HotbarBlockFace,
         TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH, TextureTile,
+        project_legacy_152_item_block_vertex,
     },
     world::{BlockPos, ChunkPos, RegionPos},
     worldgen::{
@@ -63,9 +64,17 @@ const CHUNK_WINDOW_CHUNKS: usize = 9;
 const RESIDENT_CHUNKS: usize = 12;
 const SAVED_WORLD_MESHES: usize = 48;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
-const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 3;
+const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 5;
 const RENDERER_VERTICES: usize = 8192;
 const RENDERER_TEXTURE_BYTES: usize = TEXTURE_ATLAS_BYTES;
+const HOTBAR_TEXTURE_WIDTH: u16 = 256;
+const HOTBAR_TEXTURE_HEIGHT: u16 = 64;
+const HOTBAR_TEXTURE_BYTES: usize =
+    HOTBAR_TEXTURE_WIDTH as usize * HOTBAR_TEXTURE_HEIGHT as usize * 4;
+const HOTBAR_BAR_WIDTH: f32 = HOTBAR_BACKGROUND_RECT[2] as f32;
+const HOTBAR_BAR_HEIGHT: f32 = HOTBAR_BACKGROUND_RECT[3] as f32;
+const HOTBAR_BAR_LEFT: f32 = (480.0 - HOTBAR_BAR_WIDTH) * 0.5;
+const HOTBAR_BAR_TOP: f32 = -(272.0 - HOTBAR_BAR_HEIGHT);
 const COLLISION_SHAPES: usize = 256;
 const DROPPED_ITEM_CAPACITY: usize = 16;
 const METRIC_INTERVAL_MICROS: u64 = 1_000_000;
@@ -76,13 +85,14 @@ const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
 const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
 const REGION_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/";
 const TEXTURE_ATLAS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba";
+const HOTBAR_TEXTURE_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/hotbar.rgba";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
 const RUNTIME_WORLD_SEED: i64 = 3;
 const RUNTIME_PLAYER_NAME: &str = "RustCraft";
 
-type HardwareRenderer = PspRenderer<RENDERER_MESHES, RENDERER_VERTICES, 1, RENDERER_TEXTURE_BYTES>;
+type HardwareRenderer = PspRenderer<RENDERER_MESHES, RENDERER_VERTICES, 2, RENDERER_TEXTURE_BYTES>;
 
 /// Temporary renderer-only scene used to inspect PSP matrices, culling, depth,
 /// viewport orientation, and chunk-relative translations in PPSSPP.
@@ -101,16 +111,9 @@ pub fn run_render_diagnostic() -> PlatformResult<()> {
                 rgba(69, 124, 49, 255)
             };
             let vertices = diagnostic_chunk_plane(color);
-            let mesh = renderer.upload_mesh(MeshData::new(
-                &vertices,
-                None,
-                RenderPass::Opaque,
-            )?)?;
-            let transform = Matrix4::translation(
-                (chunk_x * 16) as f32,
-                0.0,
-                (chunk_z * 16) as f32,
-            )?;
+            let mesh = renderer.upload_mesh(MeshData::new(&vertices, None, RenderPass::Opaque)?)?;
+            let transform =
+                Matrix4::translation((chunk_x * 16) as f32, 0.0, (chunk_z * 16) as f32)?;
             plane_meshes.push((mesh, transform));
         }
     }
@@ -137,11 +140,7 @@ pub fn run_render_diagnostic() -> PlatformResult<()> {
         [24.22, 10.0, 24.22],
         rgba(66, 216, 111, 255),
     );
-    let axes = renderer.upload_mesh(MeshData::new(
-        &axis_vertices,
-        None,
-        RenderPass::Opaque,
-    )?)?;
+    let axes = renderer.upload_mesh(MeshData::new(&axis_vertices, None, RenderPass::Opaque)?)?;
 
     let mut cube_vertices = Vec::new();
     cube_vertices
@@ -165,11 +164,7 @@ pub fn run_render_diagnostic() -> PlatformResult<()> {
         [26.0, 3.0, 47.0],
         rgba(112, 145, 197, 255),
     );
-    let cubes = renderer.upload_mesh(MeshData::new(
-        &cube_vertices,
-        None,
-        RenderPass::Opaque,
-    )?)?;
+    let cubes = renderer.upload_mesh(MeshData::new(&cube_vertices, None, RenderPass::Opaque)?)?;
 
     let camera = Camera::new(
         62.0,
@@ -182,7 +177,9 @@ pub fn run_render_diagnostic() -> PlatformResult<()> {
     )?;
     let mut clock = PspClock;
     let started = clock.now_micros()?;
-    psp::dprintln!("RUSTCRAFT_RENDER_DIAGNOSTIC_READY plane_chunks=9 cubes=3 axes=x_red_y_green_z_blue");
+    psp::dprintln!(
+        "RUSTCRAFT_RENDER_DIAGNOSTIC_READY plane_chunks=9 cubes=3 axes=x_red_y_green_z_blue"
+    );
     loop {
         renderer.begin_frame(&camera, rgba(119, 171, 221, 255))?;
         for (mesh, transform) in &plane_meshes {
@@ -975,12 +972,9 @@ impl InteractiveWorld {
                 } else {
                     Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk))
                 };
-                if let Err(error) = self.finish_stream_precommit(
-                    center,
-                    *position,
-                    current_tick,
-                    result,
-                )? {
+                if let Err(error) =
+                    self.finish_stream_precommit(center, *position, current_tick, result)?
+                {
                     return Ok(StreamProgress {
                         transitioning: true,
                         event: Some(StreamEvent::Failed(*position, error)),
@@ -989,12 +983,9 @@ impl InteractiveWorld {
             }
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
                 let result = Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk));
-                if let Err(error) = self.finish_stream_precommit(
-                    center,
-                    *position,
-                    current_tick,
-                    result,
-                )? {
+                if let Err(error) =
+                    self.finish_stream_precommit(center, *position, current_tick, result)?
+                {
                     return Ok(StreamProgress {
                         transitioning: true,
                         event: Some(StreamEvent::Failed(*position, error)),
@@ -1003,12 +994,9 @@ impl InteractiveWorld {
             }
             if self.chunks.pin_count(handle).map_err(chunk_error)? != 0 {
                 let result = Err(StreamFailure::ProtectedChunk(ChunkError::ChunkPinned));
-                if let Err(error) = self.finish_stream_precommit(
-                    center,
-                    *position,
-                    current_tick,
-                    result,
-                )? {
+                if let Err(error) =
+                    self.finish_stream_precommit(center, *position, current_tick, result)?
+                {
                     return Ok(StreamProgress {
                         transitioning: true,
                         event: Some(StreamEvent::Failed(*position, error)),
@@ -1715,11 +1703,9 @@ fn load_streaming_chunk(
     if let Some(generator) = generator.as_mut() {
         if let Some(paths) = generated_paths {
             let region = position.region_and_local().0;
-            let region_exists = paths
-                .region_exists(storage, region)
-                .map_err(|error| {
-                    StreamFailure::RegionFile(world_directory_error(error, Operation::Read))
-                })?;
+            let region_exists = paths.region_exists(storage, region).map_err(|error| {
+                StreamFailure::RegionFile(world_directory_error(error, Operation::Read))
+            })?;
             if region_exists {
                 let region_paths = paths.region_paths(region).map_err(|error| {
                     StreamFailure::RegionFile(world_directory_error(error, Operation::Read))
@@ -1730,7 +1716,8 @@ fn load_streaming_chunk(
                     .as_ref()
                     .ok_or_else(|| StreamFailure::RegionFile(invalid_error(Operation::Read)))?
                     .bytes;
-                if region_contains_chunk(region_bytes, position).map_err(StreamFailure::RegionFile)?
+                if region_contains_chunk(region_bytes, position)
+                    .map_err(StreamFailure::RegionFile)?
                 {
                     let report = import_region_chunk(region_bytes, position, chunks)
                         .map_err(StreamFailure::Import)?;
@@ -2273,6 +2260,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         TextureFormat::Rgba8888,
         &texture_pixels.0,
     )?)?;
+    read_original_hotbar_texture(storage, &mut texture_pixels.0)?;
+    let hotbar_texture = renderer.upload_texture(TextureData::new(
+        HOTBAR_TEXTURE_WIDTH,
+        HOTBAR_TEXTURE_HEIGHT,
+        HOTBAR_TEXTURE_WIDTH,
+        TextureFormat::Rgba8888,
+        &texture_pixels.0,
+    )?)?;
     world.upload_meshes(&mut renderer, texture)?;
     let selection_vertices = selection_mesh_vertices()?;
     let selection_mesh = renderer.upload_mesh(MeshData::new(
@@ -2286,11 +2281,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     sync_heap_usage(&world, renderer.memory_bytes() as u64, &mut heap)?;
     stats.observe_memory(memory_snapshot(&heap)?);
     let simulation_started = clock.now_micros()?;
-    let mut generated_autosave = IntervalTimer::new(
-        GENERATED_AUTOSAVE_INTERVAL_MICROS,
-        simulation_started,
-    )
-    .ok_or_else(|| invalid_error(Operation::Clock))?;
+    let mut generated_autosave =
+        IntervalTimer::new(GENERATED_AUTOSAVE_INTERVAL_MICROS, simulation_started)
+            .ok_or_else(|| invalid_error(Operation::Clock))?;
     let mut tick_clock = TickClock::new();
     tick_clock
         .advance_to(simulation_started, 0)
@@ -2338,6 +2331,30 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     } else {
         CreativeHotbar::default()
     };
+    let mut hotbar_icon_vertices = Vec::new();
+    hotbar_icon_vertices
+        .try_reserve_exact(HOTBAR_SLOT_COUNT * 18)
+        .map_err(|_| allocation_error())?;
+    build_hotbar_icon_vertices(&hotbar, &mut hotbar_icon_vertices)?;
+    let mut hotbar_icon_mesh = if hotbar_icon_vertices.is_empty() {
+        None
+    } else {
+        Some(renderer.upload_mesh(MeshData::new(
+            &hotbar_icon_vertices,
+            Some(texture),
+            RenderPass::Translucent,
+        )?)?)
+    };
+    let mut hotbar_bar_vertices = Vec::new();
+    hotbar_bar_vertices
+        .try_reserve_exact(12)
+        .map_err(|_| allocation_error())?;
+    build_hotbar_bar_vertices(hotbar.selected_slot(), &mut hotbar_bar_vertices)?;
+    let mut hotbar_bar_mesh = renderer.upload_mesh(MeshData::new(
+        &hotbar_bar_vertices,
+        Some(hotbar_texture),
+        RenderPass::Translucent,
+    )?)?;
     let mut dropped_items = DroppedItemPool::<DROPPED_ITEM_CAPACITY>::new();
     let mut dropped_item_vertices = Vec::new();
     dropped_item_vertices
@@ -2995,6 +3012,24 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             renderer.release_mesh(hud_mesh)?;
             hud_mesh =
                 renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Cutout)?)?;
+            build_hotbar_bar_vertices(hotbar.selected_slot(), &mut hotbar_bar_vertices)?;
+            renderer.release_mesh(hotbar_bar_mesh)?;
+            hotbar_bar_mesh = renderer.upload_mesh(MeshData::new(
+                &hotbar_bar_vertices,
+                Some(hotbar_texture),
+                RenderPass::Translucent,
+            )?)?;
+            build_hotbar_icon_vertices(&hotbar, &mut hotbar_icon_vertices)?;
+            if let Some(previous) = hotbar_icon_mesh.take() {
+                renderer.release_mesh(previous)?;
+            }
+            if !hotbar_icon_vertices.is_empty() {
+                hotbar_icon_mesh = Some(renderer.upload_mesh(MeshData::new(
+                    &hotbar_icon_vertices,
+                    Some(texture),
+                    RenderPass::Translucent,
+                )?)?);
+            }
             last_hud_update = now;
             update_hud = false;
         }
@@ -3031,6 +3066,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             renderer.draw_mesh(selection_mesh, &transform)?;
         }
         renderer.draw_mesh(hud_mesh, &hud_transform)?;
+        renderer.draw_mesh(hotbar_bar_mesh, &hud_transform)?;
+        if let Some(mesh) = hotbar_icon_mesh {
+            renderer.draw_mesh(mesh, &hud_transform)?;
+        }
 
         let frame_started = last_frame_started;
         frame_metrics = renderer.submit_frame()?;
@@ -3043,13 +3082,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             && generated_autosave.due(frame_end)
         {
             match save_generated_session(
-                storage,
-                &mut world,
-                &mut heap,
-                session,
-                spawn,
-                &player,
-                &hotbar,
+                storage, &mut world, &mut heap, session, spawn, &player, &hotbar,
             ) {
                 Ok(()) => log.line(
                     storage,
@@ -3126,13 +3159,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let snapshot = player.snapshot().map_err(player_error)?;
     if let Some(session) = generated_session.as_ref() {
         save_generated_session(
-            storage,
-            &mut world,
-            &mut heap,
-            session,
-            spawn,
-            &player,
-            &hotbar,
+            storage, &mut world, &mut heap, session, spawn, &player, &hotbar,
         )?;
         log.line(
             storage,
@@ -3360,6 +3387,8 @@ fn creative_block_name(legacy_id: u16) -> &'static str {
         1 => "STONE",
         2 => "GRASS",
         3 => "DIRT",
+        4 => "COBBLESTONE",
+        5 => "OAK PLANKS",
         7 => "BEDROCK",
         12 => "SAND",
         13 => "GRAVEL",
@@ -3480,6 +3509,166 @@ fn build_hud_vertices(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
 
 fn build_hud_vertices_without_crosshair(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
     build_hud_vertices_with_crosshair(text, false)
+}
+
+fn build_hotbar_bar_vertices(
+    selected_slot: u8,
+    vertices: &mut Vec<RenderVertex>,
+) -> PlatformResult<()> {
+    if usize::from(selected_slot) >= HOTBAR_SLOT_COUNT {
+        return Err(invalid_error(Operation::Render));
+    }
+    vertices.clear();
+    append_gui_sprite_quad(
+        vertices,
+        HOTBAR_BAR_LEFT,
+        HOTBAR_BAR_TOP,
+        0.0,
+        HOTBAR_BACKGROUND_RECT,
+    );
+    append_gui_sprite_quad(
+        vertices,
+        HOTBAR_BAR_LEFT - 1.0 + f32::from(selected_slot) * f32::from(HOTBAR_SLOT_SPACING),
+        HOTBAR_BAR_TOP - 1.0,
+        -0.002,
+        HOTBAR_SELECTED_RECT,
+    );
+    Ok(())
+}
+
+fn append_gui_sprite_quad(
+    vertices: &mut Vec<RenderVertex>,
+    x: f32,
+    top: f32,
+    depth: f32,
+    source: [u16; 4],
+) {
+    let [source_x, source_y, width, height] = source;
+    let width_f = f32::from(width);
+    let height_f = f32::from(height);
+    let corners = [
+        [x, top, depth],
+        [x + width_f, top, depth],
+        [x + width_f, top - height_f, depth],
+        [x, top - height_f, depth],
+    ];
+    let u0 = (f32::from(source_x) + 0.5) / f32::from(HOTBAR_TEXTURE_WIDTH);
+    let v0 = (f32::from(source_y) + 0.5) / f32::from(HOTBAR_TEXTURE_HEIGHT);
+    let u1 = (f32::from(source_x + width - 1) + 0.5) / f32::from(HOTBAR_TEXTURE_WIDTH);
+    let v1 = (f32::from(source_y + height - 1) + 0.5) / f32::from(HOTBAR_TEXTURE_HEIGHT);
+    let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    append_textured_quad(vertices, corners, uvs, rgba(255, 255, 255, 255));
+}
+
+fn build_hotbar_icon_vertices(
+    hotbar: &CreativeHotbar,
+    vertices: &mut Vec<RenderVertex>,
+) -> PlatformResult<()> {
+    vertices.clear();
+    for (index, stack) in hotbar.slots().iter().enumerate() {
+        let Some(stack) = stack else {
+            continue;
+        };
+        let block_id = stack.block_state().legacy_id().raw();
+        let x = HOTBAR_BAR_LEFT + 3.0 + index as f32 * f32::from(HOTBAR_SLOT_SPACING);
+        let y = -HOTBAR_BAR_TOP + 3.0;
+        let depth = -0.008;
+        let top_tile = TextureTile::for_hotbar_block_face(block_id, HotbarBlockFace::Top)
+            .ok_or_else(|| invalid_error(Operation::Render))?;
+        let left_tile = TextureTile::for_hotbar_block_face(block_id, HotbarBlockFace::Left)
+            .ok_or_else(|| invalid_error(Operation::Render))?;
+        let right_tile = TextureTile::for_hotbar_block_face(block_id, HotbarBlockFace::Right)
+            .ok_or_else(|| invalid_error(Operation::Render))?;
+        append_hotbar_icon_face(
+            vertices,
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ],
+            top_tile,
+            hotbar_face_color(HotbarBlockFace::Top),
+            x,
+            y,
+            depth,
+        );
+        append_hotbar_icon_face(
+            vertices,
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0],
+            ],
+            left_tile,
+            hotbar_face_color(HotbarBlockFace::Left),
+            x,
+            y,
+            depth,
+        );
+        append_hotbar_icon_face(
+            vertices,
+            [
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+            ],
+            right_tile,
+            hotbar_face_color(HotbarBlockFace::Right),
+            x,
+            y,
+            depth,
+        );
+    }
+    if vertices.len() > RENDERER_VERTICES {
+        return Err(PlatformError::new(
+            Operation::Render,
+            rustcraft_platform_api::ErrorKind::BudgetExceeded,
+            0,
+        ));
+    }
+    Ok(())
+}
+
+fn hotbar_face_color(face: HotbarBlockFace) -> u32 {
+    let shade = face.legacy_152_shade();
+    rgba(shade, shade, shade, 255)
+}
+
+fn append_hotbar_icon_face(
+    vertices: &mut Vec<RenderVertex>,
+    block_corners: [[f32; 3]; 4],
+    tile: TextureTile,
+    color: u32,
+    origin_x: f32,
+    origin_y: f32,
+    depth: f32,
+) {
+    const UV_CORNERS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let mut corners = [[0.0; 3]; 4];
+    for (output, block_vertex) in corners.iter_mut().zip(block_corners) {
+        let projected = project_legacy_152_item_block_vertex(block_vertex);
+        *output = [
+            origin_x + 8.0 + projected[0],
+            -(origin_y + 8.0 + projected[1]),
+            depth,
+        ];
+    }
+    let uvs = UV_CORNERS.map(|uv| tile.atlas_uv(uv));
+    append_textured_quad(vertices, corners, uvs, color);
+}
+
+fn append_textured_quad(
+    vertices: &mut Vec<RenderVertex>,
+    corners: [[f32; 3]; 4],
+    uvs: [[f32; 2]; 4],
+    color: u32,
+) {
+    for index in [0, 3, 2, 0, 2, 1] {
+        vertices.push(RenderVertex::new(uvs[index], color, corners[index]));
+    }
 }
 
 fn build_hud_vertices_with_crosshair(
@@ -3664,7 +3853,7 @@ fn build_dropped_item_vertices<const CAPACITY: usize>(
     let half_width = 0.125;
     let half_height = 0.125;
     for item in dropped_items.items().iter().flatten() {
-        let tile = creative_item_tile(item.stack().block_state().legacy_id().raw())
+        let tile = TextureTile::for_dropped_item(item.stack().block_state().legacy_id().raw())
             .ok_or_else(|| invalid_error(Operation::Render))?;
         let position = item.position();
         let center = [
@@ -3724,21 +3913,6 @@ fn append_double_sided_item_quad(
                 [point[0] as f32, point[1] as f32, point[2] as f32],
             ));
         }
-    }
-}
-
-fn creative_item_tile(legacy_id: u16) -> Option<TextureTile> {
-    match legacy_id {
-        1 => Some(TextureTile::Stone),
-        2 => Some(TextureTile::GrassSide),
-        3 => Some(TextureTile::Dirt),
-        7 => Some(TextureTile::Bedrock),
-        12 => Some(TextureTile::Sand),
-        13 => Some(TextureTile::Gravel),
-        14 => Some(TextureTile::GoldOre),
-        15 => Some(TextureTile::IronOre),
-        16 => Some(TextureTile::CoalOre),
-        _ => None,
     }
 }
 
@@ -3839,6 +4013,27 @@ fn read_original_atlas(
     let result = (|| {
         let length = storage.seek(file, 0, SeekFrom::End)?;
         if length != TEXTURE_ATLAS_BYTES as u64 {
+            return Err(invalid_error(Operation::Read));
+        }
+        storage.seek(file, 0, SeekFrom::Start)?;
+        read_exact(storage, file, output)
+    })();
+    let close = storage.close(file);
+    match (result, close) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+    }
+}
+
+fn read_original_hotbar_texture(storage: &mut PspStorage, output: &mut [u8]) -> PlatformResult<()> {
+    if output.len() != HOTBAR_TEXTURE_BYTES {
+        return Err(invalid_error(Operation::Read));
+    }
+    let file = storage.open(HOTBAR_TEXTURE_PATH, OpenOptions::READ)?;
+    let result = (|| {
+        let length = storage.seek(file, 0, SeekFrom::End)?;
+        if length != HOTBAR_TEXTURE_BYTES as u64 {
             return Err(invalid_error(Operation::Read));
         }
         storage.seek(file, 0, SeekFrom::Start)?;

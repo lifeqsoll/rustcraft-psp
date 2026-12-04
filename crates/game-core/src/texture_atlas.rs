@@ -42,12 +42,60 @@ pub enum TextureTile {
     Reeds = 35,
 }
 
+/// One of the three visible faces in a small isometric hotbar block icon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HotbarBlockFace {
+    Top,
+    Left,
+    Right,
+}
+
+impl HotbarBlockFace {
+    /// 8-bit RGB shade used by the 1.5.2 fixed-function block renderer.
+    pub const fn legacy_152_shade(self) -> u8 {
+        match self {
+            Self::Top => 255,
+            Self::Left => 153,
+            Self::Right => 204,
+        }
+    }
+}
+
 pub const TEXTURE_ATLAS_WIDTH: u16 = 128;
 pub const TEXTURE_ATLAS_HEIGHT: u16 = 128;
 pub const TEXTURE_TILE_SIZE: u16 = 16;
 pub const TEXTURE_ATLAS_COLUMNS: u16 = 8;
 pub const TEXTURE_ATLAS_BYTES: usize =
     TEXTURE_ATLAS_WIDTH as usize * TEXTURE_ATLAS_HEIGHT as usize * 4;
+
+/// Source rectangle `(x, y, width, height)` for the vanilla 1.5.2 hotbar.
+pub const HOTBAR_BACKGROUND_RECT: [u16; 4] = [0, 0, 182, 22];
+/// Source rectangle `(x, y, width, height)` for the selected hotbar slot.
+pub const HOTBAR_SELECTED_RECT: [u16; 4] = [0, 22, 24, 22];
+/// Pixel spacing between adjacent slot origins in the vanilla hotbar.
+pub const HOTBAR_SLOT_SPACING: u16 = 20;
+
+/// Projects one unit-cube vertex with the 1.5.2 GUI block-item rotation.
+///
+/// Feather Gen2 maps the original `bhi.a(Lawv;Lbge;Lwm;II)V` GUI item path to
+/// `ItemRenderer.renderGuiItem` and `bgf.a(Lapa;IF)V` to
+/// `BlockRenderer.renderAsItem`. Their `-90°/+90°` Y rotations cancel for a
+/// full cube; the remaining transform flips Z, rotates X by 210°, then Y by
+/// 45°, and scales by ten GUI pixels per block. Returned Y is screen-down.
+pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
+    const COS_45: f32 = core::f32::consts::FRAC_1_SQRT_2;
+    const SIN_45: f32 = core::f32::consts::FRAC_1_SQRT_2;
+    const COS_210: f32 = -0.866_025_4;
+    const SIN_210: f32 = -0.5;
+
+    let x = vertex[0] - 0.5;
+    let y = vertex[1] - 0.5;
+    let z = 0.5 - vertex[2];
+    let x_after_yaw = COS_45 * x + SIN_45 * z;
+    let z_after_yaw = -SIN_45 * x + COS_45 * z;
+    let y_after_pitch = COS_210 * y - SIN_210 * z_after_yaw;
+    [10.0 * x_after_yaw, 10.0 * y_after_pitch]
+}
 
 impl TextureTile {
     pub const ALL: [Self; 36] = [
@@ -88,6 +136,35 @@ impl TextureTile {
         Self::Fern,
         Self::Reeds,
     ];
+
+    /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
+    pub const fn for_dropped_item(legacy_id: u16) -> Option<Self> {
+        match legacy_id {
+            1 => Some(Self::Stone),
+            2 => Some(Self::GrassSide),
+            3 => Some(Self::Dirt),
+            4 => Some(Self::Cobblestone),
+            5 => Some(Self::OakPlanks),
+            7 => Some(Self::Bedrock),
+            12 => Some(Self::Sand),
+            13 => Some(Self::Gravel),
+            14 => Some(Self::GoldOre),
+            15 => Some(Self::IronOre),
+            16 => Some(Self::CoalOre),
+            _ => None,
+        }
+    }
+
+    /// Original atlas tile used for one visible face of a hotbar block icon.
+    pub const fn for_hotbar_block_face(legacy_id: u16, face: HotbarBlockFace) -> Option<Self> {
+        if legacy_id == 2 {
+            return match face {
+                HotbarBlockFace::Top => Some(Self::GrassTop),
+                HotbarBlockFace::Left | HotbarBlockFace::Right => Some(Self::GrassSide),
+            };
+        }
+        Self::for_dropped_item(legacy_id)
+    }
 
     pub const fn name(self) -> &'static str {
         match self {

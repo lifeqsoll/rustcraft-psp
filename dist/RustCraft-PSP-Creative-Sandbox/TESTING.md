@@ -5,8 +5,8 @@ This native Rust PSP EBOOT is built with the `generated-world` profile. It opens
 ## Install and launch
 
 1. Copy the complete `RustCraft-PSP-Creative-Sandbox` folder to `ms0:/PSP/GAME/`.
-2. Prepare the 1.5.2 block atlas from your own verified local client JAR with `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The output is `.agent-private/staging/texture-atlas/atlas.rgba`; the tool requires the verified JAR hash.
-3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/` and copy the atlas to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`. The generated profile keeps its worlds in `CREATIVE/` and `CREATIVE_02/` through `CREATIVE_08/`. The imported `WORLD/` folder remains separate and read-only.
+2. Prepare the 1.5.2 block atlas and original hotbar GUI strip from your own verified local client JAR with `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The outputs are `.agent-private/staging/texture-atlas/atlas.rgba` and `hotbar.rgba`; the tool requires the verified JAR hash.
+3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/` and copy both files there as `atlas.rgba` and `hotbar.rgba`. The generated profile keeps its worlds in `CREATIVE/` and `CREATIVE_02/` through `CREATIVE_08/`. The imported `WORLD/` folder remains separate and read-only.
 4. On the PSP, open **Game → Memory Stick** and launch the EBOOT. The atlas must be present and valid.
 
 ## Controls

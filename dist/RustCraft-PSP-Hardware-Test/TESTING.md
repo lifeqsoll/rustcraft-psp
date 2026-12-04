@@ -7,8 +7,8 @@ This temporary build exercises RustCraft's chunk storage, renderer, fixed-tick p
 The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 already configured to run homebrew.
 
 1. Copy the complete `RustCraft-PSP-Hardware-Test` folder into `ms0:/PSP/GAME/` without renaming `EBOOT.PBP`.
-2. Prepare a 1.5.2 block atlas from your own verified local client JAR with `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The output is `.agent-private/staging/texture-atlas/atlas.rgba`; the program requires the exact verified JAR hash and writes only inside `.agent-private/`.
-3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` on the Memory Stick and copy the atlas separately to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`.
+2. Prepare the 1.5.2 block atlas and original hotbar GUI strip from your own verified local client JAR with `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The outputs are `.agent-private/staging/texture-atlas/atlas.rgba` and `hotbar.rgba`; the program requires the exact verified JAR hash and writes only inside `.agent-private/`.
+3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` on the Memory Stick and copy `atlas.rgba` and `hotbar.rgba` separately to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/`.
 4. Copy a 1.5.2 `r.-1.-1.mca` region file into the `region/` directory. This build reads chunks `(-25,-22)`, `(-24,-22)`, `(-25,-21)`, and `(-24,-21)`. Keep the original Minecraft save intact; copy its region file into this RustCraft folder.
 5. On the PSP, open **Game → Memory Stick**, select **RustCraft PSP Hardware Test**, and launch it.
 6. The game should remain open until you hold Start for about one second or use the PSP HOME exit flow. The profile cannot start if the atlas or region file is missing, has the wrong size, or is malformed.

@@ -11,6 +11,7 @@ SPEC.md is the authoritative project specification.
 - Never fabricate tests or substitute placeholders for gameplay.
 - Never silently reduce the project scope.
 - Never commit copyrighted assets, proprietary code or private notes.
+- For all UI and texture work, use original verified Minecraft Java 1.5.2 assets and behavior. Keep proprietary assets local; never commit or redistribute them.
 - Continue until all mandatory release gates pass.
 - Commit verified implementation increments locally.
 - Do not push changes without explicit user permission.

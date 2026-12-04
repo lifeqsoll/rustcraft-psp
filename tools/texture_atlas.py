@@ -24,6 +24,9 @@ ATLAS_ROWS = 8
 ATLAS_WIDTH = TILE_SIZE * ATLAS_COLUMNS
 ATLAS_HEIGHT = TILE_SIZE * ATLAS_ROWS
 ATLAS_BYTES = ATLAS_WIDTH * ATLAS_HEIGHT * 4
+HOTBAR_TEXTURE_WIDTH = 256
+HOTBAR_TEXTURE_HEIGHT = 64
+HOTBAR_TEXTURE_BYTES = HOTBAR_TEXTURE_WIDTH * HOTBAR_TEXTURE_HEIGHT * 4
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -72,7 +75,11 @@ def load_manifest(path: Path = MANIFEST) -> tuple[Tile, ...]:
     return tuple(tiles)
 
 
-def decode_rgba_png(data: bytes, label: str) -> bytes:
+def decode_rgba_png(
+    data: bytes,
+    label: str,
+    expected_dimensions: tuple[int, int] | None = None,
+) -> bytes:
     if not data.startswith(PNG_SIGNATURE):
         raise AtlasError(f"{label}: invalid PNG signature")
     offset = len(PNG_SIGNATURE)
@@ -96,8 +103,13 @@ def decode_rgba_png(data: bytes, label: str) -> bytes:
             width, height, bit_depth, color_type, compression, filtering, interlace = struct.unpack(
                 ">IIBBBBB", payload
             )
-            if (width, height) != (TILE_SIZE, TILE_SIZE):
-                raise AtlasError(f"{label}: expected 16x16 texture, got {width}x{height}")
+            if width == 0 or height == 0:
+                raise AtlasError(f"{label}: invalid empty image dimensions")
+            if expected_dimensions is not None and (width, height) != expected_dimensions:
+                expected_width, expected_height = expected_dimensions
+                raise AtlasError(
+                    f"{label}: expected {expected_width}x{expected_height} texture, got {width}x{height}"
+                )
             if (bit_depth, color_type, compression, filtering, interlace) != (8, 6, 0, 0, 0):
                 raise AtlasError(f"{label}: expected non-interlaced 8-bit RGBA PNG")
         elif kind == b"IDAT":
@@ -111,13 +123,13 @@ def decode_rgba_png(data: bytes, label: str) -> bytes:
     if width is None or not saw_end or offset != len(data):
         raise AtlasError(f"{label}: incomplete PNG")
     raw = zlib.decompress(compressed)
-    row_bytes = TILE_SIZE * 4
-    if len(raw) != TILE_SIZE * (row_bytes + 1):
+    row_bytes = width * 4
+    if len(raw) != height * (row_bytes + 1):
         raise AtlasError(f"{label}: decompressed PNG size is invalid")
 
-    pixels = bytearray(TILE_SIZE * row_bytes)
+    pixels = bytearray(height * row_bytes)
     input_offset = 0
-    for y in range(TILE_SIZE):
+    for y in range(height):
         filter_type = raw[input_offset]
         input_offset += 1
         encoded = raw[input_offset : input_offset + row_bytes]
@@ -172,17 +184,45 @@ def composite_overlay(base: bytes, overlay: bytes, rgb_hex: str) -> bytes:
     return bytes(result)
 
 
+def build_hotbar_texture(read_entry) -> bytes:
+    gui_pixels = decode_rgba_png(
+        read_entry("gui/gui.png"),
+        "gui/gui.png",
+        expected_dimensions=(256, 256),
+    )
+    return gui_pixels[:HOTBAR_TEXTURE_BYTES]
+
+
 def build_atlas(tiles: tuple[Tile, ...], read_entry) -> bytes:
     atlas = bytearray(ATLAS_BYTES)
     for tile in tiles:
         try:
             if tile.recipe == "copy":
-                pixels = decode_rgba_png(read_entry(tile.arguments[0]), tile.name)
+                pixels = decode_rgba_png(
+                    read_entry(tile.arguments[0]),
+                    tile.name,
+                    expected_dimensions=(TILE_SIZE, TILE_SIZE),
+                )
             elif tile.recipe == "tint":
-                pixels = apply_tint(decode_rgba_png(read_entry(tile.arguments[0]), tile.name), tile.arguments[1])
+                pixels = apply_tint(
+                    decode_rgba_png(
+                        read_entry(tile.arguments[0]),
+                        tile.name,
+                        expected_dimensions=(TILE_SIZE, TILE_SIZE),
+                    ),
+                    tile.arguments[1],
+                )
             else:
-                base = decode_rgba_png(read_entry(tile.arguments[0]), tile.name + " base")
-                overlay = decode_rgba_png(read_entry(tile.arguments[1]), tile.name + " overlay")
+                base = decode_rgba_png(
+                    read_entry(tile.arguments[0]),
+                    tile.name + " base",
+                    expected_dimensions=(TILE_SIZE, TILE_SIZE),
+                )
+                overlay = decode_rgba_png(
+                    read_entry(tile.arguments[1]),
+                    tile.name + " overlay",
+                    expected_dimensions=(TILE_SIZE, TILE_SIZE),
+                )
                 pixels = composite_overlay(base, overlay, tile.arguments[2])
         except KeyError as error:
             raise AtlasError(f"{tile.name}: missing original texture {error.args[0]}") from error
@@ -204,15 +244,13 @@ def jar_reader(jar_path: Path):
     return archive, digest
 
 
-def write_private(output: Path, pixels: bytes, jar_sha: str, manifest: tuple[Tile, ...]) -> Path:
+def write_private(output: Path, pixels: bytes, jar_sha: str, report: dict) -> Path:
     output = output.resolve()
     private_root = (ROOT / ".agent-private").resolve()
     if output != private_root and private_root not in output.parents:
-        raise AtlasError("atlas output must stay inside .agent-private/")
-    if len(pixels) != ATLAS_BYTES:
-        raise AtlasError("atlas byte count does not match fixed dimensions")
+        raise AtlasError("texture output must stay inside .agent-private/")
     output.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix="atlas-", dir=output.parent)
+    fd, temporary = tempfile.mkstemp(prefix="texture-", dir=output.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(pixels)
@@ -222,18 +260,15 @@ def write_private(output: Path, pixels: bytes, jar_sha: str, manifest: tuple[Til
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    report = {
+    full_report = {
         "schema": 1,
         "source_jar_sha256": jar_sha,
-        "manifest": str(MANIFEST.relative_to(ROOT)),
-        "dimensions": [ATLAS_WIDTH, ATLAS_HEIGHT],
-        "format": "RGBA8888",
-        "tile_count": len(manifest),
-        "atlas_sha256": hashlib.sha256(pixels).hexdigest(),
-        "atlas_bytes": len(pixels),
+        **report,
+        "sha256": hashlib.sha256(pixels).hexdigest(),
+        "bytes": len(pixels),
     }
     output.with_suffix(output.suffix + ".json").write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+        json.dumps(full_report, indent=2) + "\n", encoding="utf-8"
     )
     return output
 
@@ -246,17 +281,49 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=ROOT / ".agent-private/staging/texture-atlas/atlas.rgba",
     )
+    parser.add_argument(
+        "--hotbar-output",
+        type=Path,
+        default=ROOT / ".agent-private/staging/texture-atlas/hotbar.rgba",
+    )
     arguments = parser.parse_args(argv)
     try:
         manifest = load_manifest()
         archive, jar_sha = jar_reader(arguments.jar)
         with archive:
             pixels = build_atlas(manifest, archive.read)
-        output = write_private(arguments.output, pixels, jar_sha, manifest)
+            hotbar_pixels = build_hotbar_texture(archive.read)
+        output = write_private(
+            arguments.output,
+            pixels,
+            jar_sha,
+            {
+                "manifest": str(MANIFEST.relative_to(ROOT)),
+                "dimensions": [ATLAS_WIDTH, ATLAS_HEIGHT],
+                "format": "RGBA8888",
+                "tile_count": len(manifest),
+            },
+        )
+        hotbar_output = write_private(
+            arguments.hotbar_output,
+            hotbar_pixels,
+            jar_sha,
+            {
+                "source_entry": "gui/gui.png",
+                "crop_origin": [0, 0],
+                "dimensions": [HOTBAR_TEXTURE_WIDTH, HOTBAR_TEXTURE_HEIGHT],
+                "format": "RGBA8888",
+                "purpose": "original 1.5.2 hotbar and selected-slot sprites",
+            },
+        )
     except (AtlasError, OSError, zipfile.BadZipFile, zlib.error) as error:
         print(f"texture atlas: {error}", file=sys.stderr)
         return 1
     print(f"atlas={output} bytes={len(pixels)} sha256={hashlib.sha256(pixels).hexdigest()}")
+    print(
+        f"hotbar={hotbar_output} bytes={len(hotbar_pixels)} "
+        f"sha256={hashlib.sha256(hotbar_pixels).hexdigest()}"
+    )
     return 0
 
 

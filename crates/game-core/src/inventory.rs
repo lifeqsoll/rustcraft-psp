@@ -13,10 +13,10 @@ const CREATIVE_BLOCK_STATES: [BlockState; HOTBAR_SLOT_COUNT] = [
     BlockState::from_raw(1),  // Stone
     BlockState::from_raw(2),  // Grass
     BlockState::from_raw(3),  // Dirt
-    BlockState::from_raw(7),  // Bedrock
+    BlockState::from_raw(4),  // Cobblestone
+    BlockState::from_raw(5),  // Oak planks
     BlockState::from_raw(12), // Sand
     BlockState::from_raw(13), // Gravel
-    BlockState::from_raw(14), // Gold ore
     BlockState::from_raw(15), // Iron ore
     BlockState::from_raw(16), // Coal ore
 ];

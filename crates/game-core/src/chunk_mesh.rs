@@ -353,7 +353,7 @@ pub(crate) fn shape_for_state(
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
         0 | 8..=11 | 31 | 83 => BlockShape::EMPTY,
-        1 | 2 | 3 | 7 | 12..=16 | 21 | 24 | 43 | 56 | 73 | 82 => BlockShape::FULL,
+        1 | 2 | 3 | 4 | 5 | 7 | 12..=16 | 21 | 24 | 43 | 56 | 73 | 82 => BlockShape::FULL,
         44 if state.metadata() & 0x08 == 0 => BlockShape::LOWER_SLAB,
         44 => BlockShape::UPPER_SLAB,
         id if is_stair_id(id) => stair_shape(chunks, position, state)?,
@@ -888,6 +888,8 @@ fn texture_for_block_face(state: BlockState, face: BlockFace) -> Option<TextureT
             _ => TextureTile::GrassSide,
         }),
         3 => Some(TextureTile::Dirt),
+        4 => Some(TextureTile::Cobblestone),
+        5 => Some(TextureTile::OakPlanks),
         7 => Some(TextureTile::Bedrock),
         12 => Some(TextureTile::Sand),
         13 => Some(TextureTile::Gravel),

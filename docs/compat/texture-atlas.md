@@ -1,14 +1,15 @@
-# Original 1.5.2 texture atlas slice
+# Original 1.5.2 block atlas and hotbar GUI slice
 
 This is a partial asset/rendering slice for a fixed 3x3 saved-world window. It does not satisfy MESH-01 or the full texture and block compatibility requirements in `SPEC.md`.
 
 ## Source and preparation
 
 - Source: the locally verified Minecraft Java Edition 1.5.2 client JAR, SHA-256 `dc0fa48951f61c12eafede5e46e248aa86ab86d1e4c28cd880c1d9c348ec44d6`.
-- Source resources are `textures/blocks/*.png`; the atlas builder requires the exact JAR hash, exact 16×16 non-interlaced RGBA inputs, and all names in [`assets/texture-atlas/manifest.tsv`](../../assets/texture-atlas/manifest.tsv).
+- Source resources are `textures/blocks/*.png` and `gui/gui.png`; the atlas builder requires the exact JAR hash, exact 16×16 non-interlaced RGBA block inputs, and all names in [`assets/texture-atlas/manifest.tsv`](../../assets/texture-atlas/manifest.tsv).
 - Run `python3 -m unittest tools/test_texture_atlas.py`, then `python3 tools/texture_atlas.py --jar .agent-private/original/1.5.2/client.jar`.
 - Output is private: `.agent-private/staging/texture-atlas/atlas.rgba`, 128×128 RGBA8888 (65,536 bytes, 36 tiles). The current output SHA-256 is `cb719f894965a7a7a7f411601fc5fd275aaad616ae15deceba52931ebb8d3998`.
-- Copy the generated file separately to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`. It is intentionally absent from Git and the EBOOT. No PNG, JAR, extracted asset or atlas binary is redistributed.
+- The same command writes `.agent-private/staging/texture-atlas/hotbar.rgba`, an exact top-left 256×64 RGBA8888 crop of `gui/gui.png` (65,536 bytes; current SHA-256 `8ed564b403a74ba17cba61ce0884635b426823b34ca78de01c245be5d6464396`). The vanilla hotbar background uses source rectangle `(0,0,182,22)` and its selected-slot frame uses `(0,22,24,22)`; slots are spaced 20 pixels apart.
+- Copy both generated files separately to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba` and `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/hotbar.rgba`. They are intentionally absent from Git and the EBOOT. No PNG, JAR, extracted asset or atlas binary is redistributed.
 
 The two grass entries are local preprocessing recipes. `grass_top_tinted` applies one fixed plains-like tint (`7cbd6b`); `grass_side_composite` composites the original side and overlay PNGs with that tint. Vanilla biome colors vary by temperature, rainfall and saved biome data, so these fixed colors are temporary alpha behavior, not exact 1.5.2 rendering.
 
