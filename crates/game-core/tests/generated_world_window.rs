@@ -204,7 +204,7 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
 }
 
 #[test]
-fn generated_boundary_load_and_mesh_failures_retry_without_losing_the_drawable_window() {
+fn generated_boundary_load_save_and_mesh_failures_retry_without_losing_the_drawable_window() {
     const RETRY_TICKS: u64 = 20;
 
     let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
@@ -327,6 +327,84 @@ fn generated_boundary_load_and_mesh_failures_retry_without_losing_the_drawable_w
         unbounded_mesh_keys_for_window(&chunks, &handles, window, target_center),
         "the outgoing resident chunks must not occlude target-window boundary faces"
     );
+
+    let dirty_position = evictions[0];
+    let dirty_handle = *handles
+        .iter()
+        .find(|&&handle| chunks.position(handle).ok() == Some(dirty_position))
+        .expect("first outgoing chunk is resident");
+    chunks.mark_dirty(dirty_handle).unwrap();
+    chunks
+        .advance_lifecycle(dirty_handle, ChunkLifecycle::EvictPending)
+        .unwrap();
+    chunks
+        .advance_lifecycle(dirty_handle, ChunkLifecycle::Saving)
+        .unwrap();
+    chunks.finish_save_failure(dirty_handle).unwrap();
+    assert_eq!(
+        transition.finish_precommit(
+            target_center,
+            dirty_position,
+            tick,
+            Err("injected dirty outgoing-chunk save failure"),
+        ),
+        Err("injected dirty outgoing-chunk save failure")
+    );
+    assert_eq!(transition.committed_center(), start_center);
+    assert_eq!(visible_meshes, old_meshes);
+    assert_eq!(chunks.resident_chunk_count(), 12);
+    assert!(chunks.is_dirty(dirty_handle).unwrap());
+    assert!(chunks.evict_clean_many(&evictions[..evict_count]).is_err());
+    assert_eq!(chunks.resident_chunk_count(), 12);
+    for position in &evictions[..evict_count] {
+        assert!(
+            handles
+                .iter()
+                .any(|&handle| { chunks.position(handle).ok() == Some(*position) })
+        );
+    }
+    assert!(matches!(
+        transition
+            .plan_step(
+                window,
+                &resident_positions[..handles.len()],
+                &mut loads,
+                &mut evictions,
+                tick + RETRY_TICKS - 1,
+            )
+            .unwrap(),
+        StreamingStep::Waiting { center, .. } if center == target_center
+    ));
+
+    tick += RETRY_TICKS;
+    assert!(matches!(
+        transition
+            .plan_step(
+                window,
+                &resident_positions[..handles.len()],
+                &mut loads,
+                &mut evictions,
+                tick,
+            )
+            .unwrap(),
+        StreamingStep::ReadyToCommit { center, evict_count: 3 } if center == target_center
+    ));
+    chunks
+        .advance_lifecycle(dirty_handle, ChunkLifecycle::EvictPending)
+        .unwrap();
+    chunks
+        .advance_lifecycle(dirty_handle, ChunkLifecycle::Saving)
+        .unwrap();
+    chunks.mark_saved_after_commit(dirty_handle).unwrap();
+    assert!(!chunks.is_dirty(dirty_handle).unwrap());
+    for position in &evictions[..evict_count] {
+        assert!(
+            transition
+                .finish_precommit(target_center, *position, tick, Ok::<(), &'static str>(()))
+                .unwrap()
+        );
+    }
+
     assert_eq!(
         transition.preflight_meshes(target_center, || Ok::<(), usize>(())),
         Ok(true)
