@@ -1,6 +1,8 @@
 use rustcraft_core::{
     blocks::BlockState,
-    inventory::{CreativeHotbar, CreativeInventory},
+    inventory::{
+        CreativeHotbar, CreativeInventory, CreativeInventoryAction, CreativeInventorySelection,
+    },
 };
 
 #[test]
@@ -56,18 +58,25 @@ fn creative_hotbar_retains_stack_count_when_the_selected_state_is_used() {
 }
 
 #[test]
-fn creative_inventory_full_stack_action_equips_sixty_four_items() {
+fn creative_inventory_picks_up_and_places_a_full_stack_through_the_cursor() {
     let mut inventory = CreativeInventory::default();
-    let mut hotbar = CreativeHotbar::default();
+    let mut hotbar = CreativeHotbar::empty();
     inventory.move_cursor(1, 0);
 
-    inventory.equip_selected_stack(&mut hotbar);
+    assert_eq!(
+        inventory.click_left(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(inventory.carried_stack().unwrap().count(), 64);
+    move_inventory_cursor_to_hotbar(&mut inventory, 1);
+    inventory.click_left(&mut hotbar);
 
     assert_eq!(
-        hotbar.selected_stack().unwrap().block_state(),
+        hotbar.slots()[1].unwrap().block_state(),
         BlockState::from_raw(2)
     );
-    assert_eq!(hotbar.selected_stack().unwrap().count(), 64);
+    assert_eq!(hotbar.slots()[1].unwrap().count(), 64);
+    assert_eq!(inventory.carried_stack(), None);
 }
 
 #[test]
@@ -88,19 +97,255 @@ fn creative_inventory_cursor_moves_in_a_bounded_three_by_three_catalog() {
 }
 
 #[test]
-fn creative_inventory_equips_the_highlighted_catalog_stack_to_the_selected_hotbar_slot() {
+fn creative_inventory_one_item_action_keeps_the_selected_hotbar_slot_unchanged() {
     let mut inventory = CreativeInventory::default();
     let mut hotbar = CreativeHotbar::default();
-    hotbar.select(2).unwrap();
     inventory.move_cursor(1, 1);
     inventory.move_cursor(1, 1);
 
-    inventory.equip_selected(&mut hotbar);
+    inventory.click_cross(&mut hotbar);
 
-    assert_eq!(hotbar.selected_slot(), 2);
+    assert_eq!(hotbar.selected_slot(), 0);
     assert_eq!(
         hotbar.selected_stack().unwrap().block_state(),
+        BlockState::from_raw(1)
+    );
+    assert_eq!(hotbar.selected_stack().unwrap().count(), 64);
+    assert_eq!(
+        inventory.carried_stack().unwrap().block_state(),
         BlockState::from_raw(16)
     );
-    assert_eq!(hotbar.selected_stack().unwrap().count(), 1);
+    assert_eq!(inventory.carried_stack().unwrap().count(), 1);
+}
+
+#[test]
+fn cross_moves_one_catalog_item_to_an_empty_hotbar_slot_without_replacing_items() {
+    let mut inventory = CreativeInventory::default();
+    let mut hotbar = CreativeHotbar::empty();
+
+    assert_eq!(
+        inventory.click_cross(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(inventory.carried_stack().unwrap().count(), 1);
+    move_inventory_cursor_to_hotbar(&mut inventory, 0);
+    assert_eq!(
+        inventory.click_cross(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(inventory.carried_stack(), None);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 1);
+
+    move_inventory_cursor_to_catalog(&mut inventory, 1);
+    inventory.click_cross(&mut hotbar);
+    move_inventory_cursor_to_hotbar(&mut inventory, 0);
+    assert_eq!(
+        inventory.click_cross(&mut hotbar),
+        CreativeInventoryAction::Unchanged
+    );
+    assert_eq!(
+        hotbar.slots()[0].unwrap().block_state(),
+        BlockState::from_raw(1)
+    );
+    assert_eq!(
+        inventory.carried_stack().unwrap().block_state(),
+        BlockState::from_raw(2)
+    );
+}
+
+#[test]
+fn left_trigger_picks_and_merges_stacks_and_swaps_a_valid_incompatible_stack() {
+    let mut inventory = CreativeInventory::default();
+    let mut hotbar = CreativeHotbar::empty();
+
+    assert_eq!(
+        inventory.click_left(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(inventory.carried_stack().unwrap().count(), 64);
+    move_inventory_cursor_to_hotbar(&mut inventory, 0);
+    inventory.click_left(&mut hotbar);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
+    inventory.click_cross(&mut hotbar);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 63);
+    assert_eq!(inventory.carried_stack().unwrap().count(), 1);
+    inventory.click_left(&mut hotbar);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
+    assert_eq!(inventory.carried_stack(), None);
+
+    move_inventory_cursor_to_catalog(&mut inventory, 1);
+    inventory.click_left(&mut hotbar);
+    move_inventory_cursor_to_hotbar(&mut inventory, 0);
+    assert_eq!(
+        inventory.click_left(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(
+        hotbar.slots()[0].unwrap().block_state(),
+        BlockState::from_raw(2)
+    );
+    assert_eq!(
+        inventory.carried_stack().unwrap().block_state(),
+        BlockState::from_raw(1)
+    );
+}
+
+#[test]
+fn right_trigger_picks_the_rounded_up_half_of_a_stack() {
+    let mut inventory = CreativeInventory::default();
+    let mut hotbar = CreativeHotbar::empty();
+    inventory.move_cursor(1, 0);
+    for _ in 0..3 {
+        inventory.click_cross(&mut hotbar);
+    }
+    move_inventory_cursor_to_hotbar(&mut inventory, 1);
+    inventory.click_left(&mut hotbar);
+
+    assert_eq!(hotbar.slots()[1].unwrap().count(), 3);
+    assert_eq!(
+        inventory.click_right(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(hotbar.slots()[1].unwrap().count(), 1);
+    assert_eq!(inventory.carried_stack().unwrap().count(), 2);
+
+    inventory.move_cursor(1, 0);
+    inventory.click_left(&mut hotbar);
+    assert_eq!(hotbar.slots()[2].unwrap().count(), 2);
+    inventory.move_cursor(-1, 0);
+    assert_eq!(
+        inventory.quick_transfer(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(hotbar.slots()[1], None);
+    assert_eq!(hotbar.slots()[2].unwrap().count(), 3);
+}
+
+#[test]
+fn item_counts_are_bounded_and_preserved_while_merging() {
+    let mut inventory = CreativeInventory::default();
+    let mut hotbar = CreativeHotbar::empty();
+    for _ in 0..64 {
+        assert_eq!(
+            inventory.click_cross(&mut hotbar),
+            CreativeInventoryAction::Changed
+        );
+    }
+    assert_eq!(
+        inventory.click_cross(&mut hotbar),
+        CreativeInventoryAction::Unchanged
+    );
+    move_inventory_cursor_to_hotbar(&mut inventory, 0);
+    inventory.click_left(&mut hotbar);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
+    inventory.click_cross(&mut hotbar);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 63);
+    assert_eq!(inventory.carried_stack().unwrap().count(), 1);
+    inventory.click_left(&mut hotbar);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
+    assert_eq!(inventory.carried_stack(), None);
+}
+
+#[test]
+fn quick_transfer_moves_catalog_stacks_to_the_first_empty_hotbar_slot() {
+    let mut inventory = CreativeInventory::default();
+    let mut hotbar = CreativeHotbar::empty();
+
+    assert_eq!(
+        inventory.quick_transfer(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    inventory.move_cursor(1, 0);
+    assert_eq!(
+        inventory.quick_transfer(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(
+        hotbar.slots()[0].unwrap().block_state(),
+        BlockState::from_raw(1)
+    );
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
+    assert_eq!(
+        hotbar.slots()[1].unwrap().block_state(),
+        BlockState::from_raw(2)
+    );
+    assert_eq!(hotbar.slots()[1].unwrap().count(), 64);
+    assert_eq!(inventory.carried_stack(), None);
+}
+
+#[test]
+fn quick_transfer_preserves_a_carried_stack_while_copying_from_the_catalog() {
+    let mut inventory = CreativeInventory::default();
+    let mut hotbar = CreativeHotbar::empty();
+    inventory.click_cross(&mut hotbar);
+
+    assert_eq!(
+        inventory.quick_transfer(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(inventory.carried_stack().unwrap().count(), 1);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
+}
+
+#[test]
+fn inventory_cursor_reaches_all_nine_hotbar_targets_and_returns_to_catalog() {
+    let mut inventory = CreativeInventory::default();
+
+    move_inventory_cursor_to_hotbar(&mut inventory, 8);
+    assert_eq!(inventory.selection(), CreativeInventorySelection::Hotbar(8));
+    inventory.move_cursor(0, -1);
+    assert_eq!(
+        inventory.selection(),
+        CreativeInventorySelection::Catalog(8)
+    );
+}
+
+#[test]
+fn inventory_cursor_keeps_diagonal_movement_when_leaving_the_hotbar_row() {
+    let mut inventory = CreativeInventory::default();
+    move_inventory_cursor_to_hotbar(&mut inventory, 8);
+
+    inventory.move_cursor(-1, -1);
+
+    assert_eq!(
+        inventory.selection(),
+        CreativeInventorySelection::Catalog(7)
+    );
+}
+
+fn move_inventory_cursor_to_hotbar(inventory: &mut CreativeInventory, slot: u8) {
+    while !matches!(inventory.selection(), CreativeInventorySelection::Hotbar(_)) {
+        inventory.move_cursor(0, 1);
+    }
+    loop {
+        let selected = match inventory.selection() {
+            CreativeInventorySelection::Hotbar(selected) => selected,
+            CreativeInventorySelection::Catalog(_) => unreachable!(),
+        };
+        if selected == slot {
+            break;
+        }
+        inventory.move_cursor(i8::from(slot > selected) - i8::from(slot < selected), 0);
+    }
+}
+
+fn move_inventory_cursor_to_catalog(inventory: &mut CreativeInventory, slot: u8) {
+    while !matches!(
+        inventory.selection(),
+        CreativeInventorySelection::Catalog(_)
+    ) {
+        inventory.move_cursor(0, -1);
+    }
+    loop {
+        let selected = match inventory.selection() {
+            CreativeInventorySelection::Catalog(selected) => selected,
+            CreativeInventorySelection::Hotbar(_) => unreachable!(),
+        };
+        if selected == slot {
+            break;
+        }
+        let column_delta = i8::from(slot % 3 > selected % 3) - i8::from(slot % 3 < selected % 3);
+        let row_delta = i8::from(slot / 3 > selected / 3) - i8::from(slot / 3 < selected / 3);
+        inventory.move_cursor(column_delta, row_delta);
+    }
 }

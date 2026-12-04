@@ -626,6 +626,55 @@ fn inventory_context_defers_trigger_actions_until_chord_resolution() {
 }
 
 #[test]
+fn inventory_clicks_are_suppressed_while_trigger_chords_are_pending_or_active() {
+    let mut mapper = ControllerMapper::default();
+    mapper.switch_context(InputContext::PlayerInventory, Buttons::NONE);
+    press(&mut mapper, Buttons::L_TRIGGER, 0);
+
+    let pending = mapper.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::CROSS,
+            Buttons::CROSS,
+            128,
+            128,
+        ),
+        20_000,
+    );
+    assert!(!pending.inventory_pick_one);
+    assert!(!pending.inventory_quick_transfer);
+
+    let active = mapper.update(
+        sample(
+            Buttons::L_TRIGGER | Buttons::R_TRIGGER | Buttons::CROSS | Buttons::SQUARE,
+            Buttons::R_TRIGGER | Buttons::CROSS | Buttons::SQUARE,
+            128,
+            128,
+        ),
+        30_000,
+    );
+    assert!(!active.inventory_pick_one);
+    assert!(!active.inventory_quick_transfer);
+    assert!(!active.inventory_pick_stack);
+    assert!(!active.inventory_split_stack);
+
+    let mut release_mapper = ControllerMapper::default();
+    release_mapper.switch_context(InputContext::PlayerInventory, Buttons::NONE);
+    press(&mut release_mapper, Buttons::L_TRIGGER, 0);
+    let simultaneous_release_and_cross = release_mapper.update(
+        InputState {
+            held: Buttons::CROSS,
+            pressed: Buttons::CROSS,
+            released: Buttons::L_TRIGGER,
+            analog_x: 128,
+            analog_y: 128,
+        },
+        10_000,
+    );
+    assert!(!simultaneous_release_and_cross.inventory_pick_one);
+    assert!(simultaneous_release_and_cross.inventory_pick_stack);
+}
+
+#[test]
 fn inventory_cursor_uses_analog_stick_and_points_right_and_up() {
     let mut mapper = ControllerMapper::default();
     mapper.switch_context(InputContext::PlayerInventory, Buttons::NONE);

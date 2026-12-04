@@ -17,7 +17,10 @@ use rustcraft_core::{
         GenerationOutcome,
     },
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
-    inventory::{CREATIVE_CATALOG, CreativeHotbar, CreativeInventory},
+    inventory::{
+        CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
+        CreativeInventorySelection,
+    },
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
     streaming::ChunkWindow,
@@ -1832,49 +1835,24 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 update_hud = true;
             }
             if mapped.inventory_pick_one {
-                creative_inventory.equip_selected(&mut hotbar);
+                let result = creative_inventory.click_cross(&mut hotbar);
                 update_hud = true;
-                let selected = hotbar
-                    .selected_stack()
-                    .ok_or_else(|| invalid_error(Operation::Input))?;
-                log.line(
-                    storage,
-                    format_args!(
-                        "creative_item_equipped,slot={},state={},count={}",
-                        hotbar.selected_slot() + 1,
-                        selected.block_state().raw(),
-                        selected.count()
-                    ),
-                );
+                log_inventory_action(storage, log, "one_item", result, &creative_inventory);
             }
             if mapped.inventory_pick_stack {
-                creative_inventory.equip_selected_stack(&mut hotbar);
+                let result = creative_inventory.click_left(&mut hotbar);
                 update_hud = true;
-                let selected = hotbar
-                    .selected_stack()
-                    .ok_or_else(|| invalid_error(Operation::Input))?;
-                log.line(
-                    storage,
-                    format_args!(
-                        "creative_item_stack_equipped,slot={},state={},count={}",
-                        hotbar.selected_slot() + 1,
-                        selected.block_state().raw(),
-                        selected.count()
-                    ),
-                );
+                log_inventory_action(storage, log, "stack", result, &creative_inventory);
             }
-            if mapped.inventory_split_stack || mapped.inventory_quick_transfer {
-                log.line(
-                    storage,
-                    format_args!(
-                        "inventory_action,applied=false,reason=stack_transactions_not_implemented,action={}",
-                        if mapped.inventory_quick_transfer {
-                            "quick_transfer"
-                        } else {
-                            "split_stack"
-                        }
-                    ),
-                );
+            if mapped.inventory_split_stack {
+                let result = creative_inventory.click_right(&mut hotbar);
+                update_hud = true;
+                log_inventory_action(storage, log, "split_or_deposit_one", result, &creative_inventory);
+            }
+            if mapped.inventory_quick_transfer {
+                let result = creative_inventory.quick_transfer(&mut hotbar);
+                update_hud = true;
+                log_inventory_action(storage, log, "quick_transfer", result, &creative_inventory);
             }
         }
 
@@ -2229,7 +2207,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 quick_actions_open,
                 pause_open,
                 inventory_open,
-                creative_inventory.cursor_slot(),
+                &creative_inventory,
                 &hotbar,
                 &stats,
                 &player,
@@ -2384,12 +2362,33 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     Ok(())
 }
 
+fn log_inventory_action(
+    storage: &mut PspStorage,
+    log: &mut SessionLog,
+    action: &str,
+    result: CreativeInventoryAction,
+    inventory: &CreativeInventory,
+) {
+    let (carried_state, carried_count) = inventory
+        .carried_stack()
+        .map(|stack| (stack.block_state().legacy_id().raw(), stack.count()))
+        .unwrap_or((0, 0));
+    log.line(
+        storage,
+        format_args!(
+            "inventory_action,action={action},changed={},selection={:?},carried_state={carried_state},carried_count={carried_count}",
+            result == CreativeInventoryAction::Changed,
+            inventory.selection()
+        ),
+    );
+}
+
 fn make_hud(
     visible: bool,
     quick_actions_open: bool,
     pause_open: bool,
     inventory_open: bool,
-    inventory_cursor_slot: u8,
+    creative_inventory: &CreativeInventory,
     hotbar: &CreativeHotbar,
     stats: &RuntimeStats,
     player: &PlayerController,
@@ -2422,19 +2421,41 @@ fn make_hud(
         return Ok(text);
     }
     if inventory_open {
-        text.push(format_args!("CREATIVE BLOCK PICKER"))?;
-        text.push(format_args!("DPAD/NUB MOVE CROSS=1 L=64 L+R CLOSE"))?;
-        for (index, state) in CREATIVE_CATALOG.into_iter().enumerate() {
+        text.push(format_args!("CREATIVE INVENTORY"))?;
+        text.push(format_args!("DPAD/NUB MOVE CROSS=1 L=STACK R=HALF"))?;
+        text.push(format_args!("SQUARE+CROSS TRANSFER L+R CLOSE"))?;
+        if let Some(carried) = creative_inventory.carried_stack() {
             text.push(format_args!(
-                "{}{} {} X64",
-                if index == usize::from(inventory_cursor_slot) {
-                    ">"
-                } else {
-                    " "
-                },
-                index + 1,
-                creative_block_name(state.legacy_id().raw())
+                "CARRIED: {} X{}",
+                creative_block_name(carried.block_state().legacy_id().raw()),
+                carried.count()
             ))?;
+        } else {
+            text.push(format_args!("CARRIED: EMPTY"))?;
+        }
+        for row in 0..3 {
+            let first = row * 3;
+            text.push(format_args!(
+                "{}{} {}{} {}{}",
+                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first) { ">" } else { " " },
+                creative_block_name(CREATIVE_CATALOG[first as usize].legacy_id().raw()),
+                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first + 1) { ">" } else { " " },
+                creative_block_name(CREATIVE_CATALOG[first as usize + 1].legacy_id().raw()),
+                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first + 2) { ">" } else { " " },
+                creative_block_name(CREATIVE_CATALOG[first as usize + 2].legacy_id().raw())
+            ))?;
+        }
+        match creative_inventory.selection() {
+            CreativeInventorySelection::Catalog(index) => {
+                text.push(format_args!("SOURCE {}: {} X64", index + 1, creative_block_name(CREATIVE_CATALOG[index as usize].legacy_id().raw())))?;
+            }
+            CreativeInventorySelection::Hotbar(index) => {
+                if let Some(stack) = hotbar.slots()[index as usize] {
+                    text.push(format_args!("TARGET {}: {} X{}", index + 1, creative_block_name(stack.block_state().legacy_id().raw()), stack.count()))?;
+                } else {
+                    text.push(format_args!("TARGET {}: EMPTY", index + 1))?;
+                }
+            }
         }
         return Ok(text);
     }

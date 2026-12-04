@@ -26,10 +26,12 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Square | Sneak input; ground sneak movement is not implemented in this saved-world build |
 | Triangle | Jump; the separate generated-world build also supports double-tap flight |
 | Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
-| L + R | Open or close the basic Creative block picker |
-| Picker: D-pad / analog nub | Move the selection through the 3×3 supported block catalog |
-| Picker: Cross (×) | Equip one highlighted block into the selected hotbar slot |
-| Picker: L trigger | Equip a full 64-item stack into the selected hotbar slot |
+| L + R | Open or close the basic Creative inventory |
+| Inventory: D-pad / analog nub | Move through the 3×3 block catalog; move down from the bottom row to the hotbar row, then left/right across its nine slots |
+| Inventory: Cross (×) | Pick up or deposit one item; incompatible hotbar stacks are left unchanged |
+| Inventory: L trigger | Pick up/deposit a full stack; compatible stacks merge, valid full-stack swaps are allowed, and any remainder stays carried |
+| Inventory: R trigger | Pick up half a stack or deposit one item |
+| Inventory: Square + Cross | Quick-transfer a catalog stack or hotbar stack |
 | L + R + Triangle | Request dropping one item; world-item drops are not implemented |
 | L + R + Square | Request dropping a stack; world-item drops are not implemented |
 | Select | Open Quick Actions; Cross toggles the debug overlay, Circle or Select closes the menu |
@@ -47,9 +49,9 @@ layout.
 
 The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a single trigger held longer than that turns the camera, while a recognized L+R chord suppresses camera rotation for the chord cycle.
 
-Block edits exist only for this run and are not saved back to Anvil. The current hotbar/picker covers nine rendered block types only; cursor stack transfer, stack splitting, quick-transfer, dropping and the remaining Creative catalog are incomplete.
+Block edits exist only for this run and are not saved back to Anvil. The current inventory covers nine rendered block types and supports cursor stack transfer, splitting, merging, valid swaps, and quick-transfer in the host model; item drops and the remaining Creative catalog are incomplete. Carried items are not saved and remain in memory if the inventory is closed.
 
-The gameplay-only Cross/Circle swap supports **Square + Cross** to sneak while placing/using and **Triangle + Circle** to jump while attacking. It does not change interface controls: Cross remains confirm/pick up in menus and inventory, while Circle remains back/cancel. The current picker is a partial Creative interface; player inventory transactions and containers are not implemented.
+The gameplay-only Cross/Circle swap supports **Square + Cross** to sneak while placing/using and **Triangle + Circle** to jump while attacking. It does not change interface controls: Cross remains confirm/pick up in menus and inventory, while Circle remains back/cancel. This inventory is still a partial Creative interface; player inventory persistence, containers, close-with-cursor compatibility, and exact 1.5.2 split behavior are not verified.
 
 Short jump, attack, and use presses are retained in order until the next 20 TPS simulation step, even when the controller press and release arrive between ticks. Opening a menu or resuming after PSP sleep discards pending gameplay input so a held menu button cannot trigger a later world action.
 

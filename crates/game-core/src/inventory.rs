@@ -37,6 +37,13 @@ impl ItemStack {
     pub const fn count(self) -> u8 {
         self.count
     }
+
+    const fn with_count(self, count: u8) -> Self {
+        Self {
+            block_state: self.block_state,
+            count,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +58,13 @@ pub struct CreativeHotbar {
 }
 
 impl CreativeHotbar {
+    pub const fn empty() -> Self {
+        Self {
+            slots: [None; HOTBAR_SLOT_COUNT],
+            selected_slot: 0,
+        }
+    }
+
     pub const fn selected_slot(self) -> u8 {
         self.selected_slot
     }
@@ -70,10 +84,6 @@ impl CreativeHotbar {
         self.selected_slot = slot;
         Ok(())
     }
-
-    fn replace_selected_state(&mut self, block_state: BlockState, count: u8) {
-        self.slots[self.selected_slot as usize] = Some(ItemStack { block_state, count });
-    }
 }
 
 impl Default for CreativeHotbar {
@@ -90,10 +100,24 @@ impl Default for CreativeHotbar {
     }
 }
 
-/// A bounded selector for the implemented part of the Creative block catalog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreativeInventorySelection {
+    Catalog(u8),
+    Hotbar(u8),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreativeInventoryAction {
+    Changed,
+    Unchanged,
+}
+
+/// Bounded Creative catalog and nine-slot player inventory with a carried stack.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CreativeInventory {
     cursor_slot: u8,
+    hotbar_cursor: Option<u8>,
+    carried: Option<ItemStack>,
 }
 
 impl CreativeInventory {
@@ -105,20 +129,254 @@ impl CreativeInventory {
         CREATIVE_CATALOG[self.cursor_slot as usize]
     }
 
-    /// Moves within the three-column catalog, clamping at its outer edges.
+    pub const fn selection(self) -> CreativeInventorySelection {
+        match self.hotbar_cursor {
+            Some(slot) => CreativeInventorySelection::Hotbar(slot),
+            None => CreativeInventorySelection::Catalog(self.cursor_slot),
+        }
+    }
+
+    pub const fn carried_stack(self) -> Option<ItemStack> {
+        self.carried
+    }
+
+    /// Moves through the 3×3 catalog and the nine hotbar slots.
     pub fn move_cursor(&mut self, horizontal: i8, vertical: i8) {
+        if let Some(slot) = self.hotbar_cursor {
+            if vertical < 0 {
+                self.hotbar_cursor = None;
+                let column =
+                    (i16::from(slot % 3) + i16::from(horizontal.signum())).clamp(0, 2) as u8;
+                self.cursor_slot = 6 + column;
+            } else if horizontal != 0 {
+                self.hotbar_cursor =
+                    Some((i16::from(slot) + i16::from(horizontal.signum())).clamp(0, 8) as u8);
+            }
+            return;
+        }
+
         let column = i16::from(self.cursor_slot % 3);
         let row = i16::from(self.cursor_slot / 3);
         let column = (column + i16::from(horizontal.signum())).clamp(0, 2);
-        let row = (row + i16::from(vertical.signum())).clamp(0, 2);
-        self.cursor_slot = (row * 3 + column) as u8;
+        if vertical > 0 && row == 2 {
+            self.hotbar_cursor = Some(column as u8);
+        } else {
+            let row = (row + i16::from(vertical.signum())).clamp(0, 2);
+            self.cursor_slot = (row * 3 + column) as u8;
+        }
     }
 
-    pub fn equip_selected(&self, hotbar: &mut CreativeHotbar) {
-        hotbar.replace_selected_state(self.selected_block_state(), 1);
+    /// CROSS: pick up or deposit exactly one item.
+    pub fn click_cross(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
+        match self.selection() {
+            CreativeInventorySelection::Catalog(index) => {
+                let block_state = CREATIVE_CATALOG[index as usize];
+                match self.carried {
+                    None => {
+                        self.carried = Some(ItemStack {
+                            block_state,
+                            count: 1,
+                        });
+                        CreativeInventoryAction::Changed
+                    }
+                    Some(carried)
+                        if carried.block_state == block_state
+                            && carried.count < DEFAULT_CREATIVE_STACK_COUNT =>
+                    {
+                        self.carried = Some(carried.with_count(carried.count + 1));
+                        CreativeInventoryAction::Changed
+                    }
+                    _ => CreativeInventoryAction::Unchanged,
+                }
+            }
+            CreativeInventorySelection::Hotbar(index) => {
+                let slot = &mut hotbar.slots[index as usize];
+                match (self.carried, *slot) {
+                    (None, Some(stack)) => {
+                        self.carried = Some(stack.with_count(1));
+                        *slot = (stack.count > 1).then(|| stack.with_count(stack.count - 1));
+                        CreativeInventoryAction::Changed
+                    }
+                    (Some(carried), None) => {
+                        *slot = Some(carried.with_count(1));
+                        self.set_carried_remainder(carried, 1);
+                        CreativeInventoryAction::Changed
+                    }
+                    (Some(carried), Some(target))
+                        if carried.block_state == target.block_state
+                            && target.count < DEFAULT_CREATIVE_STACK_COUNT =>
+                    {
+                        *slot = Some(target.with_count(target.count + 1));
+                        self.set_carried_remainder(carried, 1);
+                        CreativeInventoryAction::Changed
+                    }
+                    _ => CreativeInventoryAction::Unchanged,
+                }
+            }
+        }
     }
 
-    pub fn equip_selected_stack(&self, hotbar: &mut CreativeHotbar) {
-        hotbar.replace_selected_state(self.selected_block_state(), DEFAULT_CREATIVE_STACK_COUNT);
+    /// L: pick up a stack, merge it, deposit into a slot, or perform a valid swap.
+    pub fn click_left(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
+        match self.selection() {
+            CreativeInventorySelection::Catalog(index) => {
+                let block_state = CREATIVE_CATALOG[index as usize];
+                match self.carried {
+                    None => {
+                        self.carried = Some(ItemStack {
+                            block_state,
+                            count: DEFAULT_CREATIVE_STACK_COUNT,
+                        });
+                        CreativeInventoryAction::Changed
+                    }
+                    Some(carried) if carried.block_state == block_state => {
+                        self.carried = Some(carried.with_count(DEFAULT_CREATIVE_STACK_COUNT));
+                        CreativeInventoryAction::Changed
+                    }
+                    _ => CreativeInventoryAction::Unchanged,
+                }
+            }
+            CreativeInventorySelection::Hotbar(index) => {
+                let slot = &mut hotbar.slots[index as usize];
+                match (self.carried, *slot) {
+                    (None, Some(stack)) => {
+                        self.carried = Some(stack);
+                        *slot = None;
+                        CreativeInventoryAction::Changed
+                    }
+                    (Some(carried), None) => {
+                        *slot = Some(carried);
+                        self.carried = None;
+                        CreativeInventoryAction::Changed
+                    }
+                    (Some(carried), Some(target)) if carried.block_state == target.block_state => {
+                        let capacity = DEFAULT_CREATIVE_STACK_COUNT - target.count;
+                        if capacity == 0 {
+                            return CreativeInventoryAction::Unchanged;
+                        }
+                        let moved = carried.count.min(capacity);
+                        *slot = Some(target.with_count(target.count + moved));
+                        self.set_carried_remainder(carried, moved);
+                        CreativeInventoryAction::Changed
+                    }
+                    (Some(carried), Some(target))
+                        if carried.count <= DEFAULT_CREATIVE_STACK_COUNT
+                            && target.count <= DEFAULT_CREATIVE_STACK_COUNT =>
+                    {
+                        *slot = Some(carried);
+                        self.carried = Some(target);
+                        CreativeInventoryAction::Changed
+                    }
+                    _ => CreativeInventoryAction::Unchanged,
+                }
+            }
+        }
+    }
+
+    /// R: split a stack using the historical rounded-up half, or deposit one.
+    pub fn click_right(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
+        match self.selection() {
+            CreativeInventorySelection::Catalog(index) if self.carried.is_none() => {
+                self.carried = Some(ItemStack {
+                    block_state: CREATIVE_CATALOG[index as usize],
+                    count: DEFAULT_CREATIVE_STACK_COUNT.div_ceil(2),
+                });
+                CreativeInventoryAction::Changed
+            }
+            CreativeInventorySelection::Catalog(_) => CreativeInventoryAction::Unchanged,
+            CreativeInventorySelection::Hotbar(index) => {
+                let slot = &mut hotbar.slots[index as usize];
+                match (self.carried, *slot) {
+                    (None, Some(stack)) => {
+                        let picked_up = stack.count.div_ceil(2);
+                        self.carried = Some(stack.with_count(picked_up));
+                        *slot = (stack.count > picked_up)
+                            .then(|| stack.with_count(stack.count - picked_up));
+                        CreativeInventoryAction::Changed
+                    }
+                    (Some(carried), None) => {
+                        *slot = Some(carried.with_count(1));
+                        self.set_carried_remainder(carried, 1);
+                        CreativeInventoryAction::Changed
+                    }
+                    (Some(carried), Some(target))
+                        if carried.block_state == target.block_state
+                            && target.count < DEFAULT_CREATIVE_STACK_COUNT =>
+                    {
+                        *slot = Some(target.with_count(target.count + 1));
+                        self.set_carried_remainder(carried, 1);
+                        CreativeInventoryAction::Changed
+                    }
+                    _ => CreativeInventoryAction::Unchanged,
+                }
+            }
+        }
+    }
+
+    /// Shift-click: add a Creative catalog stack or move a hotbar stack.
+    pub fn quick_transfer(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
+        match self.selection() {
+            CreativeInventorySelection::Catalog(index) => {
+                let block_state = CREATIVE_CATALOG[index as usize];
+                if let Some(target) = hotbar.slots.iter_mut().flatten().find(|stack| {
+                    stack.block_state == block_state && stack.count < DEFAULT_CREATIVE_STACK_COUNT
+                }) {
+                    target.count = DEFAULT_CREATIVE_STACK_COUNT;
+                    return CreativeInventoryAction::Changed;
+                }
+                if let Some(target) = hotbar.slots.iter_mut().find(|slot| slot.is_none()) {
+                    *target = Some(ItemStack {
+                        block_state,
+                        count: DEFAULT_CREATIVE_STACK_COUNT,
+                    });
+                    CreativeInventoryAction::Changed
+                } else {
+                    CreativeInventoryAction::Unchanged
+                }
+            }
+            CreativeInventorySelection::Hotbar(source_index) => {
+                let Some(mut source) = hotbar.slots[source_index as usize] else {
+                    return CreativeInventoryAction::Unchanged;
+                };
+                for index in 0..HOTBAR_SLOT_COUNT {
+                    if index == source_index as usize {
+                        continue;
+                    }
+                    let Some(mut target) = hotbar.slots[index] else {
+                        continue;
+                    };
+                    if target.block_state != source.block_state
+                        || target.count >= DEFAULT_CREATIVE_STACK_COUNT
+                    {
+                        continue;
+                    }
+                    let moved = source
+                        .count
+                        .min(DEFAULT_CREATIVE_STACK_COUNT - target.count);
+                    target.count += moved;
+                    source.count -= moved;
+                    hotbar.slots[index] = Some(target);
+                    if source.count == 0 {
+                        hotbar.slots[source_index as usize] = None;
+                        return CreativeInventoryAction::Changed;
+                    }
+                }
+                if let Some(target) = hotbar.slots.iter_mut().find(|slot| slot.is_none()) {
+                    *target = Some(source);
+                    hotbar.slots[source_index as usize] = None;
+                    CreativeInventoryAction::Changed
+                } else if source != hotbar.slots[source_index as usize].unwrap() {
+                    hotbar.slots[source_index as usize] = Some(source);
+                    CreativeInventoryAction::Changed
+                } else {
+                    CreativeInventoryAction::Unchanged
+                }
+            }
+        }
+    }
+
+    fn set_carried_remainder(&mut self, stack: ItemStack, transferred: u8) {
+        self.carried =
+            (stack.count > transferred).then(|| stack.with_count(stack.count - transferred));
     }
 }

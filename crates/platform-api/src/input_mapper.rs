@@ -557,14 +557,23 @@ impl ControllerMapper {
             }
             InputContext::PlayerInventory | InputContext::Container => {
                 let chord = self.chords.update(now_micros, held, pressed, self.settings);
+                let trigger_action_pending = held
+                    .intersects(Buttons::L_TRIGGER | Buttons::R_TRIGGER)
+                    || chord.inventory_toggle
+                    || chord.drop_one
+                    || chord.drop_stack
+                    || chord.single_left_action
+                    || chord.single_right_action;
                 mapped.cursor_x = -strafe;
                 mapped.cursor_y = -forward;
                 mapped.menu_navigation = menu_navigation(held, forward);
                 mapped.inventory_quick_transfer = (pressed.contains(Buttons::CROSS)
                     && held.contains(Buttons::SQUARE))
                     || (pressed.contains(Buttons::SQUARE) && held.contains(Buttons::CROSS));
-                mapped.inventory_pick_one =
-                    pressed.contains(Buttons::CROSS) && !held.contains(Buttons::SQUARE);
+                mapped.inventory_quick_transfer &= !trigger_action_pending;
+                mapped.inventory_pick_one = pressed.contains(Buttons::CROSS)
+                    && !held.contains(Buttons::SQUARE)
+                    && !trigger_action_pending;
                 mapped.inventory_pick_stack = chord.single_left_action;
                 mapped.inventory_split_stack = chord.single_right_action;
                 mapped.inventory_toggle = chord.inventory_toggle;
