@@ -1,25 +1,25 @@
-# Derived numeric biome properties from verified Java 1.5.2 server.
-# Fields: BIOMEDEF, id, base-height f32 bits, height-variation f32 bits, surface block, subsurface block.
-BIOMEDEF	0	bf800000	3ecccccd	2	3
-BIOMEDEF	1	3dcccccd	3e99999a	2	3
-BIOMEDEF	2	3dcccccd	3e4ccccd	12	12
-BIOMEDEF	3	3e99999a	3fc00000	2	3
-BIOMEDEF	4	3dcccccd	3e99999a	2	3
-BIOMEDEF	5	3dcccccd	3ecccccd	2	3
-BIOMEDEF	6	be4ccccd	3dcccccd	2	3
-BIOMEDEF	7	bf000000	00000000	2	3
-BIOMEDEF	8	3dcccccd	3e99999a	2	3
-BIOMEDEF	9	3dcccccd	3e99999a	3	3
-BIOMEDEF	10	bf800000	3f000000	2	3
-BIOMEDEF	11	bf000000	00000000	2	3
-BIOMEDEF	12	3dcccccd	3e99999a	2	3
-BIOMEDEF	13	3e99999a	3fa66666	2	3
-BIOMEDEF	14	3e4ccccd	3f800000	110	3
-BIOMEDEF	15	bf800000	3dcccccd	110	3
-BIOMEDEF	16	00000000	3dcccccd	12	12
-BIOMEDEF	17	3e99999a	3f4ccccd	12	12
-BIOMEDEF	18	3e99999a	3f333333	2	3
-BIOMEDEF	19	3e99999a	3f4ccccd	2	3
-BIOMEDEF	20	3e4ccccd	3f4ccccd	2	3
-BIOMEDEF	21	3e4ccccd	3ecccccd	2	3
-BIOMEDEF	22	3fe66666	3f000000	2	3
+# Derived numeric biome properties from verified Minecraft Java 1.5.2 server.
+# Fields: BIOMEDEF, id, base-height f32 bits, height-variation f32 bits, top block ID, filler block ID, temperature f32 bits.
+BIOMEDEF	0	bf800000	3ecccccd	2	3	3f000000
+BIOMEDEF	1	3dcccccd	3e99999a	2	3	3f4ccccd
+BIOMEDEF	2	3dcccccd	3e4ccccd	12	12	40000000
+BIOMEDEF	3	3e99999a	3fc00000	2	3	3e4ccccd
+BIOMEDEF	4	3dcccccd	3e99999a	2	3	3f333333
+BIOMEDEF	5	3dcccccd	3ecccccd	2	3	3d4ccccd
+BIOMEDEF	6	be4ccccd	3dcccccd	2	3	3f4ccccd
+BIOMEDEF	7	bf000000	00000000	2	3	3f000000
+BIOMEDEF	8	3dcccccd	3e99999a	2	3	40000000
+BIOMEDEF	9	3dcccccd	3e99999a	3	3	3f000000
+BIOMEDEF	10	bf800000	3f000000	2	3	00000000
+BIOMEDEF	11	bf000000	00000000	2	3	00000000
+BIOMEDEF	12	3dcccccd	3e99999a	2	3	00000000
+BIOMEDEF	13	3e99999a	3fa66666	2	3	00000000
+BIOMEDEF	14	3e4ccccd	3f800000	110	3	3f666666
+BIOMEDEF	15	bf800000	3dcccccd	110	3	3f666666
+BIOMEDEF	16	00000000	3dcccccd	12	12	3f4ccccd
+BIOMEDEF	17	3e99999a	3f4ccccd	12	12	40000000
+BIOMEDEF	18	3e99999a	3f333333	2	3	3f333333
+BIOMEDEF	19	3e99999a	3f4ccccd	2	3	3d4ccccd
+BIOMEDEF	20	3e4ccccd	3f4ccccd	2	3	3e4ccccd
+BIOMEDEF	21	3e4ccccd	3ecccccd	2	3	3f99999a
+BIOMEDEF	22	3fe66666	3f000000	2	3	3f99999a

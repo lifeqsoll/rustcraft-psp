@@ -44,6 +44,7 @@ fn biome_terrain_parameters_match_all_152_registry_entries() {
         let fields: Vec<_> = line.split('\t').collect();
         let id = fields[1].parse::<u8>().unwrap();
         let (base_height, height_variation) = biome_terrain_properties(id).unwrap();
+        let surface = rustcraft_core::worldgen::terrain::biome_surface_properties(id).unwrap();
         assert_eq!(
             base_height.to_bits(),
             u32::from_str_radix(fields[2], 16).unwrap(),
@@ -52,6 +53,21 @@ fn biome_terrain_parameters_match_all_152_registry_entries() {
         assert_eq!(
             height_variation.to_bits(),
             u32::from_str_radix(fields[3], 16).unwrap(),
+            "biome {id}"
+        );
+        assert_eq!(
+            surface.top_block_id,
+            fields[4].parse::<u8>().unwrap(),
+            "biome {id}"
+        );
+        assert_eq!(
+            surface.filler_block_id,
+            fields[5].parse::<u8>().unwrap(),
+            "biome {id}"
+        );
+        assert_eq!(
+            surface.temperature.to_bits(),
+            u32::from_str_radix(fields[6], 16).unwrap(),
             "biome {id}"
         );
         count += 1;

@@ -2,7 +2,10 @@
 
 use alloc::vec::Vec;
 
-use crate::java_compat::JavaRandom;
+use crate::blocks::BlockState;
+use crate::chunks::{ChunkError, ChunkHandle, ChunkStore};
+use crate::java_compat::{JavaRandom, JavaRandomError};
+use crate::world::{BlockPos, ChunkPos};
 
 use super::noise::{NoiseGenerationError, OctaveNoise};
 use super::{BiomeGenerationError, BiomeQuery, BiomeSource, LegacyWorldType};
@@ -10,6 +13,17 @@ use super::{BiomeGenerationError, BiomeQuery, BiomeSource, LegacyWorldType};
 const TERRAIN_WIDTH: usize = 5;
 const TERRAIN_HEIGHT: usize = 17;
 const BIOME_BORDER: usize = 5;
+pub const LEGACY_BASE_CHUNK_HEIGHT: usize = 128;
+const CHUNK_EDGE: usize = 16;
+const BASE_CHUNK_BLOCKS: usize = CHUNK_EDGE * CHUNK_EDGE * LEGACY_BASE_CHUNK_HEIGHT;
+const SEA_LEVEL: usize = 63;
+const AIR_ID: u8 = 0;
+const STONE_ID: u8 = 1;
+const WATER_ID: u8 = 9;
+const BEDROCK_ID: u8 = 7;
+const ICE_ID: u8 = 79;
+const SAND_ID: u8 = 12;
+const SANDSTONE_ID: u8 = 24;
 
 const BIOME_TERRAIN: [(f32, f32); 23] = [
     (-1.0, 0.4), // Ocean
@@ -37,9 +51,56 @@ const BIOME_TERRAIN: [(f32, f32); 23] = [
     (1.8, 0.5),  // Jungle Hills
 ];
 
+const BIOME_SURFACE: [(u8, u8, f32); 23] = [
+    (2, 3, 0.5),   // Ocean
+    (2, 3, 0.8),   // Plains
+    (12, 12, 2.0), // Desert
+    (2, 3, 0.2),   // Extreme Hills
+    (2, 3, 0.7),   // Forest
+    (2, 3, 0.05),  // Taiga
+    (2, 3, 0.8),   // Swampland
+    (2, 3, 0.5),   // River
+    (2, 3, 2.0),   // Hell
+    (3, 3, 0.5),   // Sky
+    (2, 3, 0.0),   // Frozen Ocean
+    (2, 3, 0.0),   // Frozen River
+    (2, 3, 0.0),   // Ice Plains
+    (2, 3, 0.0),   // Ice Mountains
+    (110, 3, 0.9), // Mushroom Island
+    (110, 3, 0.9), // Mushroom Island Shore
+    (12, 12, 0.8), // Beach
+    (12, 12, 2.0), // Desert Hills
+    (2, 3, 0.7),   // Forest Hills
+    (2, 3, 0.05),  // Taiga Hills
+    (2, 3, 0.2),   // Extreme Hills Edge
+    (2, 3, 1.2),   // Jungle
+    (2, 3, 1.2),   // Jungle Hills
+];
+
+/// The 1.5.2 surface blocks and base temperature used by the surface replacer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BiomeSurfaceProperties {
+    pub top_block_id: u8,
+    pub filler_block_id: u8,
+    pub temperature: f32,
+}
+
 /// Returns the original 1.5.2 base-height and height-variation floats for a biome ID.
 pub fn biome_terrain_properties(biome_id: u8) -> Option<(f32, f32)> {
     BIOME_TERRAIN.get(usize::from(biome_id)).copied()
+}
+
+/// Returns the original 1.5.2 top/filler IDs and biome temperature.
+pub fn biome_surface_properties(biome_id: u8) -> Option<BiomeSurfaceProperties> {
+    BIOME_SURFACE
+        .get(usize::from(biome_id))
+        .map(
+            |(top_block_id, filler_block_id, temperature)| BiomeSurfaceProperties {
+                top_block_id: *top_block_id,
+                filler_block_id: *filler_block_id,
+                temperature: *temperature,
+            },
+        )
 }
 
 /// Failure while generating a bounded legacy terrain density map.
@@ -49,6 +110,9 @@ pub enum TerrainGenerationError {
     Noise(NoiseGenerationError),
     InvalidBiomeId(u8),
     InvalidBiomeArea,
+    AllocationFailed,
+    Random(JavaRandomError),
+    Chunk(ChunkError),
 }
 
 impl From<BiomeGenerationError> for TerrainGenerationError {
@@ -60,6 +124,18 @@ impl From<BiomeGenerationError> for TerrainGenerationError {
 impl From<NoiseGenerationError> for TerrainGenerationError {
     fn from(value: NoiseGenerationError) -> Self {
         Self::Noise(value)
+    }
+}
+
+impl From<JavaRandomError> for TerrainGenerationError {
+    fn from(value: JavaRandomError) -> Self {
+        Self::Random(value)
+    }
+}
+
+impl From<ChunkError> for TerrainGenerationError {
+    fn from(value: ChunkError) -> Self {
+        Self::Chunk(value)
     }
 }
 
@@ -81,6 +157,7 @@ pub struct LegacyOverworldGenerator {
     min_limit_noise: OctaveNoise,
     max_limit_noise: OctaveNoise,
     terrain_noise: OctaveNoise,
+    surface_noise: OctaveNoise,
     scale_noise: OctaveNoise,
     depth_noise: OctaveNoise,
 }
@@ -92,9 +169,8 @@ impl LegacyOverworldGenerator {
         let min_limit_noise = OctaveNoise::new(&mut random, 16)?;
         let max_limit_noise = OctaveNoise::new(&mut random, 16)?;
         let terrain_noise = OctaveNoise::new(&mut random, 8)?;
-        // The original constructor creates these stacks before the two density
-        // surface fields, so they must consume the shared Java RNG in this order.
-        let _perlin_noise_3 = OctaveNoise::new(&mut random, 4)?;
+        // Surface noise is constructed between the terrain and density stacks.
+        let surface_noise = OctaveNoise::new(&mut random, 4)?;
         let scale_noise = OctaveNoise::new(&mut random, 10)?;
         let depth_noise = OctaveNoise::new(&mut random, 16)?;
         let _forest_noise = OctaveNoise::new(&mut random, 8)?;
@@ -104,6 +180,7 @@ impl LegacyOverworldGenerator {
             min_limit_noise,
             max_limit_noise,
             terrain_noise,
+            surface_noise,
             scale_noise,
             depth_noise,
         })
@@ -138,6 +215,258 @@ impl LegacyOverworldGenerator {
             biome_weights,
             density,
         })
+    }
+
+    /// Interpolates the original 5×17×5 density lattice into a 16×16×128
+    /// base terrain chunk. This is the vanilla terrain pass before biome
+    /// surface replacement, bedrock, caves, and structures.
+    ///
+    /// Block bytes are laid out x-major, then z, then y, matching the 1.5.2
+    /// chunk provider's legacy block array.
+    pub fn base_block_ids_for_chunk(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<Vec<u8>, TerrainGenerationError> {
+        let density_map = self.density_map_for_chunk(chunk_x, chunk_z)?;
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(BASE_CHUNK_BLOCKS)
+            .map_err(|_| TerrainGenerationError::AllocationFailed)?;
+        blocks.resize(BASE_CHUNK_BLOCKS, AIR_ID);
+
+        for lattice_x in 0..TERRAIN_WIDTH - 1 {
+            for lattice_z in 0..TERRAIN_WIDTH - 1 {
+                for lattice_y in 0..16 {
+                    let mut lower_00 =
+                        density_sample(&density_map.density, lattice_x, lattice_z, lattice_y);
+                    let mut lower_01 =
+                        density_sample(&density_map.density, lattice_x, lattice_z + 1, lattice_y);
+                    let mut lower_10 =
+                        density_sample(&density_map.density, lattice_x + 1, lattice_z, lattice_y);
+                    let mut lower_11 = density_sample(
+                        &density_map.density,
+                        lattice_x + 1,
+                        lattice_z + 1,
+                        lattice_y,
+                    );
+                    let step_y_00 =
+                        (density_sample(&density_map.density, lattice_x, lattice_z, lattice_y + 1)
+                            - lower_00)
+                            * 0.125;
+                    let step_y_01 = (density_sample(
+                        &density_map.density,
+                        lattice_x,
+                        lattice_z + 1,
+                        lattice_y + 1,
+                    ) - lower_01)
+                        * 0.125;
+                    let step_y_10 = (density_sample(
+                        &density_map.density,
+                        lattice_x + 1,
+                        lattice_z,
+                        lattice_y + 1,
+                    ) - lower_10)
+                        * 0.125;
+                    let step_y_11 = (density_sample(
+                        &density_map.density,
+                        lattice_x + 1,
+                        lattice_z + 1,
+                        lattice_y + 1,
+                    ) - lower_11)
+                        * 0.125;
+
+                    for _sub_y in 0..8 {
+                        let step_x_00 = (lower_10 - lower_00) * 0.25;
+                        let step_x_01 = (lower_11 - lower_01) * 0.25;
+                        let mut x_00 = lower_00;
+                        let mut x_01 = lower_01;
+
+                        for sub_x in 0..4 {
+                            let step_z = (x_01 - x_00) * 0.25;
+                            let mut density = x_00 - step_z;
+                            for sub_z in 0..4 {
+                                density += step_z;
+                                let y = lattice_y * 8 + _sub_y;
+                                let block_id = if density > 0.0 {
+                                    STONE_ID
+                                } else if y < SEA_LEVEL {
+                                    WATER_ID
+                                } else {
+                                    AIR_ID
+                                };
+                                let block_index =
+                                    ((lattice_x * 4 + sub_x) * CHUNK_EDGE + lattice_z * 4 + sub_z)
+                                        * LEGACY_BASE_CHUNK_HEIGHT
+                                        + y;
+                                blocks[block_index] = block_id;
+                            }
+                            x_00 += step_x_00;
+                            x_01 += step_x_01;
+                        }
+
+                        lower_00 += step_y_00;
+                        lower_01 += step_y_01;
+                        lower_10 += step_y_10;
+                        lower_11 += step_y_11;
+                    }
+                }
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Applies the original 1.5.2 biome surface replacer and bedrock pass to
+    /// the interpolated base terrain.
+    pub fn surface_block_ids_for_chunk(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<Vec<u8>, TerrainGenerationError> {
+        let mut blocks = self.base_block_ids_for_chunk(chunk_x, chunk_z)?;
+        let block_biomes = self.biome_source.biome_ids(
+            BiomeQuery::Block,
+            chunk_x.wrapping_mul(CHUNK_EDGE as i32),
+            chunk_z.wrapping_mul(CHUNK_EDGE as i32),
+            CHUNK_EDGE,
+            CHUNK_EDGE,
+        )?;
+        let block_origin_x = chunk_x.wrapping_mul(CHUNK_EDGE as i32);
+        let block_origin_z = chunk_z.wrapping_mul(CHUNK_EDGE as i32);
+        let surface_noise = self.surface_noise.generate_region_3d(
+            block_origin_x,
+            block_origin_z,
+            0,
+            CHUNK_EDGE,
+            CHUNK_EDGE,
+            1,
+            0.0625,
+            0.0625,
+            0.0625,
+        )?;
+        let mut random = JavaRandom::new(
+            i64::from(chunk_x)
+                .wrapping_mul(341_873_128_712)
+                .wrapping_add(i64::from(chunk_z).wrapping_mul(132_897_987_541)),
+        );
+
+        // The Java surface pass walks z outside and x inside. Its block array
+        // remains x-major, while the biome array is z-major.
+        for local_z in 0..CHUNK_EDGE {
+            for local_x in 0..CHUNK_EDGE {
+                let biome_index = local_z * CHUNK_EDGE + local_x;
+                let biome_id = block_biomes[biome_index];
+                let surface = biome_surface_properties(biome_id)
+                    .ok_or(TerrainGenerationError::InvalidBiomeId(biome_id))?;
+                let noise_index = local_x * CHUNK_EDGE + local_z;
+                let depth =
+                    (surface_noise[noise_index] / 3.0 + 3.0 + random.next_double() * 0.25) as i32;
+                let mut remaining = -1;
+                let mut top_block_id = surface.top_block_id;
+                let mut filler_block_id = surface.filler_block_id;
+
+                for y in (0..LEGACY_BASE_CHUNK_HEIGHT).rev() {
+                    let block_index =
+                        (local_x * CHUNK_EDGE + local_z) * LEGACY_BASE_CHUNK_HEIGHT + y;
+                    if y <= random.next_int_bound(5)? as usize {
+                        blocks[block_index] = BEDROCK_ID;
+                        continue;
+                    }
+
+                    let block_id = blocks[block_index];
+                    if block_id == AIR_ID {
+                        remaining = -1;
+                        continue;
+                    }
+                    if block_id != STONE_ID {
+                        continue;
+                    }
+
+                    if remaining == -1 {
+                        if depth <= 0 {
+                            top_block_id = AIR_ID;
+                            filler_block_id = STONE_ID;
+                        } else if (SEA_LEVEL - 4..=SEA_LEVEL + 1).contains(&y) {
+                            top_block_id = surface.top_block_id;
+                            filler_block_id = surface.filler_block_id;
+                        }
+
+                        if y < SEA_LEVEL && top_block_id == AIR_ID {
+                            top_block_id = if surface.temperature < 0.15 {
+                                ICE_ID
+                            } else {
+                                WATER_ID
+                            };
+                        }
+
+                        remaining = depth;
+                        blocks[block_index] = if y >= SEA_LEVEL - 1 {
+                            top_block_id
+                        } else {
+                            filler_block_id
+                        };
+                    } else if remaining > 0 {
+                        remaining -= 1;
+                        blocks[block_index] = filler_block_id;
+                        if remaining == 0 && filler_block_id == SAND_ID {
+                            remaining = random.next_int_bound(4)?;
+                            filler_block_id = SANDSTONE_ID;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Generates and fills one requested chunk without publishing partial data.
+    ///
+    /// The legacy generator emits y=0..127. The upper half of the 1.5.2-era
+    /// `ChunkStore` stays air. The caller advances `Loading` through lighting
+    /// and mesh readiness after this method succeeds.
+    pub fn populate_chunk_store(
+        &mut self,
+        chunks: &mut ChunkStore,
+        handle: ChunkHandle,
+        position: ChunkPos,
+    ) -> Result<(), TerrainGenerationError> {
+        if chunks.position(handle)? != position {
+            return Err(TerrainGenerationError::Chunk(ChunkError::ChunkNotResident));
+        }
+        if chunks.is_dirty(handle)? {
+            return Err(TerrainGenerationError::Chunk(ChunkError::DirtyChunk));
+        }
+        let origin = position
+            .block_origin()
+            .map_err(|_| TerrainGenerationError::Chunk(ChunkError::ChunkCoordinateOutOfRange))?;
+        let blocks = self.surface_block_ids_for_chunk(position.x, position.z)?;
+        chunks.begin_chunk_load(handle)?;
+
+        for local_x in 0..CHUNK_EDGE {
+            for local_z in 0..CHUNK_EDGE {
+                for y in 0..LEGACY_BASE_CHUNK_HEIGHT {
+                    let index = (local_x * CHUNK_EDGE + local_z) * LEGACY_BASE_CHUNK_HEIGHT + y;
+                    let block_id = blocks[index];
+                    if block_id == AIR_ID {
+                        continue;
+                    }
+                    let block_position = BlockPos::new(
+                        origin.x + local_x as i32,
+                        y as i32,
+                        origin.z + local_z as i32,
+                    );
+                    if let Err(error) = chunks.load_block(
+                        handle,
+                        block_position,
+                        BlockState::from_raw(u16::from(block_id)),
+                    ) {
+                        let _ = chunks.fail_chunk_load(handle);
+                        return Err(TerrainGenerationError::Chunk(error));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -277,6 +606,10 @@ impl LegacyOverworldGenerator {
 
         Ok(density)
     }
+}
+
+fn density_sample(density: &[f64], x: usize, z: usize, y: usize) -> f64 {
+    density[(x * TERRAIN_WIDTH + z) * TERRAIN_HEIGHT + y]
 }
 
 fn build_biome_weights() -> [f32; 25] {
