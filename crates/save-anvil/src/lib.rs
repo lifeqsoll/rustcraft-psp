@@ -58,8 +58,8 @@ pub use player_state::{
     parse_legacy_player_motion_state,
 };
 pub use region::{
-    RegionChunk, RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits,
-    RegionWritePlan, prepare_chunk_write,
+    REGION_HEADER_BYTES, REGION_SECTOR_BYTES, RegionChunk, RegionError, RegionFile, RegionLimits,
+    RegionWriteError, RegionWriteLimits, RegionWritePlan, prepare_chunk_write,
 };
 pub use sky_light::{
     LegacySkylightChunk, LegacySkylightError, rebuild_legacy_skylight,
@@ -69,7 +69,7 @@ pub use transaction::{
     TransactionError, commit_region_write, read_region_snapshot_recovering, recover_region_write,
 };
 pub use world_directory::{
-    LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError,
+    LegacyRegionPaths, LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError,
 };
 pub use world_metadata::{
     LegacyWorldData, WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,

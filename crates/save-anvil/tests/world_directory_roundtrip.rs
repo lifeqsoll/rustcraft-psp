@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig};
-use rustcraft_core::world::{ChunkPos, RegionPos};
+use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
 use rustcraft_core::worldgen::LegacyWorldType;
 use rustcraft_core::worldgen::terrain::LegacyOverworldGenerator;
 use rustcraft_platform_api::{
@@ -453,6 +454,91 @@ fn world_seed_load_recovers_from_a_corrupt_primary_metadata_file() {
             .load_world_seed(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
             .unwrap(),
         3
+    );
+}
+
+#[test]
+fn generated_chunk_document_saves_and_reloads_through_world_directory_paths() {
+    const POSITION: ChunkPos = ChunkPos::new(0, 0);
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+
+    let mut generator = LegacyOverworldGenerator::new(3, LegacyWorldType::Default).unwrap();
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let handle = chunks.request_chunk(POSITION).unwrap();
+    generator
+        .populate_chunk_store(&mut chunks, handle, POSITION)
+        .unwrap();
+    for next in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, next).unwrap();
+    }
+    let edited_position = BlockPos::new(1, 140, 1);
+    chunks
+        .set_block(edited_position, BlockState::from_raw(1))
+        .unwrap();
+    let expected = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let mut opacity = [0; 4096];
+    for (block_id, value) in opacity.iter_mut().enumerate().skip(1) {
+        if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
+            *value = properties.light_opacity;
+        }
+    }
+    let document = build_legacy_generated_chunk_nbt(
+        vec![LegacyGeneratedChunkData {
+            blocks: expected.clone(),
+            biomes: generator
+                .biome_ids_for_chunk(POSITION.x, POSITION.z)
+                .unwrap(),
+        }],
+        17,
+        &opacity,
+        NbtLimits::DEFAULT,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+
+    assert!(
+        !paths
+            .region_exists(&mut storage, RegionPos::new(0, 0))
+            .unwrap()
+    );
+    paths
+        .save_chunk_document(
+            &mut storage,
+            POSITION,
+            &document,
+            17,
+            RegionWriteLimits::DEFAULT,
+        )
+        .unwrap();
+    assert!(
+        paths
+            .region_exists(&mut storage, RegionPos::new(0, 0))
+            .unwrap()
+    );
+    let region = paths
+        .load_region(&mut storage, RegionPos::new(0, 0), RegionLimits::DEFAULT)
+        .unwrap()
+        .unwrap();
+    let mut restored = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let imported = import_region_chunk(&region, POSITION, &mut restored).unwrap();
+    for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+        restored.advance_lifecycle(imported.handle, next).unwrap();
+    }
+    assert_eq!(
+        export_chunk_block_arrays(&restored, imported.handle).unwrap(),
+        expected
+    );
+    assert_eq!(
+        paths.region_paths(RegionPos::new(0, 0)).unwrap().file(),
+        "CREATIVE/region/r.0.0.mca"
     );
 }
 

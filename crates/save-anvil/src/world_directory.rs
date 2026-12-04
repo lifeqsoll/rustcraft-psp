@@ -2,7 +2,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::convert::TryFrom;
+use core::{convert::TryFrom, fmt::Write as FmtWrite};
+use rustcraft_core::world::{ChunkPos, RegionPos};
 
 use rustcraft_platform_api::{
     DirectoryEntry, OpenOptions, PlatformError, SeekFrom, Storage, read_exact, write_all,
@@ -10,10 +11,12 @@ use rustcraft_platform_api::{
 
 use crate::{
     CompressionError, CompressionKind, CompressionLimits, LegacyPlayerMotionError,
-    LegacyPlayerMotionState, LegacyWorldData, NamedTag, NbtError, NbtLimits, Tag,
+    LegacyPlayerMotionState, LegacyWorldData, NamedTag, NbtError, NbtLimits, RegionError,
+    RegionLimits, RegionWriteError, RegionWriteLimits, Tag, TransactionError,
     WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
-    build_legacy_player_state_dat, decode, decompress, legacy_session_lock_bytes,
-    parse_legacy_player_motion_state,
+    build_legacy_player_state_dat, commit_region_write, decode, decompress,
+    legacy_session_lock_bytes, parse_legacy_player_motion_state, prepare_chunk_write,
+    read_region_snapshot_recovering,
 };
 
 const LEVEL_DAT: &str = "level.dat";
@@ -40,6 +43,28 @@ pub struct LegacyWorldPaths {
     session_lock: String,
 }
 
+/// Region, transaction journal, and staged-journal paths for one region file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegacyRegionPaths {
+    file: String,
+    journal: String,
+    journal_temp: String,
+}
+
+impl LegacyRegionPaths {
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+
+    pub fn journal(&self) -> &str {
+        &self.journal
+    }
+
+    pub fn journal_temp(&self) -> &str {
+        &self.journal_temp
+    }
+}
+
 /// Seed returned when a world directory is opened or initialized.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LegacyWorldOpen {
@@ -56,6 +81,9 @@ pub enum WorldDirectoryError {
     Storage(PlatformError),
     MetadataBuild(WorldMetadataBuildError),
     PlayerMotion(LegacyPlayerMotionError),
+    Region(RegionError),
+    RegionWrite(RegionWriteError),
+    Transaction(TransactionError),
     PrimaryAndBackupInvalid {
         primary: WorldFileReadError,
         backup: WorldFileReadError,
@@ -125,6 +153,167 @@ impl LegacyWorldPaths {
 
     pub fn data_dir(&self) -> &str {
         &self.data
+    }
+
+    /// Build vanilla `region/r.<x>.<z>.mca` and journal paths.
+    pub fn region_paths(
+        &self,
+        position: RegionPos,
+    ) -> Result<LegacyRegionPaths, WorldDirectoryError> {
+        let mut file_name = String::new();
+        file_name
+            .try_reserve_exact(32)
+            .map_err(|_| WorldDirectoryError::AllocationFailed)?;
+        write!(file_name, "r.{}.{}.mca", position.x, position.z)
+            .map_err(|_| WorldDirectoryError::AllocationFailed)?;
+        let file = child_path(&self.region, &file_name)?;
+        Ok(LegacyRegionPaths {
+            journal: format_suffix(&file, ".journal")?,
+            journal_temp: format_suffix(&format_suffix(&file, ".journal")?, ".tmp")?,
+            file,
+        })
+    }
+
+    /// Whether the region record file exists in this world.
+    pub fn region_exists<S: Storage>(
+        &self,
+        storage: &mut S,
+        position: RegionPos,
+    ) -> Result<bool, WorldDirectoryError> {
+        let paths = self.region_paths(position)?;
+        path_exists(storage, &paths.file)
+    }
+
+    /// Atomically create the empty two-sector Anvil header when no region file
+    /// exists yet, then return its transaction paths.
+    pub fn ensure_region_file<S: Storage>(
+        &self,
+        storage: &mut S,
+        position: RegionPos,
+    ) -> Result<LegacyRegionPaths, WorldDirectoryError> {
+        let paths = self.region_paths(position)?;
+        ensure_empty_region_file(storage, &paths)?;
+        Ok(paths)
+    }
+
+    /// Recover and load a region file into an owned buffer. Missing files stay
+    /// absent so callers can generate new chunks from the world seed.
+    pub fn load_region<S: Storage>(
+        &self,
+        storage: &mut S,
+        position: RegionPos,
+        limits: RegionLimits,
+    ) -> Result<Option<Vec<u8>>, WorldDirectoryError> {
+        let paths = self.region_paths(position)?;
+        if !path_exists(storage, &paths.file)? {
+            return Ok(None);
+        }
+
+        let mut bytes = read_file_bounded(storage, &paths.file, limits.max_file_bytes)?;
+        match read_region_snapshot_recovering(
+            storage,
+            &paths.file,
+            &paths.journal,
+            &mut bytes,
+            limits,
+        ) {
+            Ok(length) => {
+                bytes.truncate(length);
+                Ok(Some(bytes))
+            }
+            Err(TransactionError::SnapshotBufferTooSmall) => {
+                let actual_length = file_length(storage, &paths.file)?;
+                if actual_length > limits.max_file_bytes as u64 {
+                    return Err(WorldDirectoryError::Region(RegionError::FileTooLarge));
+                }
+                let actual_length = usize::try_from(actual_length)
+                    .map_err(|_| WorldDirectoryError::Region(RegionError::FileTooLarge))?;
+                if actual_length <= bytes.len() {
+                    return Err(WorldDirectoryError::Transaction(
+                        TransactionError::SnapshotBufferTooSmall,
+                    ));
+                }
+                bytes
+                    .try_reserve_exact(actual_length - bytes.len())
+                    .map_err(|_| WorldDirectoryError::AllocationFailed)?;
+                bytes.resize(actual_length, 0);
+                let length = read_region_snapshot_recovering(
+                    storage,
+                    &paths.file,
+                    &paths.journal,
+                    &mut bytes,
+                    limits,
+                )
+                .map_err(WorldDirectoryError::Transaction)?;
+                bytes.truncate(length);
+                Ok(Some(bytes))
+            }
+            Err(error) => Err(WorldDirectoryError::Transaction(error)),
+        }
+    }
+
+    /// Journal-commit one complete 1.5.2 chunk document to this world's
+    /// Anvil region. A new region begins as a flushed empty header.
+    pub fn save_chunk_document<S: Storage>(
+        &self,
+        storage: &mut S,
+        chunk_position: ChunkPos,
+        document: &NamedTag,
+        timestamp: u32,
+        limits: RegionWriteLimits,
+    ) -> Result<(), WorldDirectoryError> {
+        let region_position = chunk_position.region_and_local().0;
+        let paths = self.region_paths(region_position)?;
+        ensure_empty_region_file(storage, &paths)?;
+        let snapshot = self
+            .load_region(storage, region_position, limits.region)?
+            .ok_or(WorldDirectoryError::Region(RegionError::InvalidFileSize))?;
+        self.save_chunk_document_from_snapshot(
+            storage,
+            chunk_position,
+            document,
+            timestamp,
+            &snapshot,
+            limits,
+        )
+    }
+
+    /// Journal-commit a chunk using a caller-owned, already-recovered region
+    /// snapshot. This avoids a second large region allocation on constrained
+    /// platforms. The caller must serialize access and discard or refresh the
+    /// snapshot after a successful write.
+    pub fn save_chunk_document_from_snapshot<S: Storage>(
+        &self,
+        storage: &mut S,
+        chunk_position: ChunkPos,
+        document: &NamedTag,
+        timestamp: u32,
+        snapshot: &[u8],
+        limits: RegionWriteLimits,
+    ) -> Result<(), WorldDirectoryError> {
+        let region_position = chunk_position.region_and_local().0;
+        let paths = self.region_paths(region_position)?;
+        ensure_empty_region_file(storage, &paths)?;
+        let plan = prepare_chunk_write(
+            snapshot,
+            region_position,
+            chunk_position,
+            document,
+            timestamp,
+            limits,
+        )
+        .map_err(WorldDirectoryError::RegionWrite)?;
+        commit_region_write(
+            storage,
+            &paths.file,
+            &paths.journal,
+            &paths.journal_temp,
+            snapshot,
+            &plan,
+            limits.region,
+        )
+        .map_err(WorldDirectoryError::Transaction)?;
+        Ok(())
     }
 
     pub fn level_dat(&self) -> &str {
@@ -396,6 +585,82 @@ fn read_level_file<S: Storage>(
         None => Err(WorldFileReadError::MissingData),
         Some(Tag::Compound(_)) => Ok(document),
         Some(_) => Err(WorldFileReadError::DataNotCompound),
+    }
+}
+
+fn ensure_empty_region_file<S: Storage>(
+    storage: &mut S,
+    paths: &LegacyRegionPaths,
+) -> Result<(), WorldDirectoryError> {
+    if path_exists(storage, &paths.file)? {
+        return Ok(());
+    }
+    let temp_path = format_suffix(&paths.file, ".tmp")?;
+    let file = storage.open(
+        &temp_path,
+        OpenOptions {
+            read: false,
+            write: true,
+            create: true,
+            truncate: true,
+            append: false,
+        },
+    )?;
+    let empty_header = [0_u8; crate::REGION_HEADER_BYTES];
+    let result = write_all(storage, file, &empty_header)
+        .and_then(|()| storage.flush(file))
+        .map_err(WorldDirectoryError::Storage);
+    let close = storage.close(file);
+    match (result, close) {
+        (Err(error), _) => return Err(error),
+        (Ok(()), Err(error)) => return Err(WorldDirectoryError::Storage(error)),
+        (Ok(()), Ok(())) => {}
+    }
+    storage
+        .rename(&temp_path, &paths.file)
+        .map_err(WorldDirectoryError::Storage)
+}
+
+fn read_file_bounded<S: Storage>(
+    storage: &mut S,
+    path: &str,
+    maximum_bytes: usize,
+) -> Result<Vec<u8>, WorldDirectoryError> {
+    let file = storage.open(path, OpenOptions::READ)?;
+    let result = (|| {
+        let length = storage.seek(file, 0, SeekFrom::End)?;
+        if length > maximum_bytes as u64 {
+            return Err(WorldDirectoryError::Region(RegionError::FileTooLarge));
+        }
+        let length = usize::try_from(length)
+            .map_err(|_| WorldDirectoryError::Region(RegionError::FileTooLarge))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| WorldDirectoryError::AllocationFailed)?;
+        bytes.resize(length, 0);
+        storage.seek(file, 0, SeekFrom::Start)?;
+        read_exact(storage, file, &mut bytes)?;
+        Ok(bytes)
+    })();
+    let close = storage.close(file);
+    match (result, close) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(WorldDirectoryError::Storage(error)),
+        (Ok(bytes), Ok(())) => Ok(bytes),
+    }
+}
+
+fn file_length<S: Storage>(storage: &mut S, path: &str) -> Result<u64, WorldDirectoryError> {
+    let file = storage.open(path, OpenOptions::READ)?;
+    let result = storage
+        .seek(file, 0, SeekFrom::End)
+        .map_err(WorldDirectoryError::Storage);
+    let close = storage.close(file);
+    match (result, close) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(WorldDirectoryError::Storage(error)),
+        (Ok(length), Ok(())) => Ok(length),
     }
 }
 
