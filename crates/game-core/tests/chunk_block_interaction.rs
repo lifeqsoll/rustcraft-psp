@@ -3,6 +3,7 @@ use rustcraft_core::{
     chunk_mesh::ChunkMesh,
     chunks::{ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome},
     debug_world::SYNTHETIC_AIR,
+    inventory::{CREATIVE_CATALOG, CreativeHotbar},
     math::{DVec3, Ray, RayError, RayFace},
     player::{PlayerController, PlayerInput},
     world::{BlockPos, ChunkPos},
@@ -281,6 +282,58 @@ fn chunk_edits_reject_stale_hits_and_invalidate_the_mesh() {
         break_chunk_block(&mut chunks, stale),
         Err(BlockInteractionError::StaleSelection)
     );
+}
+
+#[test]
+fn creative_placement_preserves_the_selected_block_state() {
+    let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
+    let ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
+    let hit = ray_trace_chunk_blocks(&chunks, ray, 6.0).unwrap().unwrap();
+    let selected = BlockState::from_raw(3);
+
+    assert_eq!(
+        place_chunk_block(&mut chunks, hit, selected),
+        Ok(BlockPos::new(0, 33, 3))
+    );
+    assert_eq!(
+        chunks.block(BlockPos::new(0, 33, 3)),
+        rustcraft_core::chunks::BlockQuery::Loaded(selected)
+    );
+}
+
+#[test]
+fn creative_placement_uses_the_selected_stack_without_decrementing_it() {
+    let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
+    let ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
+    let hit = ray_trace_chunk_blocks(&chunks, ray, 6.0).unwrap().unwrap();
+    let mut hotbar = CreativeHotbar::default();
+    hotbar.select(2).unwrap();
+    let selected = hotbar.selected_stack().unwrap();
+
+    assert_eq!(
+        place_chunk_block(&mut chunks, hit, selected.block_state()),
+        Ok(BlockPos::new(0, 33, 3))
+    );
+    assert_eq!(hotbar.selected_stack(), Some(selected));
+    assert_eq!(selected.count(), 64);
+}
+
+#[test]
+fn all_blocks_in_the_current_creative_catalog_are_placeable() {
+    for selected in CREATIVE_CATALOG {
+        let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
+        let ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
+        let hit = ray_trace_chunk_blocks(&chunks, ray, 6.0).unwrap().unwrap();
+        let target = BlockPos::new(0, 33, 3);
+
+        assert_eq!(place_chunk_block(&mut chunks, hit, selected), Ok(target));
+        assert_eq!(
+            chunks.block(target),
+            rustcraft_core::chunks::BlockQuery::Loaded(selected),
+            "legacy_id={}",
+            selected.legacy_id().raw()
+        );
+    }
 }
 
 #[test]

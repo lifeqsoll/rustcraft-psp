@@ -16,6 +16,7 @@ pub mod blocks;
 pub mod chunk_mesh;
 pub mod chunks;
 pub mod debug_world;
+pub mod inventory;
 pub mod java_compat;
 pub mod math;
 pub mod mesh;

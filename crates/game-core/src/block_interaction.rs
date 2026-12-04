@@ -182,7 +182,7 @@ pub fn break_chunk_block(
         .map_err(map_chunk_error)
 }
 
-/// Places the supported stone state against the selected full-cube face.
+/// Places a currently modeled, non-air block state against the selected face.
 pub fn place_chunk_block(
     chunks: &mut ChunkStore,
     hit: ChunkBlockHit,
@@ -192,14 +192,16 @@ pub fn place_chunk_block(
     if state.legacy_id().raw() == AIR_ID {
         return Err(BlockInteractionError::AirPlacement);
     }
-    if state.legacy_id().raw() != STONE_ID {
-        return Err(BlockInteractionError::UnsupportedBlockState);
-    }
     let (dx, dy, dz) = face_offset(hit.face);
     let target = hit
         .block
         .offset_checked(dx, dy, dz)
         .map_err(|_| BlockInteractionError::ArithmeticOverflow)?;
+    let placement_shape =
+        selection_shape_for_state(chunks, target, state).map_err(map_shape_error)?;
+    if placement_shape.is_empty() {
+        return Err(BlockInteractionError::UnsupportedBlockState);
+    }
     match query_supported_state(chunks, target) {
         Ok(state) if state.legacy_id().raw() == AIR_ID => {}
         Ok(_) => return Err(BlockInteractionError::Occupied),

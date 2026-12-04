@@ -16,9 +16,13 @@ This native Rust PSP EBOOT is built with the `generated-world` profile. It creat
 | Analog nub | Move and strafe |
 | L / R | Look left / right |
 | D-pad Up / Down | Look up / down |
-| D-pad Left / Right | Select hotbar slot; the slots do not yet contain items |
-| Cross (×) | Use/place a stone block |
+| D-pad Left / Right | Select previous / next hotbar slot; all nine have a 64-item block stack |
+| Cross (×) | Place the selected block; Creative placement does not consume the stack |
 | Circle (○) | Attack/break the targeted block |
+| L + R | Open or close the 3×3 Creative block picker |
+| Picker: D-pad / analog nub | Move the selection |
+| Picker: Cross (×) | Equip one highlighted block into the selected hotbar slot |
+| Picker: L | Equip a full 64-item stack into the selected hotbar slot |
 | Square | Descend while Creative flight is active |
 | Triangle | Jump; while airborne, tap twice within seven simulation ticks to toggle flight; hold Triangle to rise |
 | Start | Open pause menu; hold for about one second to exit |
@@ -28,4 +32,4 @@ The gameplay Cross/Circle swap applies only in the world. Menu button behavior r
 
 ## Known limits
 
-The generated terrain currently covers only the verified base/surface pass for the seed-3 runtime profile. Flight uses the original 1.5.2 double-tap window, air speed, and vertical momentum damping. Exact sneak eye-height transitions and ordinary ground sneaking remain incomplete. Hotbar/inventory contents, durable world creation and saving, full Java world-generation parity, remaining block shapes, lighting integration, fluids, survival rules, entities, redstone, dimensions, sound, and full Minecraft menus are not included. The native EBOOT cross-build passed; this package has not been tested on a physical PSP-3000. PPSSPP smoke evidence, if recorded, does not count as hardware validation.
+The generated terrain currently covers only the verified base/surface pass for the seed-3 runtime profile. Flight uses the original 1.5.2 double-tap window, air speed, and vertical momentum damping. The basic picker exposes nine currently rendered blocks; Cross equips one and L equips a 64-item stack into the selected slot. Stack transfers, splitting, quick-transfer, item drops, the complete Creative catalog, saved inventory, durable world creation/saving, full Java world-generation parity, remaining block shapes, lighting integration, fluids, survival rules, entities, redstone, dimensions, sound, and full Minecraft menus remain incomplete. Exact sneak eye-height transitions and ordinary ground sneaking also remain incomplete. The native EBOOT cross-build passed; this package has not been tested on a physical PSP-3000. PPSSPP smoke evidence, if recorded, does not count as hardware validation.

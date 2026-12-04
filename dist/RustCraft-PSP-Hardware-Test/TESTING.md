@@ -20,15 +20,18 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Analog nub | Move forward/back and strafe; it is reserved for movement during gameplay |
 | L trigger / R trigger | Turn camera left / right; rotation begins after the short chord-recognition window |
 | D-pad Up / Down | Look up / down |
-| D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine slots; the diagnostics line shows the selected slot |
-| Cross (×) | Use/place a stone block on the selected face (gameplay right-click) |
+| D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine populated stacks |
+| Cross (×) | Place the selected block on the targeted face (gameplay right-click) |
 | Circle (○) | Attack the selected block (gameplay left-click; one action per press in this test build) |
 | Square | Sneak input; ground sneak movement is not implemented in this saved-world build |
 | Triangle | Jump; the separate generated-world build also supports double-tap flight |
 | Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
-| L + R | Request inventory open/close; no inventory is available in this test build |
-| L + R + Triangle | Request dropping one item; no item stack is available in this test build |
-| L + R + Square | Request dropping a stack; no item stack is available in this test build |
+| L + R | Open or close the basic Creative block picker |
+| Picker: D-pad / analog nub | Move the selection through the 3×3 supported block catalog |
+| Picker: Cross (×) | Equip one highlighted block into the selected hotbar slot |
+| Picker: L trigger | Equip a full 64-item stack into the selected hotbar slot |
+| L + R + Triangle | Request dropping one item; world-item drops are not implemented |
+| L + R + Square | Request dropping a stack; world-item drops are not implemented |
 | Select | Open Quick Actions; Cross toggles the debug overlay, Circle or Select closes the menu |
 | Start | Open the pause overlay; Start or Circle resumes |
 | Hold Start for about one second | Exit to XMB; HOME also uses the PSP system exit flow |
@@ -44,9 +47,9 @@ layout.
 
 The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a single trigger held longer than that turns the camera, while a recognized L+R chord suppresses camera rotation for the chord cycle.
 
-Block edits exist only for this run and are not saved back to Anvil. Attack/place use press events; this is not survival mining or an inventory system.
+Block edits exist only for this run and are not saved back to Anvil. The current hotbar/picker covers nine rendered block types only; cursor stack transfer, stack splitting, quick-transfer, dropping and the remaining Creative catalog are incomplete.
 
-The gameplay-only Cross/Circle swap supports **Square + Cross** to sneak while placing/using and **Triangle + Circle** to jump while attacking. It does not change interface controls: Cross remains confirm/pick up in menus and inventory, while Circle remains back/cancel. This build does not yet include an inventory or container screen.
+The gameplay-only Cross/Circle swap supports **Square + Cross** to sneak while placing/using and **Triangle + Circle** to jump while attacking. It does not change interface controls: Cross remains confirm/pick up in menus and inventory, while Circle remains back/cancel. The current picker is a partial Creative interface; player inventory transactions and containers are not implemented.
 
 Short jump, attack, and use presses are retained in order until the next 20 TPS simulation step, even when the controller press and release arrive between ticks. Opening a menu or resuming after PSP sleep discards pending gameplay input so a held menu button cannot trigger a later world action.
 
@@ -82,7 +85,7 @@ Please record what actually happens; emulator results do not count as PSP result
 
 ## Known limits and issue reports
 
-Only the four preloaded saved chunks are present; this build does not dynamically stream regions or load the saved player record. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Ground sneak physics, exact flight sneak-height transitions, sprint acceleration/cancellation, terrain generation/streaming, persistence, remaining vanilla block shapes and materials, lighting, fluids, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. Stair/slab collision fixtures are host-only; the saved view may contain only the currently verified cube shapes. Exact icon mapping for every metadata state, biome-specific grass tint, and complete atlas coverage are not verified. Creative double-tap flight is available only in the separate generated-world profile. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
+Only the four preloaded saved chunks are present; this build does not dynamically stream regions or load the saved player record. The nine hotbar slots start with 64-item stacks for stone, grass, dirt, bedrock, sand, gravel, gold ore, iron ore and coal ore; the basic picker equips one with Cross or a full stack with L, and placement does not decrement the count. Cursor stack transfer/splitting, quick-transfer, dropping, the full historical Creative catalog, saved inventory and world persistence remain incomplete. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Ground sneak physics, exact flight sneak-height transitions, sprint acceleration/cancellation, terrain generation/streaming, persistence, remaining vanilla block shapes and materials, lighting, fluids, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. Stair/slab collision fixtures are host-only; the saved view may contain only the currently verified cube shapes. Exact icon mapping for every metadata state, biome-specific grass tint, and complete atlas coverage are not verified. Creative double-tap flight is available only in the separate generated-world profile. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
 
 If it crashes or the picture is corrupt, report the PSP-3000 firmware, the step immediately before the problem, the button/input used, whether it reproduces, and whether the issue happened at a chunk boundary. Include the CSV if it was written and the EBOOT hash. Do not overwrite or delete any Minecraft save data; this test creates no Minecraft world saves.
 

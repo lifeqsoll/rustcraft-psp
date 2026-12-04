@@ -17,6 +17,7 @@ use rustcraft_core::{
         GenerationOutcome,
     },
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
+    inventory::{CREATIVE_CATALOG, CreativeHotbar, CreativeInventory},
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
     streaming::ChunkWindow,
@@ -976,7 +977,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     );
     log.line(
         storage,
-        "controls,nub=move,L_R=horizontal_look,dpad_up_down=vertical_look,dpad_left_right=hotbar,cross=use_place,circle=attack_mine,square=sneak,triangle=jump,L_R_chord=inventory_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
+        "controls,nub=move,L_R=horizontal_look,dpad_up_down=vertical_look,dpad_left_right=hotbar,cross=use_place,circle=attack_mine,square=sneak,triangle=jump,L_R_chord=inventory_toggle_and_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
     );
 
     let mut initial_diagnostics = PspDiagnostics::new(&heap);
@@ -1037,6 +1038,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut show_diagnostics = true;
     let mut quick_actions_open = false;
     let mut pause_open = false;
+    let mut hotbar = CreativeHotbar::default();
+    let mut creative_inventory = CreativeInventory::default();
+    let mut inventory_open = false;
+    let mut inventory_repeat_at = 0_u64;
     let mut controller = ControllerMapper::default();
     let mut action_stream = ActionStream::<GAME_INPUT_QUEUE_CAPACITY>::new();
     let mut button_state = TickButtonInput::<GAME_INPUT_QUEUE_CAPACITY>::new();
@@ -1134,6 +1139,101 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             update_hud = true;
         }
 
+        if mapped.inventory_toggle && !pause_open && !quick_actions_open {
+            inventory_open = !inventory_open;
+            controller.switch_context(
+                if inventory_open {
+                    InputContext::PlayerInventory
+                } else {
+                    InputContext::Gameplay
+                },
+                input_state.held,
+            );
+            tick_clock.resync_after_suspend(now);
+            update_hud = true;
+            log.line(
+                storage,
+                format_args!("inventory_toggle,applied=true,open={inventory_open}"),
+            );
+        }
+
+        if inventory_open {
+            let mut horizontal = i8::from(input_state.pressed.contains(Buttons::RIGHT))
+                - i8::from(input_state.pressed.contains(Buttons::LEFT));
+            let mut vertical = i8::from(input_state.pressed.contains(Buttons::DOWN))
+                - i8::from(input_state.pressed.contains(Buttons::UP));
+            if horizontal == 0 && vertical == 0 && now >= inventory_repeat_at {
+                horizontal = if mapped.cursor_x > 48 {
+                    1
+                } else if mapped.cursor_x < -48 {
+                    -1
+                } else {
+                    0
+                };
+                vertical = if mapped.cursor_y > 48 {
+                    1
+                } else if mapped.cursor_y < -48 {
+                    -1
+                } else {
+                    0
+                };
+                if horizontal != 0 || vertical != 0 {
+                    inventory_repeat_at = now.saturating_add(140_000);
+                }
+            } else if horizontal != 0 || vertical != 0 {
+                inventory_repeat_at = now.saturating_add(140_000);
+            }
+            if horizontal != 0 || vertical != 0 {
+                creative_inventory.move_cursor(horizontal, vertical);
+                update_hud = true;
+            }
+            if mapped.inventory_pick_one {
+                creative_inventory.equip_selected(&mut hotbar);
+                update_hud = true;
+                let selected = hotbar
+                    .selected_stack()
+                    .ok_or_else(|| invalid_error(Operation::Input))?;
+                log.line(
+                    storage,
+                    format_args!(
+                        "creative_item_equipped,slot={},state={},count={}",
+                        hotbar.selected_slot() + 1,
+                        selected.block_state().raw(),
+                        selected.count()
+                    ),
+                );
+            }
+            if mapped.inventory_pick_stack {
+                creative_inventory.equip_selected_stack(&mut hotbar);
+                update_hud = true;
+                let selected = hotbar
+                    .selected_stack()
+                    .ok_or_else(|| invalid_error(Operation::Input))?;
+                log.line(
+                    storage,
+                    format_args!(
+                        "creative_item_stack_equipped,slot={},state={},count={}",
+                        hotbar.selected_slot() + 1,
+                        selected.block_state().raw(),
+                        selected.count()
+                    ),
+                );
+            }
+            if mapped.inventory_split_stack || mapped.inventory_quick_transfer {
+                log.line(
+                    storage,
+                    format_args!(
+                        "inventory_action,applied=false,reason=stack_transactions_not_implemented,action={}",
+                        if mapped.inventory_quick_transfer {
+                            "quick_transfer"
+                        } else {
+                            "split_stack"
+                        }
+                    ),
+                );
+            }
+        }
+
         let mut streaming = world.advance_streaming(
             storage,
             &mut heap,
@@ -1185,7 +1285,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             }
         }
 
-        if pause_open || quick_actions_open {
+        if pause_open || quick_actions_open || inventory_open {
             action_stream.clear();
             button_state.reset();
             previous_gameplay_buttons = [false; 4];
@@ -1213,22 +1313,28 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             start_held_since = None;
         }
         if mapped.hotbar_changed {
+            hotbar
+                .select(mapped.hotbar_slot)
+                .map_err(|_| invalid_error(Operation::Input))?;
+            update_hud = true;
+            let selected = hotbar
+                .selected_stack()
+                .ok_or_else(|| invalid_error(Operation::Input))?;
             log.line(
                 storage,
-                format_args!("hotbar_selected,slot={}", mapped.hotbar_slot + 1),
-            );
-        }
-        if mapped.inventory_toggle {
-            log.line(
-                storage,
-                "input_action,action=inventory_toggle,applied=false,reason=inventory_not_in_test_build",
+                format_args!(
+                    "hotbar_selected,slot={},state={},count={}",
+                    mapped.hotbar_slot + 1,
+                    selected.block_state().raw(),
+                    selected.count()
+                ),
             );
         }
         if mapped.drop_one || mapped.drop_stack {
             log.line(
                 storage,
                 format_args!(
-                    "input_action,action={},applied=false,reason=no_inventory_stack",
+                    "input_action,action={},applied=false,reason=world_item_drop_not_implemented",
                     if mapped.drop_one {
                         "drop_one"
                     } else {
@@ -1237,7 +1343,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
         }
-        let tick_progress = if pause_open || quick_actions_open {
+        let tick_progress = if pause_open || quick_actions_open || inventory_open {
             tick_clock.resync_after_suspend(now);
             rustcraft_core::TickProgress {
                 first_tick: None,
@@ -1255,7 +1361,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 .first_tick
                 .and_then(|first| first.checked_add(u64::from(tick_offset)))
                 .ok_or_else(|| invalid_error(Operation::Clock))?;
-            if pause_open || quick_actions_open {
+            if pause_open || quick_actions_open || inventory_open {
                 continue;
             }
             button_state.begin_tick();
@@ -1401,15 +1507,26 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                 }
                             }
                             PlayerInteractionAction::Use(hit) => {
-                                match place_chunk_block(&mut world.chunks, hit, STONE) {
+                                let selected = hotbar
+                                    .selected_stack()
+                                    .ok_or_else(|| invalid_error(Operation::Input))?;
+                                match place_chunk_block(
+                                    &mut world.chunks,
+                                    hit,
+                                    selected.block_state(),
+                                ) {
                                     Ok(position) => {
                                         world_dirty = true;
                                         update_hud = true;
                                         log.line(
                                             storage,
                                             format_args!(
-                                                "block_placed,tick={tick},x={},y={},z={}",
-                                                position.x, position.y, position.z
+                                                "block_placed,tick={tick},state={},count={},x={},y={},z={}",
+                                                selected.block_state().raw(),
+                                                selected.count(),
+                                                position.x,
+                                                position.y,
+                                                position.z
                                             ),
                                         );
                                     }
@@ -1467,7 +1584,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 show_diagnostics,
                 quick_actions_open,
                 pause_open,
-                mapped.hotbar_slot,
+                inventory_open,
+                creative_inventory.cursor_slot(),
+                &hotbar,
                 &stats,
                 &player,
                 &world,
@@ -1603,7 +1722,9 @@ fn make_hud(
     visible: bool,
     quick_actions_open: bool,
     pause_open: bool,
-    hotbar_slot: u8,
+    inventory_open: bool,
+    inventory_cursor_slot: u8,
+    hotbar: &CreativeHotbar,
     stats: &RuntimeStats,
     player: &PlayerController,
     world: &InteractiveWorld,
@@ -1632,6 +1753,23 @@ fn make_hud(
         ))?;
         text.push(format_args!("CROSS TOGGLE DEBUG INFO"))?;
         text.push(format_args!("CIRCLE OR SELECT BACK"))?;
+        return Ok(text);
+    }
+    if inventory_open {
+        text.push(format_args!("CREATIVE BLOCK PICKER"))?;
+        text.push(format_args!("DPAD/NUB MOVE CROSS=1 L=64 L+R CLOSE"))?;
+        for (index, state) in CREATIVE_CATALOG.into_iter().enumerate() {
+            text.push(format_args!(
+                "{}{} {} X64",
+                if index == usize::from(inventory_cursor_slot) {
+                    ">"
+                } else {
+                    " "
+                },
+                index + 1,
+                creative_block_name(state.legacy_id().raw())
+            ))?;
+        }
         return Ok(text);
     }
     if !visible {
@@ -1685,13 +1823,34 @@ fn make_hud(
         fixed_tenths(f64::from(player.yaw_units()) / 256.0),
         fixed_tenths(f64::from(player.pitch_units()) / 256.0)
     ))?;
+    let (selected_state, selected_count) = hotbar
+        .selected_stack()
+        .map(|stack| (stack.block_state().raw(), stack.count()))
+        .unwrap_or((0, 0));
     text.push(format_args!(
-        "SLOT {}/9 INPUT {}",
-        hotbar_slot + 1,
+        "SLOT {}/9 ID {} X{} INPUT {}",
+        hotbar.selected_slot() + 1,
+        selected_state,
+        selected_count,
         input_label(input.held)
     ))?;
     text.push(format_args!("BUILD {}", BUILD_ID))?;
     Ok(text)
+}
+
+fn creative_block_name(legacy_id: u16) -> &'static str {
+    match legacy_id {
+        1 => "STONE",
+        2 => "GRASS",
+        3 => "DIRT",
+        7 => "BEDROCK",
+        12 => "SAND",
+        13 => "GRAVEL",
+        14 => "GOLD ORE",
+        15 => "IRON ORE",
+        16 => "COAL ORE",
+        _ => "UNKNOWN",
+    }
 }
 
 fn default_hud() -> PlatformResult<HudText> {
