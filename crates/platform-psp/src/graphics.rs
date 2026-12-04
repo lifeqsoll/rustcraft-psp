@@ -1,5 +1,6 @@
 //! PSP GU/GUM rendering and bounded PCM output.
 
+use alloc::vec::Vec;
 use core::{ffi::c_void, mem::size_of, ptr};
 
 use psp::{
@@ -31,23 +32,33 @@ fn error(operation: Operation, kind: ErrorKind, code: i32) -> PlatformError {
     PlatformError::new(operation, kind, code)
 }
 
-struct MeshSlot<const VERTICES: usize> {
-    vertices: [RenderVertex; VERTICES],
+struct MeshSlot {
+    vertices: Vec<RenderVertex>,
     vertex_count: usize,
     texture: Option<TextureHandle>,
     pass: Option<RenderPass>,
     generation: u16,
 }
 
-impl<const VERTICES: usize> MeshSlot<VERTICES> {
+impl MeshSlot {
     fn new() -> Self {
         Self {
-            vertices: [RenderVertex::default(); VERTICES],
+            vertices: Vec::new(),
             vertex_count: 0,
             texture: None,
             pass: None,
             generation: 1,
         }
+    }
+
+    fn store_vertices(&mut self, vertices: &[RenderVertex]) -> PlatformResult<()> {
+        self.vertices.clear();
+        self.vertices
+            .try_reserve_exact(vertices.len())
+            .map_err(|_| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        self.vertices.extend_from_slice(vertices);
+        self.vertex_count = vertices.len();
+        Ok(())
     }
 }
 
@@ -75,8 +86,8 @@ impl<const BYTES: usize> TextureSlot<BYTES> {
     }
 }
 
-/// Fixed-capacity PSP renderer. Capacities are supplied by the caller, so
-/// memory use is explicit and does not depend on a general-purpose allocator.
+/// Bounded PSP renderer. Capacities are supplied by the caller; vertex buffers
+/// grow in managed memory only as meshes are uploaded.
 pub struct PspRenderer<
     const MESHES: usize,
     const VERTICES_PER_MESH: usize,
@@ -84,7 +95,7 @@ pub struct PspRenderer<
     const TEXTURE_BYTES: usize,
 > {
     command_list: Align16<[u32; COMMAND_LIST_WORDS]>,
-    meshes: [MeshSlot<VERTICES_PER_MESH>; MESHES],
+    meshes: Vec<MeshSlot>,
     textures: [TextureSlot<TEXTURE_BYTES>; TEXTURES],
     framebuffer: FramebufferLayout,
     draw_offset: u32,
@@ -112,6 +123,14 @@ impl<
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
 
+        let mut meshes = Vec::new();
+        meshes
+            .try_reserve_exact(MESHES)
+            .map_err(|_| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        for _ in 0..MESHES {
+            meshes.push(MeshSlot::new());
+        }
+
         // SAFETY: sceGeEdramGetSize is a zero-argument system query.
         let vram_capacity = unsafe { sys::sceGeEdramGetSize() };
         let framebuffer = FramebufferLayout::new(
@@ -132,7 +151,7 @@ impl<
 
         let mut renderer = Self {
             command_list: Align16([0; COMMAND_LIST_WORDS]),
-            meshes: core::array::from_fn(|_| MeshSlot::new()),
+            meshes,
             textures: core::array::from_fn(|_| TextureSlot::new()),
             framebuffer,
             draw_offset: framebuffer.front_color_offset(),
@@ -144,6 +163,21 @@ impl<
         };
         renderer.initialize_gu();
         Ok(renderer)
+    }
+
+    /// Accounts for renderer metadata and currently reserved heap-backed mesh vertices.
+    pub fn memory_bytes(&self) -> usize {
+        let metadata_bytes = self.meshes.capacity().saturating_mul(size_of::<MeshSlot>());
+        self.meshes.iter().fold(
+            size_of::<Self>().saturating_add(metadata_bytes),
+            |total, mesh| {
+                total.saturating_add(
+                    mesh.vertices
+                        .capacity()
+                        .saturating_mul(size_of::<RenderVertex>()),
+                )
+            },
+        )
     }
 
     pub const fn framebuffer_layout(&self) -> FramebufferLayout {
@@ -203,7 +237,7 @@ impl<
         }
     }
 
-    fn mesh_slot(&self, handle: MeshHandle) -> PlatformResult<&MeshSlot<VERTICES_PER_MESH>> {
+    fn mesh_slot(&self, handle: MeshHandle) -> PlatformResult<&MeshSlot> {
         self.meshes
             .get(usize::from(handle.index))
             .filter(|slot| slot.pass.is_some() && slot.generation == handle.generation)
@@ -294,8 +328,7 @@ impl<
             .enumerate()
             .find(|(_, slot)| slot.pass.is_none())
             .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
-        slot.vertices[..mesh.vertices().len()].copy_from_slice(mesh.vertices());
-        slot.vertex_count = mesh.vertices().len();
+        slot.store_vertices(mesh.vertices())?;
         slot.texture = mesh.texture();
         slot.pass = Some(mesh.pass());
         let flush_bytes = slot

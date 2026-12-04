@@ -43,14 +43,34 @@ hotbar selection, pause/quick actions, trigger chords, and provisional
 double-forward sprint-request recognition; the sprint request is logged because
 sprint physics and oracle-verified timing are still incomplete. See
 [`docs/hardware/interactive-test-build.md`](../../docs/hardware/interactive-test-build.md).
-The current interactive profile reads a copied Minecraft 1.5.2 `r.-1.-1.mca`
-from `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` and renders four fixed adjacent
-chunks around `(-25,-22)`. The verified view contains 18 populated sections.
-It loads a 32-tile atlas prepared locally from the verified 1.5.2 client JAR at
+The default `interactive` profile reads a copied Minecraft 1.5.2
+`r.-1.-1.mca` from `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` and loads a
+player-centered 3×3 window around chunk `(-24,-21)`. The current staged view
+contains 42 populated sections. It loads a 36-tile atlas prepared locally from
+the verified 1.5.2 client JAR at
 `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`; the EBOOT does not bundle the
-atlas. Grass tint is currently a fixed default approximation. The profile is a
-saved-world vertical slice; it does not stream, write edits back to Anvil, or
-load player data.
+atlas. Grass tint is currently a fixed default approximation. The Anvil path
+streams clean records as the window moves, but movement-driven transitions,
+durable edits, and player-data loading remain unverified or incomplete.
+
+### Seeded generated-world profile
+
+For a separate first generated-world slice, build the same interactive app with
+the `generated-world` feature. It selects seed `3`, creates nine chunks around
+the origin with the current 1.5.2 base/surface generator, finds a safe spawn,
+and uses the existing renderer and player-centered window. Missing chunks in
+this mode are generated only from the stored seed. The default build continues
+to load the Anvil save above.
+
+```sh
+cd examples/psp-smoke
+cargo +nightly-2026-04-13 psp --locked --release --features generated-world
+```
+
+This is a development profile, not a Creative alpha: seed selection, world
+creation UI, save/reload, caves, structures, lighting, complete biome stages,
+and the unchanged 256-block height release requirement are still open. It also
+requires the same separately staged atlas file.
 `TickClock` controls when movement steps occur. The fixed-tick action queue
 retains short jump and block-action presses until the next simulation step.
 Sneak physics, sprint gesture/physics, historical 1.5.2 movement beyond the

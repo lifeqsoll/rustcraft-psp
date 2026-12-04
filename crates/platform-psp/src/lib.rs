@@ -6,6 +6,8 @@
 //! The only process-wide state is the lifecycle callback event byte; one
 //! lifecycle backend is supported per EBOOT process.
 
+extern crate alloc;
+
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -188,7 +190,7 @@ impl PspLifecycle {
         // only publish atomic event bits and never retain the common pointer.
         let power_callback = unsafe {
             sys::sceKernelCreateCallback(
-                b"rustcraft_power\0".as_ptr(),
+                c"rustcraft_power".to_bytes_with_nul().as_ptr(),
                 power_callback,
                 core::ptr::null_mut(),
             )
@@ -210,7 +212,7 @@ impl PspLifecycle {
         // SAFETY: Callback names are static and the handler only sets an event.
         let exit_callback = unsafe {
             sys::sceKernelCreateCallback(
-                b"rustcraft_exit\0".as_ptr(),
+                c"rustcraft_exit".to_bytes_with_nul().as_ptr(),
                 exit_callback,
                 core::ptr::null_mut(),
             )

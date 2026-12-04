@@ -16,5 +16,6 @@ libm = "=0.2.16"
 [features]
 default = []
 interactive = []
+generated-world = ["interactive"]
 
 [workspace]

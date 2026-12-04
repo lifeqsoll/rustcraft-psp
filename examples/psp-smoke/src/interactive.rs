@@ -1,8 +1,7 @@
-//! Interactive, synthetic PSP hardware-test world. This deliberately reuses the
-//! shared ChunkStore, chunk mesh, player, collision, and interaction systems.
+//! Interactive PSP world runner for imported saves, seeded terrain and diagnostics.
 
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::{fmt, fmt::Write, mem::size_of};
+use core::{fmt, fmt::Write};
 
 use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, PlayerActionEdge, SemanticButton,
@@ -23,6 +22,10 @@ use rustcraft_core::{
     streaming::ChunkWindow,
     texture_atlas::{TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH},
     world::{BlockPos, ChunkPos, RegionPos},
+    worldgen::{
+        LegacyWorldType,
+        terrain::{LegacyOverworldGenerator, TerrainGenerationError},
+    },
 };
 use rustcraft_platform_api::{
     Buttons, Camera, Clock, Diagnostics, FrameMetrics, HeapAccounting, InputState, InputTracker,
@@ -56,6 +59,7 @@ const TEXTURE_ATLAS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
+const RUNTIME_WORLD_SEED: i64 = 3;
 
 type HardwareRenderer = PspRenderer<RENDERER_MESHES, RENDERER_VERTICES, 1, RENDERER_TEXTURE_BYTES>;
 
@@ -76,6 +80,8 @@ struct InteractiveWorld {
     transition_center: Option<ChunkPos>,
     region_cache: Option<CachedRegion>,
     blocked_position: Option<ChunkPos>,
+    generator: Option<LegacyOverworldGenerator>,
+    generated_seed: Option<i64>,
 }
 
 struct CachedRegion {
@@ -87,6 +93,7 @@ struct CachedRegion {
 enum StreamFailure {
     RegionFile(PlatformError),
     Import(ChunkImportError),
+    Generation(TerrainGenerationError),
     ProtectedChunk(ChunkError),
 }
 
@@ -171,7 +178,7 @@ impl InteractiveWorld {
         drop(region_bytes);
         heap.release(region_cache_bytes)?;
 
-        let spawn = find_saved_world_spawn(&chunks)?;
+        let spawn = find_safe_spawn(&chunks, -384, -336)?;
         let mut meshes = Vec::new();
         meshes
             .try_reserve_exact(SAVED_WORLD_MESHES)
@@ -186,6 +193,106 @@ impl InteractiveWorld {
                 transition_center: None,
                 region_cache: None,
                 blocked_position: None,
+                generator: None,
+                generated_seed: None,
+            },
+            spawn,
+        ))
+    }
+
+    fn build_generated(
+        seed: i64,
+        storage: &mut PspStorage,
+        log: &mut SessionLog,
+    ) -> PlatformResult<(Self, DVec3)> {
+        let center = ChunkPos::new(0, 0);
+        let window =
+            ChunkWindow::new(CHUNK_WINDOW_RADIUS).map_err(|_| invalid_error(Operation::Memory))?;
+        let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
+            RESIDENT_CHUNKS,
+            RESIDENT_CHUNKS * 16,
+            RESIDENT_CHUNKS * 16 * CHUNK_MESH_VERTEX_BUDGET,
+            RESIDENT_CHUNKS,
+        ))
+        .map_err(chunk_error)?;
+        let mut chunk_handles = Vec::new();
+        chunk_handles
+            .try_reserve_exact(RESIDENT_CHUNKS)
+            .map_err(|_| allocation_error())?;
+        let mut generator =
+            LegacyOverworldGenerator::new(seed, LegacyWorldType::Default).map_err(terrain_error)?;
+
+        log.line(storage, format_args!("generation,stage=begin,seed={seed}"));
+        log.flush(storage);
+        for z_offset in -1..=1 {
+            for x_offset in -1..=1 {
+                let position = ChunkPos::new(x_offset, z_offset);
+                log.line(
+                    storage,
+                    format_args!(
+                        "generation,stage=chunk_begin,seed={seed},x={},z={}",
+                        position.x, position.z
+                    ),
+                );
+                log.flush(storage);
+                let handle = chunks.request_chunk(position).map_err(chunk_error)?;
+                if let Err(error) = generator.populate_chunk_store(&mut chunks, handle, position) {
+                    let _ = chunks.evict_clean(handle);
+                    return Err(terrain_error(error));
+                }
+                for state in [
+                    ChunkLifecycle::Lighting,
+                    ChunkLifecycle::MeshPending,
+                    ChunkLifecycle::Ready,
+                ] {
+                    chunks
+                        .advance_lifecycle(handle, state)
+                        .map_err(chunk_error)?;
+                }
+                chunk_handles.push(handle);
+                log.line(
+                    storage,
+                    format_args!(
+                        "generation,stage=chunk_ready,seed={seed},x={},z={},sections={}",
+                        position.x,
+                        position.z,
+                        chunks.section_count()
+                    ),
+                );
+                log.flush(storage);
+            }
+        }
+
+        let spawn = find_safe_spawn(&chunks, 0, 0)?;
+        let mut meshes = Vec::new();
+        meshes
+            .try_reserve_exact(SAVED_WORLD_MESHES)
+            .map_err(|_| allocation_error())?;
+        log.line(
+            storage,
+            format_args!(
+                "generation,stage=ready,seed={seed},chunks={},sections={},spawn_x={:.1},spawn_y={:.1},spawn_z={:.1}",
+                chunk_handles.len(),
+                chunks.section_count(),
+                spawn.x,
+                spawn.y,
+                spawn.z
+            ),
+        );
+        log.flush(storage);
+
+        Ok((
+            Self {
+                chunks,
+                chunk_handles,
+                meshes,
+                window,
+                window_center: center,
+                transition_center: None,
+                region_cache: None,
+                blocked_position: None,
+                generator: Some(generator),
+                generated_seed: Some(seed),
             },
             spawn,
         ))
@@ -310,6 +417,8 @@ impl InteractiveWorld {
             transition_center: None,
             region_cache: None,
             blocked_position: None,
+            generator: None,
+            generated_seed: None,
         })
     }
 
@@ -462,6 +571,37 @@ impl InteractiveWorld {
 
         if delta.load_count != 0 {
             let position = loads[0];
+            if let Some(generator) = self.generator.as_mut() {
+                let handle = self.chunks.request_chunk(position).map_err(chunk_error)?;
+                if let Err(error) =
+                    generator.populate_chunk_store(&mut self.chunks, handle, position)
+                {
+                    let _ = self.chunks.evict_clean(handle);
+                    self.blocked_position = Some(position);
+                    return Ok(StreamProgress {
+                        transitioning: true,
+                        event: Some(StreamEvent::Failed(
+                            position,
+                            StreamFailure::Generation(error),
+                        )),
+                    });
+                }
+                for state in [
+                    ChunkLifecycle::Lighting,
+                    ChunkLifecycle::MeshPending,
+                    ChunkLifecycle::Ready,
+                ] {
+                    self.chunks
+                        .advance_lifecycle(handle, state)
+                        .map_err(chunk_error)?;
+                }
+                self.chunk_handles.push(handle);
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: Some(StreamEvent::Loaded(position)),
+                });
+            }
+
             let region = position.region_and_local().0;
             if let Err(error) = ensure_region_cached(storage, heap, &mut self.region_cache, region)
             {
@@ -683,17 +823,15 @@ fn preflight_window_meshes(world: &InteractiveWorld, center: ChunkPos) -> Platfo
     Ok(())
 }
 
-fn find_saved_world_spawn(chunks: &ChunkStore) -> PlatformResult<DVec3> {
-    const CENTER_X: i32 = -384;
-    const CENTER_Z: i32 = -336;
+fn find_safe_spawn(chunks: &ChunkStore, center_x: i32, center_z: i32) -> PlatformResult<DVec3> {
     for radius in 0..=16_i32 {
         for offset_z in -radius..=radius {
             for offset_x in -radius..=radius {
                 if offset_x.abs().max(offset_z.abs()) != radius {
                     continue;
                 }
-                let x = CENTER_X + offset_x;
-                let z = CENTER_Z + offset_z;
+                let x = center_x + offset_x;
+                let z = center_z + offset_z;
                 for ground_y in (0..254).rev() {
                     let BlockQuery::Loaded(ground) = chunks.block(BlockPos::new(x, ground_y, z))
                     else {
@@ -822,8 +960,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     log.line(
         storage,
         format_args!(
-            "session,build={},config=interactive_saved_3x3,profile=1.5.2-target,firmware=0x{:08x},model=not_exposed,started_us={},free_ram={},largest_block={},edram={}",
+            "session,build={},config={},profile=1.5.2-target,firmware=0x{:08x},model=not_exposed,started_us={},free_ram={},largest_block={},edram={}",
             BUILD_ID,
+            if cfg!(feature = "generated-world") {
+                "interactive_generated_seed3_3x3"
+            } else {
+                "interactive_saved_3x3"
+            },
             unsafe { psp::sys::sceKernelDevkitVersion() },
             started,
             startup_memory.free_user_ram,
@@ -840,7 +983,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let initial_memory = initial_diagnostics.memory_snapshot()?;
     let mut stats = RuntimeStats::new(started, initial_memory);
     log.flush(storage);
-    let (mut world, saved_spawn) = InteractiveWorld::build_saved(storage, &mut heap, log)?;
+    let (mut world, spawn) = if cfg!(feature = "generated-world") {
+        log.line(
+            storage,
+            format_args!("session,world_mode=generated,seed={RUNTIME_WORLD_SEED}"),
+        );
+        InteractiveWorld::build_generated(RUNTIME_WORLD_SEED, storage, log)?
+    } else {
+        log.line(storage, "session,world_mode=saved_anvil");
+        InteractiveWorld::build_saved(storage, &mut heap, log)?
+    };
     log.line(storage, "startup,stage=world_ready");
     log.flush(storage);
     log.line(storage, "startup,stage=renderer_begin");
@@ -848,7 +1000,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut renderer = Box::try_new(HardwareRenderer::new()?).map_err(|_| allocation_error())?;
     log.line(storage, "startup,stage=renderer_ready");
     log.flush(storage);
-    let renderer_bytes = size_of::<HardwareRenderer>() as u64;
     let mut texture_pixels = AlignedTexture([0; RENDERER_TEXTURE_BYTES]);
     read_original_atlas(storage, &mut texture_pixels.0)?;
     let texture = renderer.upload_texture(TextureData::new(
@@ -868,7 +1019,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let hud_vertices = build_hud_vertices(&default_hud()?)?;
     let mut hud_mesh =
         renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Cutout)?)?;
-    sync_heap_usage(&world, renderer_bytes, &mut heap)?;
+    sync_heap_usage(&world, renderer.memory_bytes() as u64, &mut heap)?;
     stats.observe_memory(memory_snapshot(&heap)?);
     let mut tick_clock = TickClock::new();
     tick_clock
@@ -877,7 +1028,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut input = InputTracker::new(PspInput::initialize()?);
     let mut lifecycle = PspLifecycle::register()?;
     let mut player =
-        PlayerController::new_with_vertical_state(saved_spawn, 0.0, true).map_err(player_error)?;
+        PlayerController::new_with_vertical_state(spawn, 0.0, true).map_err(player_error)?;
     let mut collision_buffer = [Aabb::EMPTY; COLLISION_SHAPES];
     let mut target = None;
     let mut show_diagnostics = true;
@@ -989,10 +1140,25 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         )?;
         if let Some(event) = streaming.event {
             match event {
-                StreamEvent::Loaded(position) => log.line(
-                    storage,
-                    format_args!("stream,loaded=true,x={},z={}", position.x, position.z),
-                ),
+                StreamEvent::Loaded(position) => {
+                    if let Some(seed) = world.generated_seed {
+                        log.line(
+                            storage,
+                            format_args!(
+                                "stream,loaded=true,source=generated,seed={seed},x={},z={}",
+                                position.x, position.z
+                            ),
+                        );
+                    } else {
+                        log.line(
+                            storage,
+                            format_args!(
+                                "stream,loaded=true,source=anvil,x={},z={}",
+                                position.x, position.z
+                            ),
+                        );
+                    }
+                }
                 StreamEvent::Committed(center) => {
                     update_hud = true;
                     log.line(
@@ -1266,7 +1432,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
 
         let accounted_before_sync = heap.current_bytes();
-        sync_heap_usage(&world, renderer_bytes, &mut heap)?;
+        sync_heap_usage(&world, renderer.memory_bytes() as u64, &mut heap)?;
         if heap.current_bytes() != accounted_before_sync {
             stats.observe_memory(memory_snapshot(&heap)?);
         }
@@ -2179,6 +2345,9 @@ fn button_input_error(_error: rustcraft_core::TickButtonInputError) -> PlatformE
 
 fn player_error(_error: PlayerError) -> PlatformError {
     invalid_error(Operation::Input)
+}
+fn terrain_error(_error: TerrainGenerationError) -> PlatformError {
+    invalid_error(Operation::Memory)
 }
 fn tick_clock_error(_error: TickClockError) -> PlatformError {
     invalid_error(Operation::Clock)
