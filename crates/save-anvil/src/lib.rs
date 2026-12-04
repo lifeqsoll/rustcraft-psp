@@ -12,6 +12,7 @@ mod chunk_export;
 mod chunk_import;
 mod compression;
 mod region;
+mod transaction;
 
 pub use chunk_export::{
     ChunkExportError, LegacyChunkBlockArrays, LegacySectionBlockArrays, export_chunk_block_arrays,
@@ -24,6 +25,7 @@ pub use region::{
     RegionChunk, RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits,
     RegionWritePlan, prepare_chunk_write,
 };
+pub use transaction::{TransactionError, commit_region_write, recover_region_write};
 
 use alloc::vec::Vec;
 use core::convert::TryFrom;

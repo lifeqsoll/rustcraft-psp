@@ -1,0 +1,483 @@
+extern crate alloc;
+
+use alloc::vec;
+use alloc::vec::Vec;
+use rustcraft_core::world::{ChunkPos, RegionPos};
+use rustcraft_platform_api::{
+    DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage,
+};
+use rustcraft_save_anvil::{
+    CompressionKind, NamedTag, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
+    TransactionError, commit_region_write, prepare_chunk_write, recover_region_write,
+};
+
+const SECTOR_BYTES: usize = 4096;
+const REGION_PATH: &str = "WORLD/region/r.-2.-1.mca";
+const JOURNAL_PATH: &str = "WORLD/region/r.-2.-1.mca.journal";
+const JOURNAL_TEMP_PATH: &str = "WORLD/region/r.-2.-1.mca.journal.tmp";
+const TARGET: ChunkPos = ChunkPos::new(-33, -1);
+const NEIGHBOR: ChunkPos = ChunkPos::new(-34, -1);
+const JAVA_ZLIB: &[u8] = &[0x78, 0x9c, 0xe3, 0x62, 0x60, 0x60, 0, 0, 0, 0x2c, 0, 0x0b];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Failure {
+    None,
+    Write(usize),
+    Flush(usize),
+    Rename,
+    Remove,
+}
+
+struct MemoryFile {
+    path: String,
+    bytes: Vec<u8>,
+}
+
+struct OpenFile {
+    index: usize,
+    cursor: usize,
+}
+
+struct OpenDirectory {
+    path: String,
+    next_file: usize,
+}
+
+struct MemoryStorage {
+    files: Vec<MemoryFile>,
+    handles: Vec<OpenFile>,
+    directories: Vec<OpenDirectory>,
+    failure: Failure,
+    max_io: usize,
+    writes: usize,
+    flushes: usize,
+}
+
+impl MemoryStorage {
+    fn with_region(bytes: Vec<u8>) -> Self {
+        Self {
+            files: vec![MemoryFile {
+                path: REGION_PATH.into(),
+                bytes,
+            }],
+            handles: Vec::new(),
+            directories: Vec::new(),
+            failure: Failure::None,
+            max_io: usize::MAX,
+            writes: 0,
+            flushes: 0,
+        }
+    }
+
+    fn get(&self, path: &str) -> Option<&[u8]> {
+        self.files
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.bytes.as_slice())
+    }
+
+    fn io_error(operation: Operation) -> PlatformError {
+        PlatformError::new(operation, ErrorKind::Backend, -77)
+    }
+}
+
+impl Storage for MemoryStorage {
+    type File = usize;
+    type Directory = usize;
+
+    fn open(&mut self, path: &str, options: OpenOptions) -> Result<Self::File, PlatformError> {
+        let index = if let Some(index) = self.files.iter().position(|file| file.path == path) {
+            if options.truncate {
+                self.files[index].bytes.clear();
+            }
+            index
+        } else if options.create {
+            self.files.push(MemoryFile {
+                path: path.into(),
+                bytes: Vec::new(),
+            });
+            self.files.len() - 1
+        } else {
+            return Err(Self::io_error(Operation::Open));
+        };
+        let cursor = if options.append {
+            self.files[index].bytes.len()
+        } else {
+            0
+        };
+        self.handles.push(OpenFile { index, cursor });
+        Ok(self.handles.len() - 1)
+    }
+
+    fn read(&mut self, file: Self::File, output: &mut [u8]) -> Result<usize, PlatformError> {
+        let handle = self
+            .handles
+            .get(file)
+            .ok_or_else(|| Self::io_error(Operation::Read))?;
+        let start = handle.cursor;
+        let index = handle.index;
+        let count = output
+            .len()
+            .min(self.max_io)
+            .min(self.files[index].bytes.len().saturating_sub(start));
+        output[..count].copy_from_slice(&self.files[index].bytes[start..start + count]);
+        self.handles[file].cursor += count;
+        Ok(count)
+    }
+
+    fn write(&mut self, file: Self::File, input: &[u8]) -> Result<usize, PlatformError> {
+        self.writes += 1;
+        if self.failure == Failure::Write(self.writes) {
+            return Err(Self::io_error(Operation::Write));
+        }
+        let handle = self
+            .handles
+            .get(file)
+            .ok_or_else(|| Self::io_error(Operation::Write))?;
+        let index = handle.index;
+        let start = handle.cursor;
+        let count = input.len().min(self.max_io);
+        let end = start
+            .checked_add(count)
+            .ok_or_else(|| Self::io_error(Operation::Write))?;
+        if end > self.files[index].bytes.len() {
+            self.files[index].bytes.resize(end, 0);
+        }
+        self.files[index].bytes[start..end].copy_from_slice(&input[..count]);
+        self.handles[file].cursor = end;
+        Ok(count)
+    }
+
+    fn seek(
+        &mut self,
+        file: Self::File,
+        offset: i64,
+        from: SeekFrom,
+    ) -> Result<u64, PlatformError> {
+        let handle = self
+            .handles
+            .get(file)
+            .ok_or_else(|| Self::io_error(Operation::Seek))?;
+        let base = match from {
+            SeekFrom::Start => 0_i64,
+            SeekFrom::Current => {
+                i64::try_from(handle.cursor).map_err(|_| Self::io_error(Operation::Seek))?
+            }
+            SeekFrom::End => i64::try_from(self.files[handle.index].bytes.len())
+                .map_err(|_| Self::io_error(Operation::Seek))?,
+        };
+        let position = base
+            .checked_add(offset)
+            .filter(|position| *position >= 0)
+            .ok_or_else(|| Self::io_error(Operation::Seek))?;
+        self.handles[file].cursor = position as usize;
+        Ok(position as u64)
+    }
+
+    fn flush(&mut self, _file: Self::File) -> Result<(), PlatformError> {
+        self.flushes += 1;
+        if self.failure == Failure::Flush(self.flushes) {
+            return Err(Self::io_error(Operation::Flush));
+        }
+        Ok(())
+    }
+
+    fn close(&mut self, _file: Self::File) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn open_dir(&mut self, path: &str) -> Result<Self::Directory, PlatformError> {
+        self.directories.push(OpenDirectory {
+            path: path.into(),
+            next_file: 0,
+        });
+        Ok(self.directories.len() - 1)
+    }
+
+    fn read_dir(
+        &mut self,
+        directory: Self::Directory,
+        entry: &mut DirectoryEntry,
+    ) -> Result<bool, PlatformError> {
+        loop {
+            let next = self.directories[directory].next_file;
+            if next >= self.files.len() {
+                return Ok(false);
+            }
+            self.directories[directory].next_file += 1;
+            let path = self.files[next].path.as_str();
+            let (parent, name) = path
+                .rsplit_once('/')
+                .map_or((".", path), |(parent, name)| (parent, name));
+            if parent == self.directories[directory].path {
+                entry.set_name(name.as_bytes())?;
+                entry.is_directory = false;
+                entry.size_bytes = self.files[next].bytes.len() as u64;
+                return Ok(true);
+            }
+        }
+    }
+
+    fn close_dir(&mut self, _directory: Self::Directory) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn create_dir(&mut self, _path: &str) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), PlatformError> {
+        if self.failure == Failure::Rename {
+            return Err(Self::io_error(Operation::Rename));
+        }
+        let Some(source) = self.files.iter().position(|file| file.path == from) else {
+            return Err(Self::io_error(Operation::Rename));
+        };
+        if self.files.iter().any(|file| file.path == to) {
+            return Err(Self::io_error(Operation::Rename));
+        }
+        self.files[source].path = to.into();
+        Ok(())
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), PlatformError> {
+        if self.failure == Failure::Remove {
+            return Err(Self::io_error(Operation::Remove));
+        }
+        let Some(index) = self.files.iter().position(|file| file.path == path) else {
+            return Err(Self::io_error(Operation::Remove));
+        };
+        self.files.remove(index);
+        for handle in &mut self.handles {
+            if handle.index > index {
+                handle.index -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn chunk_nbt() -> NamedTag {
+    NamedTag::new(
+        NbtString::default(),
+        Tag::Compound(vec![NamedTag::new(
+            NbtString::from_utf8("Level"),
+            Tag::Compound(vec![
+                NamedTag::new(NbtString::from_utf8("xPos"), Tag::Int(TARGET.x)),
+                NamedTag::new(NbtString::from_utf8("zPos"), Tag::Int(TARGET.z)),
+            ]),
+        )]),
+    )
+}
+
+fn set_record(bytes: &mut [u8], x: u8, z: u8, sector: u32, timestamp: u32) {
+    let index = usize::from(x) + usize::from(z) * 32;
+    let header = index * 4;
+    bytes[header..header + 4].copy_from_slice(&[
+        (sector >> 16) as u8,
+        (sector >> 8) as u8,
+        sector as u8,
+        1,
+    ]);
+    bytes[SECTOR_BYTES + header..SECTOR_BYTES + header + 4]
+        .copy_from_slice(&timestamp.to_be_bytes());
+    let start = sector as usize * SECTOR_BYTES;
+    bytes[start..start + 4].copy_from_slice(&((JAVA_ZLIB.len() + 1) as u32).to_be_bytes());
+    bytes[start + 4] = CompressionKind::Zlib as u8;
+    bytes[start + 5..start + 5 + JAVA_ZLIB.len()].copy_from_slice(JAVA_ZLIB);
+}
+
+fn initial_region() -> Vec<u8> {
+    let mut bytes = vec![0; 4 * SECTOR_BYTES];
+    set_record(&mut bytes, 31, 31, 2, 100);
+    set_record(&mut bytes, 30, 31, 3, 200);
+    bytes
+}
+
+fn prepare(snapshot: &[u8]) -> rustcraft_save_anvil::RegionWritePlan {
+    prepare_chunk_write(
+        snapshot,
+        RegionPos::new(-2, -1),
+        TARGET,
+        &chunk_nbt(),
+        777,
+        RegionWriteLimits::DEFAULT,
+    )
+    .unwrap()
+}
+
+fn assert_old_chunk_is_intact(bytes: &[u8]) {
+    let region = RegionFile::parse(bytes, RegionLimits::DEFAULT).unwrap();
+    let (_, target) = TARGET.region_and_local();
+    let (_, neighbor) = NEIGHBOR.region_and_local();
+    let old = region.chunk(target.x(), target.z()).unwrap().unwrap();
+    assert_eq!(old.timestamp, 100);
+    assert_eq!(old.compressed_data, JAVA_ZLIB);
+    let neighbor = region.chunk(neighbor.x(), neighbor.z()).unwrap().unwrap();
+    assert_eq!(neighbor.timestamp, 200);
+    assert_eq!(neighbor.compressed_data, JAVA_ZLIB);
+}
+
+fn assert_new_chunk_is_present(bytes: &[u8]) {
+    let region = RegionFile::parse(bytes, RegionLimits::DEFAULT).unwrap();
+    let (_, target) = TARGET.region_and_local();
+    let written = region.chunk(target.x(), target.z()).unwrap().unwrap();
+    assert_eq!(written.timestamp, 777);
+    assert_eq!(written.compression, CompressionKind::Zlib);
+    let (_, neighbor) = NEIGHBOR.region_and_local();
+    let untouched = region.chunk(neighbor.x(), neighbor.z()).unwrap().unwrap();
+    assert_eq!(untouched.timestamp, 200);
+    assert_eq!(untouched.compressed_data, JAVA_ZLIB);
+}
+
+#[test]
+fn commits_append_before_header_and_preserves_neighbor_records() {
+    let snapshot = initial_region();
+    let plan = prepare(&snapshot);
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    storage.max_io = 97; // exercise legal short reads and writes
+
+    commit_region_write(
+        &mut storage,
+        REGION_PATH,
+        JOURNAL_PATH,
+        JOURNAL_TEMP_PATH,
+        &snapshot,
+        &plan,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+
+    let bytes = storage.get(REGION_PATH).unwrap();
+    let region = RegionFile::parse(bytes, RegionLimits::DEFAULT).unwrap();
+    let (_, local) = TARGET.region_and_local();
+    let written = region.chunk(local.x(), local.z()).unwrap().unwrap();
+    assert_eq!(written.timestamp, 777);
+    assert_eq!(written.compression, CompressionKind::Zlib);
+    let (_, neighbor) = NEIGHBOR.region_and_local();
+    let untouched = region.chunk(neighbor.x(), neighbor.z()).unwrap().unwrap();
+    assert_eq!(untouched.timestamp, 200);
+    assert_eq!(untouched.compressed_data, JAVA_ZLIB);
+    assert!(storage.get(JOURNAL_PATH).is_none());
+}
+
+#[test]
+fn recovers_old_header_after_partial_append_or_header_failure() {
+    for (failure, max_io) in [
+        (Failure::Write(1), usize::MAX), // journal temp write failed
+        (Failure::Write(2), usize::MAX),
+        (Failure::Write(3), 2048), // half the appended sector reached disk
+        (Failure::Write(3), usize::MAX), // location entry failed
+        (Failure::Write(4), usize::MAX), // timestamp entry failed
+        (Failure::Flush(1), usize::MAX), // journal temp sync failed
+        (Failure::Flush(2), usize::MAX), // journal rename sync failed
+        (Failure::Flush(3), usize::MAX), // append sync failed
+        (Failure::Flush(4), usize::MAX), // header sync failed
+        (Failure::Flush(5), usize::MAX), // journal deletion sync failed
+        (Failure::Rename, usize::MAX),
+        (Failure::Remove, usize::MAX),
+    ] {
+        let snapshot = initial_region();
+        let plan = prepare(&snapshot);
+        let mut storage = MemoryStorage::with_region(snapshot.clone());
+        storage.failure = failure;
+        storage.max_io = max_io;
+        let file_snapshot = storage.get(REGION_PATH).unwrap().to_vec();
+        let result = commit_region_write(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            &file_snapshot,
+            &plan,
+            RegionLimits::DEFAULT,
+        );
+        assert!(result.is_err(), "expected failure at {failure:?}");
+
+        storage.failure = Failure::None;
+        if storage.get(JOURNAL_PATH).is_some() {
+            recover_region_write(
+                &mut storage,
+                REGION_PATH,
+                JOURNAL_PATH,
+                RegionLimits::DEFAULT,
+            )
+            .unwrap();
+            assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
+        } else if failure == Failure::Flush(5) {
+            assert_new_chunk_is_present(storage.get(REGION_PATH).unwrap());
+            continue;
+        } else {
+            assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
+        }
+    }
+}
+
+#[test]
+fn invalid_journal_is_rejected_without_changing_the_region() {
+    let snapshot = initial_region();
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    storage.files.push(MemoryFile {
+        path: JOURNAL_PATH.into(),
+        bytes: vec![0; 42],
+    });
+    assert_eq!(
+        recover_region_write(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            RegionLimits::DEFAULT,
+        ),
+        Err(TransactionError::InvalidJournal),
+    );
+    assert_eq!(storage.get(REGION_PATH).unwrap(), snapshot);
+}
+
+#[test]
+fn rejects_a_plan_from_an_outdated_target_header_before_creating_journal() {
+    let snapshot = initial_region();
+    let plan = prepare(&snapshot);
+    let mut changed = snapshot.clone();
+    let (_, local) = TARGET.region_and_local();
+    let header = local.region_index() * 4;
+    changed[SECTOR_BYTES + header..SECTOR_BYTES + header + 4]
+        .copy_from_slice(&999_u32.to_be_bytes());
+    let mut storage = MemoryStorage::with_region(changed);
+    assert_eq!(
+        commit_region_write(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            &snapshot,
+            &plan,
+            RegionLimits::DEFAULT,
+        ),
+        Err(TransactionError::ConcurrentModification),
+    );
+    assert!(storage.get(JOURNAL_PATH).is_none());
+}
+
+#[test]
+fn refuses_to_replace_an_unrecovered_journal() {
+    let snapshot = initial_region();
+    let plan = prepare(&snapshot);
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    storage.files.push(MemoryFile {
+        path: JOURNAL_PATH.into(),
+        bytes: vec![0; 42],
+    });
+    assert_eq!(
+        commit_region_write(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            &snapshot,
+            &plan,
+            RegionLimits::DEFAULT,
+        ),
+        Err(TransactionError::ActiveJournal),
+    );
+    assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
+}

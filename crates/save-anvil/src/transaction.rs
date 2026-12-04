@@ -1,0 +1,468 @@
+//! Journaled, streaming commits for legacy region chunk records.
+
+use rustcraft_platform_api::{
+    DirectoryEntry, OpenOptions, PlatformError, SeekFrom, Storage, read_exact, write_all,
+};
+
+use crate::region::{REGION_HEADER_BYTES, REGION_SECTOR_BYTES};
+use crate::{RegionError, RegionLimits, RegionWritePlan};
+
+const JOURNAL_MAGIC: [u8; 4] = *b"RCW1";
+const JOURNAL_BYTES: usize = 42;
+const JOURNAL_CHECKSUM_OFFSET: usize = JOURNAL_BYTES - 4;
+const REGION_INDEX_ENTRIES: usize = 1024;
+
+/// Failure while committing or recovering one copy-on-write region record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransactionError {
+    Storage(PlatformError),
+    Region(RegionError),
+    InvalidPlan,
+    InvalidPaths,
+    InvalidJournal,
+    ActiveJournal,
+    ConcurrentModification,
+    RegionTooLarge,
+    RegionTooShort,
+}
+
+impl From<PlatformError> for TransactionError {
+    fn from(error: PlatformError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<RegionError> for TransactionError {
+    fn from(error: RegionError) -> Self {
+        Self::Region(error)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct JournalRecord {
+    header_index: usize,
+    old_len: usize,
+    new_len: usize,
+    old_location: [u8; 4],
+    old_timestamp: [u8; 4],
+    new_location: [u8; 4],
+    new_timestamp: [u8; 4],
+}
+
+/// Append and publish a chunk record, leaving an undo journal until the region
+/// and journal updates have been flushed successfully.
+///
+/// `region_snapshot` is used only to validate the expected length and target
+/// header values. The implementation does not copy the complete region. If an
+/// error is returned, check whether the journal exists and recover it before
+/// loading the region. A failure in the final device sync can be reported after
+/// the journal was removed; in that case, the already-synced region contains
+/// the new record and should be validated before retrying.
+pub fn commit_region_write<S: Storage>(
+    storage: &mut S,
+    region_path: &str,
+    journal_path: &str,
+    journal_temp_path: &str,
+    region_snapshot: &[u8],
+    plan: &RegionWritePlan,
+    limits: RegionLimits,
+) -> Result<(), TransactionError> {
+    validate_paths(region_path, journal_path, journal_temp_path)?;
+    let region = crate::RegionFile::parse(region_snapshot, limits)?;
+    let sector_bytes = usize::try_from(region.sector_count())
+        .ok()
+        .and_then(|count| count.checked_mul(REGION_SECTOR_BYTES))
+        .ok_or(TransactionError::InvalidPlan)?;
+    if plan.sector_offset() != region.sector_count()
+        || sector_bytes != region_snapshot.len()
+        || plan.header_index() >= REGION_INDEX_ENTRIES
+        || plan.append_sectors().is_empty()
+        || plan.append_sectors().len() != usize::from(plan.sector_count()) * REGION_SECTOR_BYTES
+        || plan.location_entry()[3] != plan.sector_count()
+        || decode_sector_offset(plan.location_entry()) != plan.sector_offset()
+    {
+        return Err(TransactionError::InvalidPlan);
+    }
+
+    let new_len = region_snapshot
+        .len()
+        .checked_add(plan.append_sectors().len())
+        .ok_or(TransactionError::RegionTooLarge)?;
+    if new_len > limits.max_file_bytes {
+        return Err(TransactionError::RegionTooLarge);
+    }
+    let header_offset = plan
+        .header_index()
+        .checked_mul(4)
+        .ok_or(TransactionError::InvalidPlan)?;
+    let timestamp_offset = REGION_SECTOR_BYTES
+        .checked_add(header_offset)
+        .ok_or(TransactionError::InvalidPlan)?;
+    let old_location: [u8; 4] = region_snapshot
+        .get(header_offset..header_offset + 4)
+        .ok_or(TransactionError::InvalidPlan)?
+        .try_into()
+        .map_err(|_| TransactionError::InvalidPlan)?;
+    let old_timestamp: [u8; 4] = region_snapshot
+        .get(timestamp_offset..timestamp_offset + 4)
+        .ok_or(TransactionError::InvalidPlan)?
+        .try_into()
+        .map_err(|_| TransactionError::InvalidPlan)?;
+    let journal = JournalRecord {
+        header_index: plan.header_index(),
+        old_len: region_snapshot.len(),
+        new_len,
+        old_location,
+        old_timestamp,
+        new_location: plan.location_entry(),
+        new_timestamp: plan.timestamp_entry(),
+    };
+    let encoded_journal = encode_journal(journal)?;
+
+    let region_file = storage.open(region_path, OpenOptions::READ_WRITE)?;
+    let result = (|| {
+        let actual_len = file_len(storage, region_file)?;
+        if actual_len != region_snapshot.len() as u64 {
+            return Err(TransactionError::ConcurrentModification);
+        }
+        let mut current_location = [0; 4];
+        let mut current_timestamp = [0; 4];
+        read_at(storage, region_file, header_offset, &mut current_location)?;
+        read_at(
+            storage,
+            region_file,
+            timestamp_offset,
+            &mut current_timestamp,
+        )?;
+        if current_location != old_location || current_timestamp != old_timestamp {
+            return Err(TransactionError::ConcurrentModification);
+        }
+        if path_exists(storage, journal_path)? {
+            return Err(TransactionError::ActiveJournal);
+        }
+
+        publish_journal(storage, journal_temp_path, journal_path, &encoded_journal)?;
+        storage.flush(region_file)?;
+
+        write_at(
+            storage,
+            region_file,
+            region_snapshot.len(),
+            plan.append_sectors(),
+        )?;
+        storage.flush(region_file)?;
+        write_at(storage, region_file, header_offset, &plan.location_entry())?;
+        write_at(
+            storage,
+            region_file,
+            timestamp_offset,
+            &plan.timestamp_entry(),
+        )?;
+        storage.flush(region_file)?;
+
+        storage.remove_file(journal_path)?;
+        storage.flush(region_file)?;
+        Ok(())
+    })();
+    let close = storage.close(region_file);
+    match (result, close) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(TransactionError::Storage(error)),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+/// Roll back a region with a published transaction journal.
+///
+/// Callers must check for the sidecar during world recovery and invoke this
+/// function only when it exists. Invalid journals are left untouched and do
+/// not modify the region.
+pub fn recover_region_write<S: Storage>(
+    storage: &mut S,
+    region_path: &str,
+    journal_path: &str,
+    limits: RegionLimits,
+) -> Result<(), TransactionError> {
+    if region_path == journal_path || region_path.is_empty() || journal_path.is_empty() {
+        return Err(TransactionError::InvalidPaths);
+    }
+    let journal_file = storage.open(journal_path, OpenOptions::READ)?;
+    let journal_result = (|| {
+        let length = file_len(storage, journal_file)?;
+        if length != JOURNAL_BYTES as u64 {
+            return Err(TransactionError::InvalidJournal);
+        }
+        let mut bytes = [0_u8; JOURNAL_BYTES];
+        read_at(storage, journal_file, 0, &mut bytes)?;
+        decode_journal(&bytes)
+    })();
+    let journal_close = storage.close(journal_file);
+    let journal = match (journal_result, journal_close) {
+        (Err(error), _) => return Err(error),
+        (Ok(_), Err(error)) => return Err(TransactionError::Storage(error)),
+        (Ok(journal), Ok(())) => journal,
+    };
+    if journal.new_len > limits.max_file_bytes || journal.old_len < REGION_HEADER_BYTES {
+        return Err(TransactionError::InvalidJournal);
+    }
+
+    let region_file = storage.open(region_path, OpenOptions::READ_WRITE)?;
+    let result = (|| {
+        let length = usize::try_from(file_len(storage, region_file)?)
+            .map_err(|_| TransactionError::InvalidJournal)?;
+        if length < journal.old_len {
+            return Err(TransactionError::RegionTooShort);
+        }
+        if length > journal.new_len || length > limits.max_file_bytes {
+            return Err(TransactionError::InvalidJournal);
+        }
+        pad_region_to_new_length(storage, region_file, length, journal.new_len)?;
+
+        let header_offset = journal
+            .header_index
+            .checked_mul(4)
+            .ok_or(TransactionError::InvalidJournal)?;
+        let timestamp_offset = REGION_SECTOR_BYTES
+            .checked_add(header_offset)
+            .ok_or(TransactionError::InvalidJournal)?;
+        write_at(storage, region_file, header_offset, &journal.old_location)?;
+        write_at(
+            storage,
+            region_file,
+            timestamp_offset,
+            &journal.old_timestamp,
+        )?;
+        storage.flush(region_file)?;
+        storage.remove_file(journal_path)?;
+        storage.flush(region_file)?;
+        Ok(())
+    })();
+    let close = storage.close(region_file);
+    match (result, close) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(TransactionError::Storage(error)),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+fn publish_journal<S: Storage>(
+    storage: &mut S,
+    temp_path: &str,
+    journal_path: &str,
+    bytes: &[u8; JOURNAL_BYTES],
+) -> Result<(), TransactionError> {
+    let file = storage.open(
+        temp_path,
+        OpenOptions {
+            read: false,
+            write: true,
+            create: true,
+            truncate: true,
+            append: false,
+        },
+    )?;
+    let result = write_all(storage, file, bytes)
+        .and_then(|()| storage.flush(file))
+        .map_err(TransactionError::Storage);
+    let close = storage.close(file);
+    match (result, close) {
+        (Err(error), _) => return Err(error),
+        (Ok(()), Err(error)) => return Err(TransactionError::Storage(error)),
+        (Ok(()), Ok(())) => {}
+    }
+    storage.rename(temp_path, journal_path)?;
+    Ok(())
+}
+
+fn encode_journal(record: JournalRecord) -> Result<[u8; JOURNAL_BYTES], TransactionError> {
+    if record.header_index >= REGION_INDEX_ENTRIES
+        || record.old_len < REGION_HEADER_BYTES
+        || !record.old_len.is_multiple_of(REGION_SECTOR_BYTES)
+        || record.new_len <= record.old_len
+        || !record.new_len.is_multiple_of(REGION_SECTOR_BYTES)
+        || decode_sector_offset(record.new_location) as usize * REGION_SECTOR_BYTES
+            != record.old_len
+        || record.new_location[3] == 0
+    {
+        return Err(TransactionError::InvalidPlan);
+    }
+    let expected_new_len = record
+        .old_len
+        .checked_add(usize::from(record.new_location[3]) * REGION_SECTOR_BYTES)
+        .ok_or(TransactionError::InvalidPlan)?;
+    if expected_new_len != record.new_len {
+        return Err(TransactionError::InvalidPlan);
+    }
+
+    let mut bytes = [0_u8; JOURNAL_BYTES];
+    bytes[..4].copy_from_slice(&JOURNAL_MAGIC);
+    bytes[4..6].copy_from_slice(&(record.header_index as u16).to_be_bytes());
+    bytes[6..14].copy_from_slice(&(record.old_len as u64).to_be_bytes());
+    bytes[14..22].copy_from_slice(&(record.new_len as u64).to_be_bytes());
+    bytes[22..26].copy_from_slice(&record.old_location);
+    bytes[26..30].copy_from_slice(&record.old_timestamp);
+    bytes[30..34].copy_from_slice(&record.new_location);
+    bytes[34..38].copy_from_slice(&record.new_timestamp);
+    let checksum = crc32(&bytes[..JOURNAL_CHECKSUM_OFFSET]);
+    bytes[JOURNAL_CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_be_bytes());
+    Ok(bytes)
+}
+
+fn decode_journal(bytes: &[u8; JOURNAL_BYTES]) -> Result<JournalRecord, TransactionError> {
+    let checksum = u32::from_be_bytes(
+        bytes[JOURNAL_CHECKSUM_OFFSET..]
+            .try_into()
+            .map_err(|_| TransactionError::InvalidJournal)?,
+    );
+    if bytes[..4] != JOURNAL_MAGIC || crc32(&bytes[..JOURNAL_CHECKSUM_OFFSET]) != checksum {
+        return Err(TransactionError::InvalidJournal);
+    }
+    let header_index = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let old_len = usize::try_from(u64::from_be_bytes(
+        bytes[6..14]
+            .try_into()
+            .map_err(|_| TransactionError::InvalidJournal)?,
+    ))
+    .map_err(|_| TransactionError::InvalidJournal)?;
+    let new_len = usize::try_from(u64::from_be_bytes(
+        bytes[14..22]
+            .try_into()
+            .map_err(|_| TransactionError::InvalidJournal)?,
+    ))
+    .map_err(|_| TransactionError::InvalidJournal)?;
+    let record = JournalRecord {
+        header_index,
+        old_len,
+        new_len,
+        old_location: bytes[22..26]
+            .try_into()
+            .map_err(|_| TransactionError::InvalidJournal)?,
+        old_timestamp: bytes[26..30]
+            .try_into()
+            .map_err(|_| TransactionError::InvalidJournal)?,
+        new_location: bytes[30..34]
+            .try_into()
+            .map_err(|_| TransactionError::InvalidJournal)?,
+        new_timestamp: bytes[34..38]
+            .try_into()
+            .map_err(|_| TransactionError::InvalidJournal)?,
+    };
+    let checked = encode_journal(record).map_err(|_| TransactionError::InvalidJournal)?;
+    if checked != *bytes {
+        return Err(TransactionError::InvalidJournal);
+    }
+    Ok(record)
+}
+
+fn file_len<S: Storage>(storage: &mut S, file: S::File) -> Result<u64, TransactionError> {
+    Ok(storage.seek(file, 0, SeekFrom::End)?)
+}
+
+fn read_at<S: Storage>(
+    storage: &mut S,
+    file: S::File,
+    offset: usize,
+    output: &mut [u8],
+) -> Result<(), TransactionError> {
+    let offset = i64::try_from(offset).map_err(|_| TransactionError::InvalidPlan)?;
+    storage.seek(file, offset, SeekFrom::Start)?;
+    read_exact(storage, file, output)?;
+    Ok(())
+}
+
+fn write_at<S: Storage>(
+    storage: &mut S,
+    file: S::File,
+    offset: usize,
+    input: &[u8],
+) -> Result<(), TransactionError> {
+    let offset = i64::try_from(offset).map_err(|_| TransactionError::InvalidPlan)?;
+    storage.seek(file, offset, SeekFrom::Start)?;
+    write_all(storage, file, input)?;
+    Ok(())
+}
+
+fn pad_region_to_new_length<S: Storage>(
+    storage: &mut S,
+    file: S::File,
+    mut current_len: usize,
+    new_len: usize,
+) -> Result<(), TransactionError> {
+    let zeros = [0_u8; REGION_SECTOR_BYTES];
+    while current_len < new_len {
+        let count = (new_len - current_len).min(zeros.len());
+        write_at(storage, file, current_len, &zeros[..count])?;
+        current_len += count;
+    }
+    Ok(())
+}
+
+fn decode_sector_offset(location: [u8; 4]) -> u32 {
+    u32::from_be_bytes([0, location[0], location[1], location[2]])
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0_u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn validate_paths(
+    region_path: &str,
+    journal_path: &str,
+    journal_temp_path: &str,
+) -> Result<(), TransactionError> {
+    if region_path.is_empty()
+        || journal_path.is_empty()
+        || journal_temp_path.is_empty()
+        || region_path == journal_path
+        || region_path == journal_temp_path
+        || journal_path == journal_temp_path
+        || parent_path(region_path) != parent_path(journal_path)
+        || parent_path(region_path) != parent_path(journal_temp_path)
+    {
+        return Err(TransactionError::InvalidPaths);
+    }
+    Ok(())
+}
+
+fn parent_path(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) => "/",
+        Some(index) => &path[..index],
+        None => ".",
+    }
+}
+
+fn path_exists<S: Storage>(storage: &mut S, path: &str) -> Result<bool, TransactionError> {
+    let parent = parent_path(path);
+    let Some(name) = path.rsplit('/').next() else {
+        return Err(TransactionError::InvalidPaths);
+    };
+    let directory = storage.open_dir(parent)?;
+    let result: Result<bool, PlatformError> = (|| {
+        let mut entry = DirectoryEntry::new();
+        loop {
+            if !storage.read_dir(directory, &mut entry)? {
+                return Ok(false);
+            }
+            if entry.name() == name.as_bytes() {
+                return Ok(true);
+            }
+        }
+    })();
+    let close = storage.close_dir(directory);
+    match (result, close) {
+        (Err(error), _) => Err(error.into()),
+        (Ok(_), Err(error)) => Err(TransactionError::Storage(error)),
+        (Ok(exists), Ok(())) => Ok(exists),
+    }
+}
+
+const _: () = assert!(REGION_HEADER_BYTES == 2 * REGION_SECTOR_BYTES);
