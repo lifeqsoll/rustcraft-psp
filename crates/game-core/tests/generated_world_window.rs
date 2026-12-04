@@ -1,6 +1,8 @@
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::ChunkMesh;
-use rustcraft_core::chunks::{ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig};
+use rustcraft_core::chunks::{
+    BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
+};
 use rustcraft_core::streaming::{
     ChunkWindow, MeshReplacementError, MeshReplacementStage, StreamingStep, StreamingTransition,
 };
@@ -512,11 +514,231 @@ fn generated_boundary_load_save_and_mesh_failures_retry_without_losing_the_drawa
     );
 }
 
+#[test]
+fn synthetic_window_streams_256_signed_chunk_crossings_with_bounded_residency_and_no_mesh_holes() {
+    const SECTION_BYTES: usize = 8192;
+    const CROSSINGS: i32 = 256;
+    const FLOOR_BLOCKS_PER_CHUNK: usize = 16 * 16;
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
+        RESIDENT_CHUNKS,
+        RESIDENT_CHUNKS,
+        RESIDENT_CHUNKS * SECTION_BYTES,
+        RESIDENT_CHUNKS,
+    ))
+    .unwrap();
+    let window = ChunkWindow::new(1).unwrap();
+    let start_center = ChunkPos::new(-129, 7);
+    let mut center = start_center;
+    let mut handles = Vec::with_capacity(RESIDENT_CHUNKS);
+
+    for chunk_z in (center.z - 1)..=(center.z + 1) {
+        for chunk_x in (center.x - 1)..=(center.x + 1) {
+            handles.push(load_synthetic_floor_chunk(
+                &mut chunks,
+                ChunkPos::new(chunk_x, chunk_z),
+            ));
+        }
+    }
+
+    let mut transition = StreamingTransition::new(start_center);
+    let mut resident_positions = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
+    let mut loads = [ChunkPos::new(0, 0); 3];
+    let mut evictions = [ChunkPos::new(0, 0); 3];
+    let mut visible_mesh_center = start_center;
+    let mut total_loaded = handles.len();
+    let mut total_evicted = 0;
+    let mut max_residents = chunks.resident_chunk_count();
+    let mut max_sections = chunks.section_count();
+    let mut max_section_bytes = chunks.section_bytes();
+
+    for crossing in 1..=CROSSINGS {
+        let target_center = ChunkPos::new(start_center.x + crossing, start_center.z);
+        transition.begin(target_center);
+        let mut loaded_this_crossing = 0;
+        let evict_count = loop {
+            for (output, &handle) in resident_positions.iter_mut().zip(&handles) {
+                *output = chunks.position(handle).unwrap();
+            }
+            let step = transition
+                .plan_step(
+                    window,
+                    &resident_positions[..handles.len()],
+                    &mut loads,
+                    &mut evictions,
+                    crossing as u64,
+                )
+                .unwrap();
+
+            match step {
+                StreamingStep::LoadChunk {
+                    center: planned_center,
+                    position,
+                    evict_count,
+                } => {
+                    assert_eq!(planned_center, target_center);
+                    assert_eq!(evict_count, 3);
+                    assert_eq!(transition.committed_center(), center);
+                    assert_eq!(visible_mesh_center, center);
+                    assert!(
+                        transition
+                            .execute_load(planned_center, position, crossing as u64, || {
+                                handles.push(load_synthetic_floor_chunk(&mut chunks, position));
+                                Ok::<(), &'static str>(())
+                            })
+                            .unwrap()
+                    );
+                    loaded_this_crossing += 1;
+                    total_loaded += 1;
+                    max_residents = max_residents.max(chunks.resident_chunk_count());
+                    max_sections = max_sections.max(chunks.section_count());
+                    max_section_bytes = max_section_bytes.max(chunks.section_bytes());
+                    assert!(chunks.resident_chunk_count() <= RESIDENT_CHUNKS);
+                    assert!(chunks.section_count() <= RESIDENT_CHUNKS);
+                    assert!(chunks.section_bytes() <= RESIDENT_CHUNKS * SECTION_BYTES);
+                }
+                StreamingStep::ReadyToCommit {
+                    center: planned_center,
+                    evict_count,
+                } => {
+                    assert_eq!(planned_center, target_center);
+                    assert_eq!(loaded_this_crossing, 3);
+                    break evict_count;
+                }
+                other => panic!("unexpected 256-crossing stream step: {other:?}"),
+            }
+        };
+
+        assert_eq!(evict_count, 3);
+        assert_eq!(chunks.resident_chunk_count(), RESIDENT_CHUNKS);
+        assert_eq!(transition.committed_center(), center);
+
+        let mut visible_top_area = 0.0_f64;
+        let mut target_chunk_count = 0;
+        for chunk_z in (target_center.z - 1)..=(target_center.z + 1) {
+            for chunk_x in (target_center.x - 1)..=(target_center.x + 1) {
+                let position = ChunkPos::new(chunk_x, chunk_z);
+                let handle = *handles
+                    .iter()
+                    .find(|&&handle| chunks.position(handle).ok() == Some(position))
+                    .expect("every target-window chunk must be resident");
+                assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Ready));
+                target_chunk_count += 1;
+
+                for local_z in 0..16 {
+                    for local_x in 0..16 {
+                        let block =
+                            BlockPos::new(chunk_x * 16 + local_x, 0, chunk_z * 16 + local_z);
+                        assert_eq!(
+                            chunks.block(block),
+                            BlockQuery::Loaded(BlockState::from_raw(1))
+                        );
+                    }
+                }
+
+                let mesh = ChunkMesh::build_in_window(
+                    &chunks,
+                    handle,
+                    0,
+                    MESH_VERTEX_BUDGET,
+                    window,
+                    target_center,
+                )
+                .unwrap();
+                for triangle in mesh.vertices().chunks_exact(3) {
+                    if triangle.iter().all(|vertex| vertex.position[1] == 1.0) {
+                        let a = triangle[0].position;
+                        let b = triangle[1].position;
+                        let c = triangle[2].position;
+                        let area = ((b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]))
+                            .abs()
+                            * 0.5;
+                        visible_top_area += f64::from(area);
+                    }
+                }
+            }
+        }
+        assert_eq!(target_chunk_count, 9);
+        let expected_top_area = (9 * FLOOR_BLOCKS_PER_CHUNK) as f64;
+        assert!(
+            (visible_top_area - expected_top_area).abs() < 0.01,
+            "crossing {crossing}: target mesh top area {visible_top_area}, expected {expected_top_area}"
+        );
+        assert!(
+            transition
+                .preflight_meshes(target_center, || {
+                    if (visible_top_area - expected_top_area).abs() < 0.01 {
+                        Ok(())
+                    } else {
+                        Err("target window mesh has a hole")
+                    }
+                })
+                .unwrap()
+        );
+
+        assert!(
+            transition
+                .execute_mesh_commit(target_center, evictions[0], crossing as u64, |stage| {
+                    match stage {
+                        MeshReplacementStage::Replace => Ok(()),
+                        MeshReplacementStage::Commit => chunks
+                            .evict_clean_many(&evictions[..evict_count])
+                            .map_err(|_| "target window eviction failed"),
+                        MeshReplacementStage::Restore => Ok(()),
+                    }
+                },)
+                .unwrap()
+        );
+        total_evicted += evict_count;
+        handles.retain(|&handle| chunks.position(handle).is_ok());
+        assert_eq!(chunks.resident_chunk_count(), 9);
+        assert_eq!(handles.len(), 9);
+        assert_eq!(transition.committed_center(), target_center);
+        assert_eq!(transition.target_center(), None);
+        center = target_center;
+        visible_mesh_center = target_center;
+    }
+
+    assert_eq!(center, ChunkPos::new(127, 7));
+    assert_eq!(transition.committed_center(), center);
+    assert_eq!(total_loaded, 9 + CROSSINGS as usize * 3);
+    assert_eq!(total_evicted, CROSSINGS as usize * 3);
+    assert_eq!(max_residents, RESIDENT_CHUNKS);
+    assert_eq!(max_sections, RESIDENT_CHUNKS);
+    assert_eq!(max_section_bytes, RESIDENT_CHUNKS * SECTION_BYTES);
+    assert_eq!(chunks.resident_chunk_count(), 9);
+    assert_eq!(chunks.section_count(), 9);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MeshKey {
     chunk: ChunkPos,
     section_y: u8,
     cutout: bool,
+}
+
+fn load_synthetic_floor_chunk(chunks: &mut ChunkStore, position: ChunkPos) -> ChunkHandle {
+    let handle = chunks.request_chunk(position).unwrap();
+    chunks.begin_chunk_load(handle).unwrap();
+    for local_z in 0..16 {
+        for local_x in 0..16 {
+            chunks
+                .load_block(
+                    handle,
+                    BlockPos::new(position.x * 16 + local_x, 0, position.z * 16 + local_z),
+                    BlockState::from_raw(1),
+                )
+                .unwrap();
+        }
+    }
+    for lifecycle in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, lifecycle).unwrap();
+    }
+    handle
 }
 
 fn generate_ready_chunk(
