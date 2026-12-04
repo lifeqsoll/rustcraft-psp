@@ -63,7 +63,7 @@ impl MeshSlot {
 }
 
 struct TextureSlot<const BYTES: usize> {
-    pixels: Align16<[u8; BYTES]>,
+    pixels: Vec<Align16<[u8; BYTES]>>,
     byte_len: usize,
     width: u16,
     height: u16,
@@ -73,16 +73,27 @@ struct TextureSlot<const BYTES: usize> {
 }
 
 impl<const BYTES: usize> TextureSlot<BYTES> {
-    fn new() -> Self {
-        Self {
-            pixels: Align16([0; BYTES]),
+    fn new() -> PlatformResult<Self> {
+        let mut pixels: Vec<Align16<[u8; BYTES]>> = Vec::new();
+        pixels
+            .try_reserve_exact(1)
+            .map_err(|_| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        // Keep the aligned texture backing store off the PSP thread stack.
+        // Initialize its bytes before setting the Vec length so the element is
+        // fully valid while leaving only its alignment padding unspecified.
+        unsafe {
+            core::ptr::write_bytes(pixels.as_mut_ptr().cast::<u8>(), 0, BYTES);
+            pixels.set_len(1);
+        }
+        Ok(Self {
+            pixels,
             byte_len: 0,
             width: 0,
             height: 0,
             stride_pixels: 0,
             format: None,
             generation: 1,
-        }
+        })
     }
 }
 
@@ -96,7 +107,7 @@ pub struct PspRenderer<
 > {
     command_list: Align16<[u32; COMMAND_LIST_WORDS]>,
     meshes: Vec<MeshSlot>,
-    textures: [TextureSlot<TEXTURE_BYTES>; TEXTURES],
+    textures: Vec<TextureSlot<TEXTURE_BYTES>>,
     framebuffer: FramebufferLayout,
     draw_offset: u32,
     display_offset: u32,
@@ -149,10 +160,18 @@ impl<
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
 
+        let mut textures = Vec::new();
+        textures
+            .try_reserve_exact(TEXTURES)
+            .map_err(|_| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        for _ in 0..TEXTURES {
+            textures.push(TextureSlot::new()?);
+        }
+
         let mut renderer = Self {
             command_list: Align16([0; COMMAND_LIST_WORDS]),
             meshes,
-            textures: core::array::from_fn(|_| TextureSlot::new()),
+            textures,
             framebuffer,
             draw_offset: framebuffer.front_color_offset(),
             display_offset: framebuffer.back_color_offset(),
@@ -168,8 +187,23 @@ impl<
     /// Accounts for renderer metadata and currently reserved heap-backed mesh vertices.
     pub fn memory_bytes(&self) -> usize {
         let metadata_bytes = self.meshes.capacity().saturating_mul(size_of::<MeshSlot>());
+        let texture_metadata_bytes = self
+            .textures
+            .capacity()
+            .saturating_mul(size_of::<TextureSlot<TEXTURE_BYTES>>());
+        let texture_bytes = self.textures.iter().fold(0usize, |total, texture| {
+            total.saturating_add(
+                texture
+                    .pixels
+                    .capacity()
+                    .saturating_mul(size_of::<Align16<[u8; TEXTURE_BYTES]>>()),
+            )
+        });
         self.meshes.iter().fold(
-            size_of::<Self>().saturating_add(metadata_bytes),
+            size_of::<Self>()
+                .saturating_add(metadata_bytes)
+                .saturating_add(texture_metadata_bytes)
+                .saturating_add(texture_bytes),
             |total, mesh| {
                 total.saturating_add(
                     mesh.vertices
@@ -272,7 +306,7 @@ impl<
             .enumerate()
             .find(|(_, slot)| slot.format.is_none())
             .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
-        slot.pixels.0[..texture.byte_len()].copy_from_slice(texture.pixels());
+        slot.pixels[0].0[..texture.byte_len()].copy_from_slice(texture.pixels());
         slot.byte_len = texture.byte_len();
         slot.width = texture.width();
         slot.height = texture.height();
@@ -284,7 +318,7 @@ impl<
         // SAFETY: The destination is owned aligned main RAM with flush_len
         // bytes initialized by the preceding copy.
         unsafe {
-            dcache_writeback_range(slot.pixels.0.as_ptr().cast(), flush_len);
+            dcache_writeback_range(slot.pixels[0].0.as_ptr().cast(), flush_len);
         }
         Ok(TextureHandle {
             index: index as u16,
@@ -424,7 +458,7 @@ impl<
         let vertex_count = slot.vertex_count;
         let texture_info = texture.map(|slot| {
             (
-                slot.pixels.0.as_ptr(),
+                slot.pixels[0].0.as_ptr(),
                 slot.width,
                 slot.height,
                 slot.stride_pixels,

@@ -2308,7 +2308,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     }
     log.startup_stage(storage, "world_ready");
     log.startup_stage(storage, "texture_upload_begin");
-    let mut texture_pixels = AlignedTexture([0; RENDERER_TEXTURE_BYTES]);
+    let mut texture_pixels = Box::<AlignedTexture>::try_new_uninit()
+        .map_err(|_| allocation_error())?;
+    // Initialize directly in the aligned heap allocation. Constructing the
+    // 128 KiB array as a value would create a large temporary on the PSP stack.
+    unsafe {
+        core::ptr::write_bytes(
+            texture_pixels.as_mut_ptr().cast::<u8>(),
+            0,
+            RENDERER_TEXTURE_BYTES,
+        );
+    }
+    let mut texture_pixels = unsafe { texture_pixels.assume_init() };
     read_original_atlas(storage, &mut texture_pixels.0)?;
     let texture = renderer.upload_texture(TextureData::new(
         TEXTURE_ATLAS_WIDTH,
