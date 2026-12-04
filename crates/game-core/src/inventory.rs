@@ -100,6 +100,53 @@ impl CreativeHotbar {
         self.slots[self.selected_slot as usize]
     }
 
+    /// Removes one item from the selected slot for a world drop.
+    pub fn drop_selected_one(&mut self) -> Option<ItemStack> {
+        let index = self.selected_slot as usize;
+        let stack = self.slots[index]?;
+        self.slots[index] = (stack.count > 1).then(|| stack.with_count(stack.count - 1));
+        Some(stack.with_count(1))
+    }
+
+    /// Removes the entire selected stack for a world drop.
+    pub fn drop_selected_stack(&mut self) -> Option<ItemStack> {
+        self.slots[self.selected_slot as usize].take()
+    }
+
+    /// Inserts as much of a collected stack as fits, merging before using empty slots.
+    /// Returns the remaining items when this bounded hotbar has no room.
+    pub fn collect_stack(&mut self, mut incoming: ItemStack) -> Option<ItemStack> {
+        for target in self.slots.iter_mut().flatten() {
+            if target.block_state != incoming.block_state
+                || target.count >= DEFAULT_CREATIVE_STACK_COUNT
+            {
+                continue;
+            }
+            let moved = incoming
+                .count
+                .min(DEFAULT_CREATIVE_STACK_COUNT - target.count);
+            target.count += moved;
+            incoming.count -= moved;
+            if incoming.count == 0 {
+                return None;
+            }
+        }
+
+        for slot in &mut self.slots {
+            if slot.is_some() {
+                continue;
+            }
+            let moved = incoming.count.min(DEFAULT_CREATIVE_STACK_COUNT);
+            *slot = Some(incoming.with_count(moved));
+            incoming.count -= moved;
+            if incoming.count == 0 {
+                return None;
+            }
+        }
+
+        Some(incoming)
+    }
+
     pub fn select(&mut self, slot: u8) -> Result<(), HotbarError> {
         if usize::from(slot) >= HOTBAR_SLOT_COUNT {
             return Err(HotbarError::InvalidSlot);

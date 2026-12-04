@@ -17,6 +17,7 @@ pub mod chunk_mesh;
 pub mod chunks;
 pub mod creative_world_menu;
 pub mod debug_world;
+pub mod dropped_items;
 pub mod inventory;
 pub mod java_compat;
 pub mod math;

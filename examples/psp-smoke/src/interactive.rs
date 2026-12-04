@@ -18,6 +18,7 @@ use rustcraft_core::{
     },
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
+    dropped_items::{DroppedItemError, DroppedItemPool, PLAYER_DROP_PICKUP_DELAY_TICKS},
     inventory::{
         CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
         CreativeInventorySelection, HOTBAR_SLOT_COUNT, ItemStack,
@@ -25,7 +26,9 @@ use rustcraft_core::{
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
     streaming::{ChunkWindow, StreamingStep, StreamingTransition},
-    texture_atlas::{TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH},
+    texture_atlas::{
+        TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH, TextureTile,
+    },
     world::{BlockPos, ChunkPos, RegionPos},
     worldgen::{
         LegacyWorldType,
@@ -57,10 +60,11 @@ const CHUNK_WINDOW_CHUNKS: usize = 9;
 const RESIDENT_CHUNKS: usize = 12;
 const SAVED_WORLD_MESHES: usize = 48;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
-const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 2;
+const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 3;
 const RENDERER_VERTICES: usize = 8192;
 const RENDERER_TEXTURE_BYTES: usize = TEXTURE_ATLAS_BYTES;
 const COLLISION_SHAPES: usize = 256;
+const DROPPED_ITEM_CAPACITY: usize = 16;
 const METRIC_INTERVAL_MICROS: u64 = 1_000_000;
 const LOG_INTERVAL_MICROS: u64 = 5_000_000;
 const GENERATED_AUTOSAVE_INTERVAL_MICROS: u64 = 60_000_000;
@@ -2235,6 +2239,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     } else {
         CreativeHotbar::default()
     };
+    let mut dropped_items = DroppedItemPool::<DROPPED_ITEM_CAPACITY>::new();
+    let mut dropped_item_vertices = Vec::new();
+    dropped_item_vertices
+        .try_reserve_exact(DROPPED_ITEM_CAPACITY * 48)
+        .map_err(|_| allocation_error())?;
+    let mut dropped_item_mesh = None;
+    let mut dropped_item_mesh_dirty = true;
+    let mut dropped_item_mesh_view: Option<(i32, BlockPos)> = None;
     let mut creative_inventory = CreativeInventory::default();
     let mut inventory_open = false;
     let mut inventory_repeat_at = 0_u64;
@@ -2509,18 +2521,64 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
         }
-        if mapped.drop_one || mapped.drop_stack {
-            log.line(
-                storage,
-                format_args!(
-                    "input_action,action={},applied=false,reason=world_item_drop_not_implemented",
-                    if mapped.drop_one {
-                        "drop_one"
-                    } else {
-                        "drop_stack"
-                    }
-                ),
+        if (mapped.drop_one || mapped.drop_stack)
+            && !inventory_open
+            && !pause_open
+            && !quick_actions_open
+        {
+            let selected = hotbar.selected_stack();
+            let player_position = player.position();
+            let direction = player.look_direction();
+            let drop_position = DVec3::new(
+                player_position.x,
+                player_position.y - 0.3,
+                player_position.z,
             );
+            let drop_velocity = DVec3::new(
+                direction.x * 0.3,
+                direction.y * 0.3 + 0.1,
+                direction.z * 0.3,
+            );
+            let drop_result = if mapped.drop_one {
+                dropped_items.drop_selected_one(
+                    &mut hotbar,
+                    drop_position,
+                    drop_velocity,
+                    PLAYER_DROP_PICKUP_DELAY_TICKS,
+                )
+            } else {
+                dropped_items.drop_selected_stack(
+                    &mut hotbar,
+                    drop_position,
+                    drop_velocity,
+                    PLAYER_DROP_PICKUP_DELAY_TICKS,
+                )
+            };
+            match drop_result {
+                Ok(true) => {
+                    let stack = selected.ok_or_else(|| invalid_error(Operation::Input))?;
+                    let count = if mapped.drop_one { 1 } else { stack.count() };
+                    dropped_item_mesh_dirty = true;
+                    update_hud = true;
+                    log.line(
+                        storage,
+                        format_args!(
+                            "item_dropped,kind={},state={},count={},x_milli={},y_milli={},z_milli={}",
+                            if mapped.drop_one { "one" } else { "stack" },
+                            stack.block_state().raw(),
+                            count,
+                            (drop_position.x * 1000.0) as i64,
+                            (drop_position.y * 1000.0) as i64,
+                            (drop_position.z * 1000.0) as i64
+                        ),
+                    );
+                }
+                Ok(false) => log.line(storage, "item_drop_rejected,reason=selected_slot_empty"),
+                Err(DroppedItemError::Capacity) => {
+                    log.line(storage, "item_drop_rejected,reason=world_entity_pool_full")
+                }
+                Err(_) => return Err(invalid_error(Operation::Input)),
+            }
         }
         let tick_progress = if pause_open || quick_actions_open || inventory_open {
             tick_clock.resync_after_suspend(now);
@@ -2736,6 +2794,36 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     }
                 }
             }
+            for item_index in 0..DROPPED_ITEM_CAPACITY {
+                let Some(bounds) = dropped_items
+                    .swept_bounds_for(item_index)
+                    .map_err(dropped_item_error)?
+                else {
+                    continue;
+                };
+                let shape_count = match ChunkBackedDebugScene::collision_shapes_in_chunk_store(
+                    &world.chunks,
+                    bounds,
+                    &mut collision_buffer,
+                ) {
+                    Ok(count) => count,
+                    Err(CollisionQueryError::Unloaded) => continue,
+                    Err(error) => return Err(collision_error(error)),
+                };
+                dropped_items
+                    .tick_slot(item_index, &collision_buffer[..shape_count])
+                    .map_err(dropped_item_error)?;
+                dropped_item_mesh_dirty = true;
+            }
+            let picked_up = dropped_items.collect_near(player.position(), &mut hotbar);
+            if picked_up > 0 {
+                dropped_item_mesh_dirty = true;
+                update_hud = true;
+                log.line(
+                    storage,
+                    format_args!("items_picked_up,tick={tick},count={picked_up}"),
+                );
+            }
         }
 
         let accounted_before_sync = heap.current_bytes();
@@ -2758,6 +2846,34 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             player_view.target,
             player_view.up,
         )?;
+        let item_mesh_view = (player.yaw_units(), player_view.render_origin);
+        if dropped_item_mesh_view != Some(item_mesh_view) {
+            dropped_item_mesh_dirty = true;
+            dropped_item_mesh_view = Some(item_mesh_view);
+        }
+        if dropped_item_mesh_dirty {
+            build_dropped_item_vertices(
+                &dropped_items,
+                player.yaw_units(),
+                player_view.render_origin,
+                &mut dropped_item_vertices,
+            )?;
+            if dropped_item_vertices.is_empty() {
+                if let Some(previous) = dropped_item_mesh.take() {
+                    renderer.release_mesh(previous)?;
+                }
+            } else {
+                let replacement = renderer.upload_mesh(MeshData::new(
+                    &dropped_item_vertices,
+                    Some(texture),
+                    RenderPass::Cutout,
+                )?)?;
+                if let Some(previous) = dropped_item_mesh.replace(replacement) {
+                    renderer.release_mesh(previous)?;
+                }
+            }
+            dropped_item_mesh_dirty = false;
+        }
         if update_hud {
             let hud = make_hud(
                 show_diagnostics,
@@ -2802,6 +2918,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 )?;
                 renderer.draw_mesh(mesh.handle, &transform)?;
             }
+        }
+        if let Some(mesh) = dropped_item_mesh {
+            renderer.draw_mesh(mesh, &Matrix4::identity())?;
         }
         if let Some(hit) = target {
             let origin = player_view.render_origin;
@@ -3431,6 +3550,99 @@ fn hud_model(view: &rustcraft_core::player::PlayerView) -> PlatformResult<Matrix
     ]))
 }
 
+fn build_dropped_item_vertices<const CAPACITY: usize>(
+    dropped_items: &DroppedItemPool<CAPACITY>,
+    yaw_units: i32,
+    render_origin: BlockPos,
+    vertices: &mut Vec<RenderVertex>,
+) -> PlatformResult<()> {
+    vertices.clear();
+    let yaw = f64::from(yaw_units) * (core::f64::consts::PI / (180.0 * 256.0));
+    let sin_yaw = libm::sin(yaw);
+    let cos_yaw = libm::cos(yaw);
+    let right = [cos_yaw, 0.0, -sin_yaw];
+    let forward = [sin_yaw, 0.0, cos_yaw];
+    let half_width = 0.125;
+    let half_height = 0.125;
+    for item in dropped_items.items().iter().flatten() {
+        let tile = creative_item_tile(item.stack().block_state().legacy_id().raw())
+            .ok_or_else(|| invalid_error(Operation::Render))?;
+        let position = item.position();
+        let center = [
+            position.x - f64::from(render_origin.x),
+            position.y - f64::from(render_origin.y),
+            position.z - f64::from(render_origin.z),
+        ];
+        if center.iter().any(|component| component.abs() > 64.0) {
+            continue;
+        }
+        for horizontal in [right, forward] {
+            let corners = [
+                [
+                    center[0] - horizontal[0] * half_width,
+                    center[1] - half_height,
+                    center[2] - horizontal[2] * half_width,
+                ],
+                [
+                    center[0] + horizontal[0] * half_width,
+                    center[1] - half_height,
+                    center[2] + horizontal[2] * half_width,
+                ],
+                [
+                    center[0] + horizontal[0] * half_width,
+                    center[1] + half_height,
+                    center[2] + horizontal[2] * half_width,
+                ],
+                [
+                    center[0] - horizontal[0] * half_width,
+                    center[1] + half_height,
+                    center[2] - horizontal[2] * half_width,
+                ],
+            ];
+            let uvs = [
+                tile.atlas_uv([0.0, 1.0]),
+                tile.atlas_uv([1.0, 1.0]),
+                tile.atlas_uv([1.0, 0.0]),
+                tile.atlas_uv([0.0, 0.0]),
+            ];
+            append_double_sided_item_quad(vertices, corners, uvs);
+        }
+    }
+    Ok(())
+}
+
+fn append_double_sided_item_quad(
+    vertices: &mut Vec<RenderVertex>,
+    corners: [[f64; 3]; 4],
+    uvs: [[f32; 2]; 4],
+) {
+    for indices in [[0, 1, 2, 0, 2, 3], [0, 2, 1, 0, 3, 2]] {
+        for index in indices {
+            let point = corners[index];
+            vertices.push(RenderVertex::new(
+                uvs[index],
+                0xffff_ffff,
+                [point[0] as f32, point[1] as f32, point[2] as f32],
+            ));
+        }
+    }
+}
+
+fn creative_item_tile(legacy_id: u16) -> Option<TextureTile> {
+    match legacy_id {
+        1 => Some(TextureTile::Stone),
+        2 => Some(TextureTile::GrassSide),
+        3 => Some(TextureTile::Dirt),
+        7 => Some(TextureTile::Bedrock),
+        12 => Some(TextureTile::Sand),
+        13 => Some(TextureTile::Gravel),
+        14 => Some(TextureTile::GoldOre),
+        15 => Some(TextureTile::IronOre),
+        16 => Some(TextureTile::CoalOre),
+        _ => None,
+    }
+}
+
 fn selection_mesh_vertices() -> PlatformResult<Vec<RenderVertex>> {
     let mut vertices = Vec::new();
     vertices
@@ -3759,6 +3971,9 @@ fn mesh_error(_error: ChunkMeshError) -> PlatformError {
     invalid_error(Operation::Render)
 }
 fn collision_error(_error: CollisionQueryError) -> PlatformError {
+    invalid_error(Operation::Input)
+}
+fn dropped_item_error(_error: DroppedItemError) -> PlatformError {
     invalid_error(Operation::Input)
 }
 fn enqueue_gameplay_button_changes<const CAPACITY: usize>(

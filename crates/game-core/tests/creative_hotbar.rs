@@ -59,6 +59,93 @@ fn creative_hotbar_retains_stack_count_when_the_selected_state_is_used() {
 }
 
 #[test]
+fn dropping_one_item_only_decrements_the_selected_hotbar_stack() {
+    let mut hotbar = CreativeHotbar::default();
+    hotbar.select(2).unwrap();
+
+    let dropped = hotbar.drop_selected_one().unwrap();
+
+    assert_eq!(dropped.block_state(), BlockState::from_raw(3));
+    assert_eq!(dropped.count(), 1);
+    assert_eq!(hotbar.slots()[2].unwrap().count(), 63);
+    assert_eq!(hotbar.slots()[1].unwrap().count(), 64);
+}
+
+#[test]
+fn dropping_the_selected_single_item_empties_the_slot_and_cannot_drop_twice() {
+    let mut slots = [None; 9];
+    slots[4] = Some(ItemStack::new(BlockState::from_raw(12), 1).unwrap());
+    let mut hotbar = CreativeHotbar::from_slots(slots, 4).unwrap();
+
+    let dropped = hotbar.drop_selected_one().unwrap();
+
+    assert_eq!(dropped.block_state(), BlockState::from_raw(12));
+    assert_eq!(dropped.count(), 1);
+    assert_eq!(hotbar.slots()[4], None);
+    assert_eq!(hotbar.drop_selected_one(), None);
+}
+
+#[test]
+fn dropping_a_stack_returns_its_count_and_empties_only_the_selected_slot() {
+    let mut slots = [None; 9];
+    slots[3] = Some(ItemStack::new(BlockState::from_raw(14), 17).unwrap());
+    slots[8] = Some(ItemStack::new(BlockState::from_raw(16), 64).unwrap());
+    let mut hotbar = CreativeHotbar::from_slots(slots, 3).unwrap();
+
+    let dropped = hotbar.drop_selected_stack().unwrap();
+
+    assert_eq!(dropped.block_state(), BlockState::from_raw(14));
+    assert_eq!(dropped.count(), 17);
+    assert_eq!(hotbar.slots()[3], None);
+    assert_eq!(hotbar.slots()[8], slots[8]);
+}
+
+#[test]
+fn dropping_from_an_empty_selected_slot_has_no_effect() {
+    let mut slots = [None; 9];
+    slots[6] = Some(ItemStack::new(BlockState::from_raw(1), 5).unwrap());
+    let mut hotbar = CreativeHotbar::from_slots(slots, 0).unwrap();
+
+    assert_eq!(hotbar.drop_selected_one(), None);
+    assert_eq!(hotbar.drop_selected_stack(), None);
+    assert_eq!(hotbar.slots(), &slots);
+}
+
+#[test]
+fn collecting_a_dropped_stack_merges_then_uses_empty_slots() {
+    let mut slots = [None; 9];
+    slots[0] = Some(ItemStack::new(BlockState::from_raw(3), 60).unwrap());
+    slots[1] = Some(ItemStack::new(BlockState::from_raw(1), 10).unwrap());
+    let mut hotbar = CreativeHotbar::from_slots(slots, 0).unwrap();
+    let dropped = ItemStack::new(BlockState::from_raw(3), 64).unwrap();
+
+    let leftover = hotbar.collect_stack(dropped);
+
+    assert_eq!(leftover, None);
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
+    assert_eq!(
+        hotbar.slots()[2].unwrap(),
+        ItemStack::new(BlockState::from_raw(3), 60).unwrap()
+    );
+    assert_eq!(hotbar.slots()[1], slots[1]);
+}
+
+#[test]
+fn collecting_into_a_full_hotbar_returns_the_uncollected_remainder() {
+    let mut slots = core::array::from_fn(|index| {
+        Some(ItemStack::new(BlockState::from_raw(index as u16 + 1), 64).unwrap())
+    });
+    slots[0] = Some(ItemStack::new(BlockState::from_raw(12), 63).unwrap());
+    let mut hotbar = CreativeHotbar::from_slots(slots, 0).unwrap();
+
+    let leftover = hotbar.collect_stack(ItemStack::new(BlockState::from_raw(12), 10).unwrap());
+
+    assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
+    assert_eq!(leftover.unwrap().block_state(), BlockState::from_raw(12));
+    assert_eq!(leftover.unwrap().count(), 9);
+}
+
+#[test]
 fn creative_hotbar_restores_saved_stack_slots_and_selection() {
     let stacks = [
         Some(ItemStack::new(BlockState::from_raw(1), 12).unwrap()),

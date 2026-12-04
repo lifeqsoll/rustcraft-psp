@@ -43,7 +43,7 @@ Minecraft 1.5.2 serves as a behavioral reference for:
 
 The engine is designed around a shared Rust simulation core, explicit memory limits, deterministic updates, and a native PSP rendering backend.
 
-The long-term vision is a self-contained, offline sandbox featuring procedural worlds, Creative and Survival modes, persistent saves, and a familiar block-building experience.
+The current product focus is a self-contained, offline Creative Sandbox that can be played on PSP-3000. The broader Minecraft 1.5.2 systems remain in `SPEC.md` as later development work.
 
 ## Project Status
 
@@ -63,15 +63,17 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 | Biome generation | Reference-tested |
 | Terrain density generation | Partial |
 | Player movement and camera | Partial |
-| Creative flight | Implemented in experimental profile |
-| Hotbar and block selection | Early implementation |
+| Seeded Creative world selector | Partial playable slice |
+| Generated-world rendering | Seed-3 view visually checked in PPSSPP |
+| Creative flight and hotbar | Partial playable slice |
+| Block placement and mining | Partial playable slice |
+| Creative item drops and pickup | Source implementation; EBOOT verification pending |
 | NBT and Anvil support | Implemented foundations |
 | Lighting algorithms | Partial |
 | Complete world persistence | In progress |
-| Full Survival gameplay | Not implemented |
 | Physical PSP-3000 validation | Pending |
 
-**Important:** PPSSPP smoke tests have been performed, but successful compilation or emulator startup does not imply complete gameplay compatibility. Visual validation of the actual generated-world renderer is still ongoing.
+**Important:** This is an experimental Creative prototype, not a complete Minecraft port. The seed-3 generated world has been visually checked in PPSSPP; streaming boundaries, save/reopen in PPSSPP, and physical PSP-3000 behavior remain unverified.
 
 ## Features
 
@@ -106,6 +108,7 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 - Block placement and mining.
 - Nine-slot hotbar.
 - Experimental Creative flight.
+- Bounded dropped block stacks with pickup handling.
 - Early block-selection interface.
 
 ### Persistence
@@ -188,9 +191,11 @@ Current experimental controller layout:
 | SQUARE (□) | Sneak |
 | TRIANGLE (△) | Jump |
 | Double TRIANGLE | Toggle Creative flight |
-| L + R | Open / close block selection |
+| L + R | Open / close Creative inventory |
+| L + R + TRIANGLE | Drop one item from the selected slot |
+| L + R + SQUARE | Drop the selected stack |
 
-Some inventory operations and controller combinations are still being implemented.
+The drop actions are implemented in the current source profile; their final packaged EBOOT and in-game behavior still require verification.
 
 ## Building
 
@@ -237,15 +242,15 @@ A recorded PPSSPP smoke-test run reported:
 | Metric | Result |
 |---|---:|
 | Loaded chunks | 9 |
-| Loaded sections | 42 |
-| Generated vertices | 109,248 |
+| Loaded sections | 44 |
+| Generated vertices | 93,096 |
 | Frame rate | ~59 FPS |
 | Simulation rate | ~19 TPS |
-| Free memory | ~39.8 MiB |
+| Free memory | ~47 MiB |
 
-These figures describe one specific emulator run, not a guaranteed performance target.
+These figures describe the seed-3 renderer check in PPSSPP 1.20.4, not a guaranteed performance target.
 
-They do not establish final rendering correctness or performance on physical PSP hardware.
+They do not establish streaming stability or performance on physical PSP hardware.
 
 ## Roadmap
 
@@ -264,24 +269,22 @@ RustCraft is being developed in incremental, independently verified stages.
 - [x] Experimental Creative flight.
 - [x] Basic hotbar and block selection.
 
-### Current Development
+### Creative Sandbox Development
 
-- [ ] Complete terrain density-to-block generation.
-- [ ] Correct full-world rendering and camera integration.
+- [ ] Expand terrain generation and block coverage.
 - [ ] Reliable dynamic chunk streaming.
 - [ ] Multiple Creative worlds and seed selection.
 - [ ] Complete world creation and persistence.
 - [ ] Full original texture coverage.
-- [ ] Complete inventory interactions.
+- [ ] Complete Creative inventory and dropped-item persistence.
 - [ ] Lighting integration across the world.
 
-### Future Goals
+### Later SPEC Milestones
 
-- [ ] Fully playable Creative mode.
-- [ ] Survival mode and progression.
 - [ ] Complete block and item interactions.
 - [ ] Entities and mobs.
 - [ ] Fluids and environmental simulation.
+- [ ] Survival systems and progression.
 - [ ] Sound and music.
 - [ ] Expanded world generation.
 - [ ] Physical PSP-3000 performance validation.
