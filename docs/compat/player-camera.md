@@ -30,8 +30,8 @@ so the view matrix remains nonsingular.
 
 ## Controls and diagnostics
 
-The owner-approved button layout is unchanged. L/R still turn left/right after
-the 80 ms chord-recognition window, and D-pad Up/Down still look up/down. The
+The owner-approved button layout is unchanged. L turns right and R turns left
+after the 80 ms chord-recognition window, and D-pad Up/Down still look up/down. The
 default controller settings now apply 2,304 angle units per simulation tick
 (9° at 20 TPS, 180°/s) horizontally and 1,536 units per tick (6° at 20 TPS,
 120°/s) vertically. These are configurable controller defaults, not Java

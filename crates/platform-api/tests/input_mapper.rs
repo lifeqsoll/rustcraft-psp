@@ -274,7 +274,7 @@ fn camera_horizontal_and_vertical_inputs_apply_together_at_fixed_tick_rates() {
     assert_eq!(before_chord_window.look_yaw_per_tick, 0);
     assert_eq!(before_chord_window.look_pitch_per_tick, -1536);
     let after_chord_window = mapper.update(sample(left, Buttons::NONE, 128, 128), 80_001);
-    assert_eq!(after_chord_window.look_yaw_per_tick, 2304);
+    assert_eq!(after_chord_window.look_yaw_per_tick, -2304);
     assert_eq!(after_chord_window.look_pitch_per_tick, -1536);
 
     let mut settings = ControllerSettings::DEFAULT;
@@ -561,9 +561,17 @@ fn trigger_presses_outside_the_window_do_not_form_a_chord() {
     assert_eq!(both.look_yaw_per_tick, 0);
     assert!(!both.inventory_toggle);
     let lone_l = mapper.update(sample(Buttons::L_TRIGGER, Buttons::NONE, 128, 128), 90_000);
-    assert_eq!(lone_l.look_yaw_per_tick, 2304);
+    assert_eq!(lone_l.look_yaw_per_tick, -2304);
     let not_chord = release(&mut mapper, 100_000);
     assert!(!not_chord.inventory_toggle);
+}
+
+#[test]
+fn right_trigger_turns_left_after_the_chord_window() {
+    let mut mapper = ControllerMapper::default();
+    press(&mut mapper, Buttons::R_TRIGGER, 0);
+    let mapped = mapper.update(sample(Buttons::R_TRIGGER, Buttons::NONE, 128, 128), 80_001);
+    assert_eq!(mapped.look_yaw_per_tick, 2304);
 }
 
 #[test]

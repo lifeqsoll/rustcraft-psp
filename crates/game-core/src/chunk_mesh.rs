@@ -14,6 +14,33 @@ use crate::world::{BlockPos, ChunkPos};
 /// Safe upper bound for 24 exposed half-cell faces per block in a 2×2×2 shape.
 pub const MAX_SECTION_MESH_VERTICES: usize = 16 * 16 * 16 * 24 * 6;
 
+/// Conservative radius for block edits that can change neighboring mesh shape.
+/// The extra cells cover stair-corner queries as well as face visibility.
+pub const MESH_EDIT_DEPENDENCY_RADIUS: i64 = 2;
+
+/// Returns whether an edited block can affect this chunk section's mesh.
+///
+/// Meshes may query blocks across chunk and section boundaries for face
+/// visibility and multi-block shapes, so the test expands each section by a
+/// small dependency radius. `i64` arithmetic keeps edge world coordinates
+/// from overflowing during the bounds check.
+pub fn section_may_depend_on_block_edit(edited: BlockPos, chunk: ChunkPos, section_y: u8) -> bool {
+    if section_y >= 16 {
+        return false;
+    }
+
+    let min_x = i64::from(chunk.x) * 16 - MESH_EDIT_DEPENDENCY_RADIUS;
+    let max_x = i64::from(chunk.x) * 16 + 15 + MESH_EDIT_DEPENDENCY_RADIUS;
+    let min_y = i64::from(section_y) * 16 - MESH_EDIT_DEPENDENCY_RADIUS;
+    let max_y = i64::from(section_y) * 16 + 15 + MESH_EDIT_DEPENDENCY_RADIUS;
+    let min_z = i64::from(chunk.z) * 16 - MESH_EDIT_DEPENDENCY_RADIUS;
+    let max_z = i64::from(chunk.z) * 16 + 15 + MESH_EDIT_DEPENDENCY_RADIUS;
+
+    (min_x..=max_x).contains(&i64::from(edited.x))
+        && (min_y..=max_y).contains(&i64::from(edited.y))
+        && (min_z..=max_z).contains(&i64::from(edited.z))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChunkMeshError {
     ChunkNotReady,

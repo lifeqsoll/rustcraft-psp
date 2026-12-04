@@ -18,7 +18,7 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Input | Action |
 |---|---|
 | Analog nub | Move forward/back and strafe; it is reserved for movement during gameplay |
-| L trigger / R trigger | Turn camera left / right; rotation begins after the short chord-recognition window |
+| L trigger / R trigger | Turn camera right / left; rotation begins after the short chord-recognition window |
 | D-pad Up / Down | Look up / down |
 | D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine populated stacks |
 | Cross (×) | Place the selected block on the targeted face (gameplay right-click) |
@@ -57,7 +57,7 @@ Short jump, attack, and use presses are retained in order until the next 20 TPS 
 
 ## Expected view and diagnostics
 
-The current view uses four adjacent saved chunks and face-specific tiles from a locally prepared 1.5.2 atlas for the supported block set. The atlas is not bundled into the EBOOT or repository. Grass tint is a fixed plains-like approximation until saved biome colors are integrated. Water/lava rendering and unsupported block families are still omitted. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts visible and Select toggles it.
+The current view uses four adjacent saved chunks and face-specific tiles from a locally prepared 1.5.2 atlas for the supported block set. The atlas is not bundled into the EBOOT or repository. Grass tint is a fixed plains-like approximation until saved biome colors are integrated. Water/lava rendering and unsupported block families are still omitted. A crosshair stays at screen center; a yellow outline marks the selected block. The diagnostics overlay starts hidden. Select opens Quick Actions, where Cross toggles the overlay; CSV diagnostics continue recording in the background.
 
 The overlay reports FPS, last frame time, measured simulation TPS, current free user RAM, largest contiguous user-memory block, tracked engine-pool usage and peak, framebuffer eDRAM usage/free space, chunk/section counts, vertices/triangles, player coordinates, YAW, PITCH, CPU clock, active input and build ID. The tracked engine-pool number is a partial lower bound: it includes the fixed renderer object and `ChunkStore` section payload, not every small `alloc` allocation. eDRAM values describe the renderer's framebuffer allocation.
 

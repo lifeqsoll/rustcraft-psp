@@ -11,7 +11,7 @@ use rustcraft_core::{
         place_chunk_block, player_interaction_tick,
     },
     blocks::{BlockState, LegacyBlockId},
-    chunk_mesh::{ChunkMesh, ChunkMeshError},
+    chunk_mesh::{ChunkMesh, ChunkMeshError, section_may_depend_on_block_edit},
     chunks::{
         BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
         GenerationOutcome,
@@ -65,7 +65,7 @@ const CHUNK_WINDOW_CHUNKS: usize = 9;
 const RESIDENT_CHUNKS: usize = 12;
 const SAVED_WORLD_MESHES: usize = 48;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
-const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9;
+const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 2;
 const RENDERER_VERTICES: usize = 8192;
 const RENDERER_TEXTURE_BYTES: usize = TEXTURE_ATLAS_BYTES;
 const HOTBAR_TEXTURE_WIDTH: u16 = 256;
@@ -263,6 +263,51 @@ struct WorldMesh {
     section_y: u8,
     vertices: usize,
     pass: RenderPass,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DirtyMeshSection {
+    chunk: ChunkHandle,
+    section_y: u8,
+}
+
+struct DirtyMeshQueue {
+    sections: [Option<DirtyMeshSection>; RESIDENT_CHUNKS * 16],
+    len: usize,
+}
+
+impl DirtyMeshQueue {
+    const fn new() -> Self {
+        Self {
+            sections: [None; RESIDENT_CHUNKS * 16],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, section: DirtyMeshSection) -> PlatformResult<()> {
+        if self.sections[..self.len].contains(&Some(section)) {
+            return Ok(());
+        }
+        if self.len == self.sections.len() {
+            return Err(allocation_error());
+        }
+        self.sections[self.len] = Some(section);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.sections[..self.len].fill(None);
+        self.len = 0;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = DirtyMeshSection> + '_ {
+        self.sections[..self.len].iter().flatten().copied()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 struct InteractiveWorld {
@@ -876,6 +921,140 @@ impl InteractiveWorld {
             texture,
             self.streaming_transition.committed_center(),
         )
+    }
+
+    fn queue_mesh_sections_for_edit(
+        &self,
+        edited: BlockPos,
+        queue: &mut DirtyMeshQueue,
+    ) -> PlatformResult<()> {
+        let center = self.streaming_transition.committed_center();
+        for &handle in &self.chunk_handles {
+            let position = self.chunks.position(handle).map_err(chunk_error)?;
+            if !self.window.contains(center, position) {
+                continue;
+            }
+            for section_y in 0..16 {
+                if section_may_depend_on_block_edit(edited, position, section_y) {
+                    queue.insert(DirtyMeshSection {
+                        chunk: handle,
+                        section_y,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_mesh_sections(
+        &mut self,
+        renderer: &mut HardwareRenderer,
+        texture: rustcraft_platform_api::TextureHandle,
+        dirty: &DirtyMeshQueue,
+    ) -> PlatformResult<()> {
+        let center = self.streaming_transition.committed_center();
+        for section in dirty.iter() {
+            if !self.chunk_handles.contains(&section.chunk) {
+                continue;
+            }
+            let position = self.chunks.position(section.chunk).map_err(chunk_error)?;
+            if !self.window.contains(center, position) {
+                continue;
+            }
+
+            let section_mesh = if self
+                .chunks
+                .section_storage_kind(section.chunk, section.section_y)
+                .map_err(chunk_error)?
+                .is_some()
+            {
+                Some(
+                    ChunkMesh::build_in_window(
+                        &self.chunks,
+                        section.chunk,
+                        section.section_y,
+                        CHUNK_MESH_VERTEX_BUDGET,
+                        self.window,
+                        center,
+                    )
+                    .map_err(mesh_error)?,
+                )
+            } else {
+                None
+            };
+
+            let old_count = self
+                .meshes
+                .iter()
+                .filter(|mesh| mesh.chunk == section.chunk && mesh.section_y == section.section_y)
+                .count();
+            let new_count = section_mesh
+                .as_ref()
+                .map(|mesh| {
+                    usize::from(!mesh.vertices().is_empty())
+                        + usize::from(!mesh.cutout_vertices().is_empty())
+                })
+                .unwrap_or(0);
+            if self.meshes.len() - old_count + new_count > SAVED_WORLD_MESHES {
+                return Err(allocation_error());
+            }
+
+            let mut replacements: [Option<WorldMesh>; 2] = core::array::from_fn(|_| None);
+            let upload_result = (|| {
+                if let Some(mesh) = section_mesh.as_ref() {
+                    for (index, source_vertices, pass) in [
+                        (0, mesh.vertices(), RenderPass::Opaque),
+                        (1, mesh.cutout_vertices(), RenderPass::Cutout),
+                    ] {
+                        if source_vertices.is_empty() {
+                            continue;
+                        }
+                        let mut vertices = Vec::new();
+                        vertices
+                            .try_reserve_exact(source_vertices.len())
+                            .map_err(|_| allocation_error())?;
+                        vertices.extend(source_vertices.iter().map(|vertex| {
+                            RenderVertex::new(
+                                vertex.texture.atlas_uv(vertex.uv),
+                                vertex.color,
+                                vertex.position,
+                            )
+                        }));
+                        let vertex_count = vertices.len();
+                        let handle =
+                            renderer.upload_mesh(MeshData::new(&vertices, Some(texture), pass)?)?;
+                        replacements[index] = Some(WorldMesh {
+                            handle,
+                            chunk: section.chunk,
+                            section_y: section.section_y,
+                            vertices: vertex_count,
+                            pass,
+                        });
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = upload_result {
+                for replacement in replacements.into_iter().flatten() {
+                    renderer.release_mesh(replacement.handle)?;
+                }
+                return Err(error);
+            }
+
+            let mut index = self.meshes.len();
+            while index > 0 {
+                index -= 1;
+                let old = &self.meshes[index];
+                if old.chunk == section.chunk && old.section_y == section.section_y {
+                    renderer.release_mesh(old.handle)?;
+                    self.meshes.remove(index);
+                }
+            }
+            for replacement in replacements.into_iter().flatten() {
+                self.meshes.push(replacement);
+            }
+        }
+        Ok(())
     }
 
     fn advance_streaming(
@@ -2308,8 +2487,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     }
     log.startup_stage(storage, "world_ready");
     log.startup_stage(storage, "texture_upload_begin");
-    let mut texture_pixels = Box::<AlignedTexture>::try_new_uninit()
-        .map_err(|_| allocation_error())?;
+    let mut texture_pixels =
+        Box::<AlignedTexture>::try_new_uninit().map_err(|_| allocation_error())?;
     // Initialize directly in the aligned heap allocation. Constructing the
     // 128 KiB array as a value would create a large temporary on the PSP stack.
     unsafe {
@@ -2426,7 +2605,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     }
     let mut collision_buffer = [Aabb::EMPTY; COLLISION_SHAPES];
     let mut target = None;
-    let mut show_diagnostics = true;
+    let mut show_diagnostics = false;
     let mut quick_actions_open = false;
     let mut pause_open = false;
     let mut hotbar = if let Some(inventory) = generated_session
@@ -2536,7 +2715,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut action_stream = ActionStream::<GAME_INPUT_QUEUE_CAPACITY>::new();
     let mut button_state = TickButtonInput::<GAME_INPUT_QUEUE_CAPACITY>::new();
     let mut previous_gameplay_buttons = [false; 4];
-    let mut world_dirty = false;
+    let mut dirty_mesh_sections = DirtyMeshQueue::new();
     let mut start_held_since = None;
     let mut exit_requested = false;
     let mut update_hud = true;
@@ -2775,6 +2954,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     }
                 }
                 StreamEvent::Committed(center) => {
+                    // The streaming transition installs meshes built from the
+                    // latest store contents, so queued edits are already represented.
+                    dirty_mesh_sections.clear();
                     update_hud = true;
                     log.line(
                         storage,
@@ -3042,7 +3224,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                             PlayerInteractionAction::Attack(hit) => {
                                 match break_chunk_block(&mut world.chunks, hit) {
                                     Ok(()) => {
-                                        world_dirty = true;
+                                        world.queue_mesh_sections_for_edit(
+                                            hit.block,
+                                            &mut dirty_mesh_sections,
+                                        )?;
                                         update_hud = true;
                                         log.line(
                                             storage,
@@ -3074,7 +3259,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                     selected.block_state(),
                                 ) {
                                     Ok(position) => {
-                                        world_dirty = true;
+                                        world.queue_mesh_sections_for_edit(
+                                            position,
+                                            &mut dirty_mesh_sections,
+                                        )?;
                                         update_hud = true;
                                         log.line(
                                             storage,
@@ -3152,9 +3340,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if heap.current_bytes() != accounted_before_sync {
             stats.observe_memory(memory_snapshot(&heap)?);
         }
-        if world_dirty {
-            world.upload_meshes(&mut renderer, texture)?;
-            world_dirty = false;
+        if !dirty_mesh_sections.is_empty() {
+            world.refresh_mesh_sections(&mut renderer, texture, &dirty_mesh_sections)?;
+            dirty_mesh_sections.clear();
         }
 
         let player_view = player.view().map_err(player_error)?;
@@ -3576,8 +3764,6 @@ fn make_hud(
         return Ok(text);
     }
     if !visible {
-        text.push(format_args!("RUSTCRAFT PSP 152"))?;
-        text.push(format_args!("SELECT QUICK START PAUSE"))?;
         return Ok(text);
     }
     text.push(format_args!("RUSTCRAFT PSP 152"))?;

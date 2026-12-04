@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use rustcraft_core::blocks::BlockState;
-use rustcraft_core::chunk_mesh::{ChunkMesh, ChunkMeshError, MAX_SECTION_MESH_VERTICES};
+use rustcraft_core::chunk_mesh::{
+    ChunkMesh, ChunkMeshError, MAX_SECTION_MESH_VERTICES, section_may_depend_on_block_edit,
+};
 use rustcraft_core::chunks::{
     ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
 };
@@ -17,6 +19,63 @@ fn store(chunks: usize, sections: usize, section_bytes: usize) -> ChunkStore {
         chunks,
     ))
     .unwrap()
+}
+
+#[test]
+fn block_edit_invalidation_covers_adjacent_chunks_and_sections() {
+    let edit = BlockPos::new(15, 15, 15);
+
+    assert!(section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(0, 0),
+        0
+    ));
+    assert!(section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(1, 0),
+        0
+    ));
+    assert!(section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(0, 1),
+        0
+    ));
+    assert!(section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(1, 1),
+        1
+    ));
+    assert!(!section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(2, 1),
+        1
+    ));
+    assert!(!section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(1, 1),
+        2
+    ));
+}
+
+#[test]
+fn block_edit_invalidation_respects_negative_chunk_coordinates() {
+    let edit = BlockPos::new(-1, 16, -1);
+
+    assert!(section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(-1, -1),
+        1
+    ));
+    assert!(section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(0, 0),
+        1
+    ));
+    assert!(!section_may_depend_on_block_edit(
+        edit,
+        ChunkPos::new(-2, -1),
+        1
+    ));
 }
 
 fn make_ready(chunks: &mut ChunkStore, handle: ChunkHandle) {

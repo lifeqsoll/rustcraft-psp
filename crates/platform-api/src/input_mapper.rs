@@ -520,7 +520,7 @@ impl ControllerMapper {
                     self.forward_gesture
                         .update(now_micros, forward, self.settings)
                 };
-                let yaw_direction = i16::from(chord.rotate_left) - i16::from(chord.rotate_right);
+                let yaw_direction = i16::from(chord.rotate_right) - i16::from(chord.rotate_left);
                 let pitch_direction = if self.settings.invert_vertical_look {
                     i16::from(held.contains(Buttons::UP)) - i16::from(held.contains(Buttons::DOWN))
                 } else {

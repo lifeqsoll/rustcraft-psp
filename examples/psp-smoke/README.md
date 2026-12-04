@@ -35,9 +35,9 @@ written after the frame is submitted. This proves the current renderer path
 uses chunk storage; the fixture is not a Minecraft world generator or a
 playable world.
 
-The default first-person diagnostic maps the analog nub to movement, L/R to
-horizontal look, D-pad Up/Down to vertical look, Cross to use/place, Circle to
-attack/mine, and Triangle to jump. The separate
+The default first-person diagnostic maps the analog nub to movement, L to turn
+right and R to turn left, D-pad Up/Down to vertical look, Cross to use/place,
+Circle to attack/mine, and Triangle to jump. The separate
 `interactive` profile adds the complete owner-approved button layout, including
 hotbar selection, pause/quick actions, trigger chords, and provisional
 double-forward sprint-request recognition; the sprint request is logged because
