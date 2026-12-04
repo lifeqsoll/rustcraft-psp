@@ -2,14 +2,17 @@ extern crate alloc;
 
 use alloc::vec;
 use alloc::vec::Vec;
-use rustcraft_core::world::{ChunkPos, RegionPos};
+use rustcraft_core::blocks::BlockState;
+use rustcraft_core::chunks::{BlockQuery, ChunkLifecycle, ChunkStore, ChunkStoreConfig};
+use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
 use rustcraft_platform_api::{
     DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage,
 };
 use rustcraft_save_anvil::{
-    CompactionError, CompressionKind, NamedTag, NbtString, RegionFile, RegionLimits,
-    RegionWriteLimits, Tag, TransactionError, commit_region_write, compact_region,
-    prepare_chunk_write, recover_region_compaction, recover_region_write,
+    CompactionError, CompressionKind, LegacyChunkNbtMetadata, LegacySectionLightArrays, NamedTag,
+    NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag, TransactionError,
+    build_legacy_chunk_nbt, commit_region_write, compact_region, export_chunk_block_arrays,
+    import_region_chunk, prepare_chunk_write, recover_region_compaction, recover_region_write,
 };
 
 const SECTOR_BYTES: usize = 4096;
@@ -402,6 +405,139 @@ fn commits_append_before_header_and_preserves_neighbor_records() {
     assert_eq!(untouched.timestamp, 200);
     assert_eq!(untouched.compressed_data, JAVA_ZLIB);
     assert!(storage.get(JOURNAL_PATH).is_none());
+}
+
+#[test]
+fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
+    const FIRST_BLOCK: BlockPos = BlockPos::new(-528, 64, -16);
+    const SECOND_BLOCK: BlockPos = BlockPos::new(-527, 64, -16);
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
+    let handle = chunks.request_chunk(TARGET).unwrap();
+    chunks.begin_chunk_load(handle).unwrap();
+    for next in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, next).unwrap();
+    }
+    chunks
+        .set_block(FIRST_BLOCK, BlockState::from_raw(0x1001))
+        .unwrap();
+    chunks
+        .set_block(SECOND_BLOCK, BlockState::from_raw(0xa12c))
+        .unwrap();
+
+    let serialize = |chunks: &ChunkStore, handle| {
+        let mut height_map = vec![0; 256];
+        height_map[0] = 65;
+        height_map[1] = 65;
+        build_legacy_chunk_nbt(
+            export_chunk_block_arrays(chunks, handle).unwrap(),
+            vec![LegacySectionLightArrays {
+                y: 4,
+                block_light: vec![0; 2048],
+                sky_light: vec![0xff; 2048],
+            }],
+            LegacyChunkNbtMetadata {
+                last_update: 100,
+                terrain_populated: true,
+                height_map,
+                biomes: vec![1; 256],
+                entities: Vec::new(),
+                tile_entities: Vec::new(),
+                pending_ticks: None,
+            },
+            NbtLimits::DEFAULT,
+        )
+    };
+    let save = |storage: &mut MemoryStorage, snapshot: &[u8], document: &NamedTag, timestamp| {
+        let plan = prepare_chunk_write(
+            snapshot,
+            RegionPos::new(-2, -1),
+            TARGET,
+            document,
+            timestamp,
+            RegionWriteLimits::DEFAULT,
+        )
+        .unwrap();
+        commit_region_write(
+            storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            snapshot,
+            &plan,
+            RegionLimits::DEFAULT,
+        )
+        .unwrap();
+    };
+
+    let initial_document = serialize(&chunks, handle).unwrap();
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
+        .unwrap();
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::Saving)
+        .unwrap();
+    let original_copy = initial_region();
+    let mut copied_world = MemoryStorage::with_region(original_copy.clone());
+    save(&mut copied_world, &original_copy, &initial_document, 777);
+    chunks.mark_saved_after_commit(handle).unwrap();
+    let first_saved_region = copied_world.get(REGION_PATH).unwrap().to_vec();
+    assert_eq!(original_copy, initial_region());
+    assert!(copied_world.get(JOURNAL_PATH).is_none());
+
+    let mut restored = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
+    let first_import = import_region_chunk(&first_saved_region, TARGET, &mut restored).unwrap();
+    assert_eq!(
+        restored
+            .resident_block(first_import.handle, FIRST_BLOCK)
+            .unwrap(),
+        BlockQuery::Loaded(BlockState::from_raw(0x1001))
+    );
+    assert_eq!(
+        restored
+            .resident_block(first_import.handle, SECOND_BLOCK)
+            .unwrap(),
+        BlockQuery::Loaded(BlockState::from_raw(0xa12c))
+    );
+
+    chunks
+        .set_block(SECOND_BLOCK, BlockState::from_raw(0x2002))
+        .unwrap();
+    let edited_document = serialize(&chunks, handle).unwrap();
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
+        .unwrap();
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::Saving)
+        .unwrap();
+    save(
+        &mut copied_world,
+        &first_saved_region,
+        &edited_document,
+        778,
+    );
+    chunks.mark_saved_after_commit(handle).unwrap();
+    let edited_region = copied_world.get(REGION_PATH).unwrap().to_vec();
+
+    let mut reloaded = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
+    let edited_import = import_region_chunk(&edited_region, TARGET, &mut reloaded).unwrap();
+    assert_eq!(
+        reloaded
+            .resident_block(edited_import.handle, FIRST_BLOCK)
+            .unwrap(),
+        BlockQuery::Loaded(BlockState::from_raw(0x1001))
+    );
+    assert_eq!(
+        reloaded
+            .resident_block(edited_import.handle, SECOND_BLOCK)
+            .unwrap(),
+        BlockQuery::Loaded(BlockState::from_raw(0x2002))
+    );
+    assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Ready));
 }
 
 #[test]
