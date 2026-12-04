@@ -9,9 +9,11 @@ use rustcraft_platform_api::{
 };
 
 use crate::{
-    CompressionError, CompressionKind, CompressionLimits, LegacyWorldData, NamedTag, NbtError,
-    NbtLimits, Tag, WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
-    decode, decompress, legacy_session_lock_bytes,
+    CompressionError, CompressionKind, CompressionLimits, LegacyPlayerMotionError,
+    LegacyPlayerMotionState, LegacyWorldData, NamedTag, NbtError, NbtLimits, Tag,
+    WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
+    build_legacy_player_state_dat, decode, decompress, legacy_session_lock_bytes,
+    parse_legacy_player_motion_state,
 };
 
 const LEVEL_DAT: &str = "level.dat";
@@ -53,6 +55,7 @@ pub enum WorldDirectoryError {
     AllocationFailed,
     Storage(PlatformError),
     MetadataBuild(WorldMetadataBuildError),
+    PlayerMotion(LegacyPlayerMotionError),
     PrimaryAndBackupInvalid {
         primary: WorldFileReadError,
         backup: WorldFileReadError,
@@ -276,6 +279,42 @@ impl LegacyWorldPaths {
                 backup,
             }),
         }
+    }
+
+    /// Load the validated motion fields from `players/<name>.dat`, recovering
+    /// from its `_old` backup. Returns `None` only when both files are absent.
+    pub fn load_player_motion_state<S: Storage>(
+        &self,
+        storage: &mut S,
+        player_name: &str,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<Option<LegacyPlayerMotionState>, WorldDirectoryError> {
+        let (primary, _, backup) = self.player_paths(player_name)?;
+        if !path_exists(storage, &primary)? && !path_exists(storage, &backup)? {
+            return Ok(None);
+        }
+        let document =
+            self.load_player_data(storage, player_name, nbt_limits, compression_limits)?;
+        parse_legacy_player_motion_state(&document)
+            .map(Some)
+            .map_err(WorldDirectoryError::PlayerMotion)
+    }
+
+    /// Stage a bounded `players/<name>.dat` record containing the movement and
+    /// camera fields modeled by the generated-world profile.
+    pub fn save_player_motion_state<S: Storage>(
+        &self,
+        storage: &mut S,
+        player_name: &str,
+        state: LegacyPlayerMotionState,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<(), WorldDirectoryError> {
+        let (path, temp, backup) = self.player_paths(player_name)?;
+        let bytes = build_legacy_player_state_dat(state, nbt_limits, compression_limits)
+            .map_err(WorldDirectoryError::PlayerMotion)?;
+        replace_with_backup(storage, &temp, &path, &backup, &bytes)
     }
 
     /// Return the vanilla player file, temporary and RustCraft backup paths.

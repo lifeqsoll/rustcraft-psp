@@ -738,9 +738,9 @@ fn player_input_from_state(state: InputState) -> PlayerInput {
 fn player_error(error: PlayerError) -> PlatformError {
     let kind = match error {
         PlayerError::PositionOverflow | PlayerError::TickIndexExhausted => ErrorKind::Overflow,
-        PlayerError::NonFinitePosition | PlayerError::RenderOriginOutOfRange => {
-            ErrorKind::InvalidValue
-        }
+        PlayerError::NonFinitePosition
+        | PlayerError::InvalidViewAngles
+        | PlayerError::RenderOriginOutOfRange => ErrorKind::InvalidValue,
     };
     PlatformError::new(Operation::Input, kind, 0)
 }

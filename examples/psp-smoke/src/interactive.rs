@@ -40,8 +40,8 @@ use rustcraft_platform_psp::{
     PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
 };
 use rustcraft_save_anvil::{
-    ChunkImportError, CompressionLimits, LegacyWorldData, LegacyWorldPaths, NbtLimits, NbtString,
-    RegionLimits, WorldDirectoryError, import_region_chunk,
+    ChunkImportError, CompressionLimits, LegacyPlayerMotionState, LegacyWorldData,
+    LegacyWorldPaths, NbtLimits, NbtString, RegionLimits, WorldDirectoryError, import_region_chunk,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 1;
@@ -65,6 +65,7 @@ const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
 const RUNTIME_WORLD_SEED: i64 = 3;
+const RUNTIME_PLAYER_NAME: &str = "RustCraft";
 
 type HardwareRenderer = PspRenderer<RENDERER_MESHES, RENDERER_VERTICES, 1, RENDERER_TEXTURE_BYTES>;
 
@@ -98,6 +99,7 @@ struct GeneratedWorldSession {
     paths: LegacyWorldPaths,
     seed: i64,
     created: bool,
+    player: Option<LegacyPlayerMotionState>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -828,6 +830,22 @@ fn generated_world_data(
     })
 }
 
+fn legacy_player_motion_state(player: &PlayerController) -> LegacyPlayerMotionState {
+    let position = player.position();
+    let motion = player.velocity();
+    LegacyPlayerMotionState {
+        position: [position.x, position.y, position.z],
+        motion: [motion.x, motion.y, motion.z],
+        rotation: [
+            player.yaw_units() as f32 / 256.0,
+            player.pitch_units() as f32 / 256.0,
+        ],
+        on_ground: player.on_ground(),
+        // The current Creative controller does not accumulate fall distance.
+        fall_distance: 0.0,
+    }
+}
+
 fn save_generated_world_metadata(
     storage: &mut PspStorage,
     session: &GeneratedWorldSession,
@@ -1102,6 +1120,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         paths
             .write_session_lock(storage, now_millis)
             .map_err(|error| world_directory_error(error, Operation::Write))?;
+        let player = paths
+            .load_player_motion_state(
+                storage,
+                RUNTIME_PLAYER_NAME,
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .map_err(|error| world_directory_error(error, Operation::Read))?;
         log.line(
             storage,
             format_args!(
@@ -1113,6 +1139,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             paths,
             seed: opened.seed,
             created: opened.created,
+            player,
         })
     } else {
         None
@@ -1170,8 +1197,23 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         .map_err(tick_clock_error)?;
     let mut input = InputTracker::new(PspInput::initialize()?);
     let mut lifecycle = PspLifecycle::register()?;
-    let mut player =
-        PlayerController::new_with_vertical_state(spawn, 0.0, true).map_err(player_error)?;
+    let mut player = if let Some(saved) = generated_session
+        .as_ref()
+        .and_then(|session| session.player)
+    {
+        let mut restored = PlayerController::new_with_state(
+            DVec3::new(saved.position[0], saved.position[1], saved.position[2]),
+            DVec3::new(saved.motion[0], saved.motion[1], saved.motion[2]),
+            saved.on_ground,
+        )
+        .map_err(player_error)?;
+        restored
+            .set_view_angles_degrees(saved.rotation[0], saved.rotation[1])
+            .map_err(player_error)?;
+        restored
+    } else {
+        PlayerController::new_with_vertical_state(spawn, 0.0, true).map_err(player_error)?
+    };
     if cfg!(feature = "generated-world") {
         player.set_flight_allowed(true);
     }
@@ -1835,6 +1877,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let snapshot = player.snapshot().map_err(player_error)?;
     if let Some(session) = generated_session.as_ref() {
         let now_millis = wall_clock_unix_millis()?;
+        session
+            .paths
+            .save_player_motion_state(
+                storage,
+                RUNTIME_PLAYER_NAME,
+                legacy_player_motion_state(&player),
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .map_err(|error| world_directory_error(error, Operation::Write))?;
         save_generated_world_metadata(storage, session, spawn, now_millis)?;
         log.line(
             storage,

@@ -13,9 +13,9 @@ use rustcraft_platform_api::{
     DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage, write_all,
 };
 use rustcraft_save_anvil::{
-    CompressionKind, CompressionLimits, LegacyGeneratedChunkData, LegacyWorldPaths, NamedTag,
-    NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
-    build_legacy_generated_chunk_nbt, commit_region_write, compress, encode,
+    CompressionKind, CompressionLimits, LegacyGeneratedChunkData, LegacyPlayerMotionState,
+    LegacyWorldPaths, NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
+    Tag, build_legacy_generated_chunk_nbt, commit_region_write, compress, encode,
     export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
     prepare_chunk_write, read_region_snapshot_recovering,
 };
@@ -533,6 +533,84 @@ fn existing_world_with_unreadable_seed_is_not_replaced_by_defaults() {
         paths
             .load_world_seed(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
             .is_err()
+    );
+}
+
+#[test]
+fn player_motion_state_uses_the_player_backup_and_defaults_when_absent() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("WORLD").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    assert_eq!(
+        paths
+            .load_player_motion_state(
+                &mut storage,
+                "RustCraft",
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .unwrap(),
+        None
+    );
+
+    let original = LegacyPlayerMotionState {
+        position: [4.5, 70.0, -3.5],
+        motion: [0.01, -0.08, 0.02],
+        rotation: [92.25, -17.5],
+        on_ground: false,
+        fall_distance: 1.25,
+    };
+    paths
+        .save_player_motion_state(
+            &mut storage,
+            "RustCraft",
+            original,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    let newer = LegacyPlayerMotionState {
+        position: [-15.5, 80.0, 20.5],
+        ..original
+    };
+    paths
+        .save_player_motion_state(
+            &mut storage,
+            "RustCraft",
+            newer,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+
+    let (primary, _, _) = paths.player_paths("RustCraft").unwrap();
+    let file = storage
+        .open(
+            &primary,
+            OpenOptions {
+                read: false,
+                write: true,
+                create: false,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    write_all(&mut storage, file, b"broken player data").unwrap();
+    storage.flush(file).unwrap();
+    storage.close(file).unwrap();
+
+    assert_eq!(
+        paths
+            .load_player_motion_state(
+                &mut storage,
+                "RustCraft",
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .unwrap(),
+        Some(original)
     );
 }
 

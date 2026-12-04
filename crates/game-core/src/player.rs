@@ -118,6 +118,7 @@ pub fn player_strafe_input(analog_x: u8, left: bool, right: bool) -> i8 {
 pub enum PlayerError {
     NonFinitePosition,
     PositionOverflow,
+    InvalidViewAngles,
     TickIndexExhausted,
     RenderOriginOutOfRange,
 }
@@ -375,6 +376,28 @@ impl PlayerController {
 
     pub const fn pitch_units(&self) -> i32 {
         self.pitch_units
+    }
+
+    /// Restore vanilla `Rotation` values expressed in degrees.
+    ///
+    /// Yaw wraps to one full turn and pitch is clamped to the supported
+    /// vertical look range. The player state is unchanged when either angle
+    /// is non-finite.
+    pub fn set_view_angles_degrees(&mut self, yaw: f32, pitch: f32) -> Result<(), PlayerError> {
+        if !yaw.is_finite() || !pitch.is_finite() {
+            return Err(PlayerError::InvalidViewAngles);
+        }
+        let mut yaw_degrees = libm::fmod(f64::from(yaw), 360.0);
+        if yaw_degrees < 0.0 {
+            yaw_degrees += 360.0;
+        }
+        let yaw_units = (libm::round(yaw_degrees * f64::from(ANGLE_UNITS_PER_DEGREE)) as i64)
+            .rem_euclid(FULL_TURN_UNITS) as i32;
+        let pitch_degrees = f64::from(pitch).clamp(-90.0, 90.0);
+        let pitch_units = libm::round(pitch_degrees * f64::from(ANGLE_UNITS_PER_DEGREE)) as i32;
+        self.yaw_units = yaw_units;
+        self.pitch_units = pitch_units;
+        Ok(())
     }
 
     pub const fn tick_index(&self) -> u64 {

@@ -19,6 +19,7 @@ mod compression;
 mod generated_chunk;
 mod height_map;
 mod legacy_152_light_properties;
+mod player_state;
 mod region;
 mod sky_light;
 mod transaction;
@@ -51,6 +52,10 @@ pub use height_map::{
 };
 pub use legacy_152_light_properties::{
     LEGACY_152_BLOCK_ID_COUNT, Legacy152BlockLightProperties, legacy_152_block_light_properties,
+};
+pub use player_state::{
+    LegacyPlayerMotionError, LegacyPlayerMotionState, build_legacy_player_state_dat,
+    parse_legacy_player_motion_state,
 };
 pub use region::{
     RegionChunk, RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits,
