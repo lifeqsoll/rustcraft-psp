@@ -285,6 +285,57 @@ fn chunk_edits_reject_stale_hits_and_invalidate_the_mesh() {
 }
 
 #[test]
+fn creative_block_edits_cross_chunk_boundary_and_rebuild_both_meshes() {
+    let (mut chunks, left) = ready_oracle_world(&[[15, 33, 0]]);
+    let right = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    let left_before = ChunkMesh::build(&chunks, left, 2, 4096).unwrap();
+    let right_before = ChunkMesh::build(&chunks, right, 2, 4096).unwrap();
+    assert_eq!(left_before.vertices().len(), 36);
+    assert!(right_before.vertices().is_empty());
+
+    let look_from_right =
+        Ray::new(DVec3::new(17.5, 33.5, 0.5), DVec3::new(-1.0, 0.0, 0.0)).unwrap();
+    let hit = ray_trace_chunk_blocks(&chunks, look_from_right, 4.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.block, BlockPos::new(15, 33, 0));
+    assert_eq!(hit.face, RayFace::East);
+    assert_eq!(
+        place_chunk_block(&mut chunks, hit, STONE),
+        Ok(BlockPos::new(16, 33, 0))
+    );
+    assert_eq!(
+        chunks.block(BlockPos::new(16, 33, 0)),
+        rustcraft_core::chunks::BlockQuery::Loaded(STONE)
+    );
+    assert!(left_before.is_stale(&chunks));
+    assert!(right_before.is_stale(&chunks));
+
+    let left_after_place = ChunkMesh::build(&chunks, left, 2, 4096).unwrap();
+    let right_after_place = ChunkMesh::build(&chunks, right, 2, 4096).unwrap();
+    assert_eq!(left_after_place.vertices().len(), 30);
+    assert_eq!(right_after_place.vertices().len(), 30);
+
+    let break_ray = Ray::new(DVec3::new(17.5, 33.5, 0.5), DVec3::new(-1.0, 0.0, 0.0)).unwrap();
+    let placed_hit = ray_trace_chunk_blocks(&chunks, break_ray, 4.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(placed_hit.block, BlockPos::new(16, 33, 0));
+    assert_eq!(break_chunk_block(&mut chunks, placed_hit), Ok(()));
+    assert_eq!(
+        chunks.block(BlockPos::new(16, 33, 0)),
+        rustcraft_core::chunks::BlockQuery::Loaded(SYNTHETIC_AIR)
+    );
+    assert!(left_after_place.is_stale(&chunks));
+    assert!(right_after_place.is_stale(&chunks));
+
+    let left_after_break = ChunkMesh::build(&chunks, left, 2, 4096).unwrap();
+    let right_after_break = ChunkMesh::build(&chunks, right, 2, 4096).unwrap();
+    assert_eq!(left_after_break.vertices().len(), 36);
+    assert!(right_after_break.vertices().is_empty());
+}
+
+#[test]
 fn creative_placement_preserves_the_selected_block_state() {
     let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
     let ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
