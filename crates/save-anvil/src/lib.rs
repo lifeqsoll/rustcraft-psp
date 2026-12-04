@@ -22,6 +22,7 @@ mod legacy_152_light_properties;
 mod region;
 mod sky_light;
 mod transaction;
+mod world_metadata;
 
 pub use block_light::{LegacyBlockLightError, rebuild_legacy_block_light};
 pub use chunk_export::{
@@ -60,6 +61,10 @@ pub use sky_light::{
 };
 pub use transaction::{
     TransactionError, commit_region_write, read_region_snapshot_recovering, recover_region_write,
+};
+pub use world_metadata::{
+    LegacyWorldData, WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
+    legacy_session_lock_bytes,
 };
 
 use alloc::vec::Vec;
