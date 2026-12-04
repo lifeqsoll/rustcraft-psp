@@ -126,6 +126,7 @@ pub enum ChunkError {
     ChunkCapacityFull,
     ChunkCoordinateOutOfRange,
     ChunkNotResident,
+    DuplicateChunkPosition,
     SectionCapacityFull,
     SectionBudgetExceeded,
     GenerationQueueFull,
@@ -648,8 +649,23 @@ impl ChunkStore {
         Ok(self.chunk(handle)?.dirty)
     }
 
-    /// Evicts a clean, unpinned chunk and returns its storage quotas.
-    pub fn evict_clean(&mut self, handle: ChunkHandle) -> Result<(), ChunkError> {
+    fn handle_at_position(&self, position: ChunkPos) -> Result<ChunkHandle, ChunkError> {
+        let slot = self
+            .chunks
+            .iter()
+            .position(|slot| {
+                slot.chunk
+                    .as_ref()
+                    .is_some_and(|chunk| chunk.position == position)
+            })
+            .ok_or(ChunkError::ChunkNotResident)?;
+        Ok(ChunkHandle {
+            slot,
+            generation: self.chunks[slot].generation,
+        })
+    }
+
+    fn validate_clean_eviction(&self, handle: ChunkHandle) -> Result<(), ChunkError> {
         let chunk = self.chunk(handle)?;
         if chunk.pin_count != 0 {
             return Err(ChunkError::ChunkPinned);
@@ -665,6 +681,20 @@ impl ChunkStore {
         {
             return Err(ChunkError::InvalidTransition);
         }
+        self.chunks[handle.slot]
+            .generation
+            .checked_add(1)
+            .ok_or(ChunkError::HandleGenerationExhausted)?;
+        for section_handle in chunk.sections.into_iter().flatten() {
+            self.sections.can_free(section_handle)?;
+        }
+        Ok(())
+    }
+
+    /// Evicts a clean, unpinned chunk and returns its storage quotas.
+    pub fn evict_clean(&mut self, handle: ChunkHandle) -> Result<(), ChunkError> {
+        self.validate_clean_eviction(handle)?;
+        let chunk = self.chunk(handle)?;
 
         let section_handles = chunk.sections;
         let next_generation = self.chunks[handle.slot]
@@ -672,15 +702,33 @@ impl ChunkStore {
             .checked_add(1)
             .ok_or(ChunkError::HandleGenerationExhausted)?;
         for section_handle in section_handles.into_iter().flatten() {
-            self.sections.can_free(section_handle)?;
-        }
-        for section_handle in section_handles.into_iter().flatten() {
             self.sections.free(section_handle)?;
         }
         let slot = &mut self.chunks[handle.slot];
         slot.chunk = None;
         slot.generation = next_generation;
         self.resident_chunks -= 1;
+        Ok(())
+    }
+
+    /// Evicts all chunks at `positions`, validating the complete batch first.
+    ///
+    /// Positions must be unique, and every chunk must be clean, unpinned,
+    /// outside active generation/save work, and backed by releasable sections.
+    /// This lets the stream renderer retain its old window if a replacement
+    /// upload or the eviction preflight fails.
+    pub fn evict_clean_many(&mut self, positions: &[ChunkPos]) -> Result<(), ChunkError> {
+        for (index, &position) in positions.iter().enumerate() {
+            if positions[..index].contains(&position) {
+                return Err(ChunkError::DuplicateChunkPosition);
+            }
+            let handle = self.handle_at_position(position)?;
+            self.validate_clean_eviction(handle)?;
+        }
+        for &position in positions {
+            let handle = self.handle_at_position(position)?;
+            self.evict_clean(handle)?;
+        }
         Ok(())
     }
 

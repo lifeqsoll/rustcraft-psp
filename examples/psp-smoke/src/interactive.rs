@@ -25,7 +25,10 @@ use rustcraft_core::{
     },
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
-    streaming::{ChunkWindow, StreamingStep, StreamingTransition},
+    streaming::{
+        ChunkWindow, MeshReplacementError, MeshReplacementStage, StreamingStep,
+        StreamingTransition,
+    },
     texture_atlas::{
         TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH, TextureTile,
     },
@@ -270,6 +273,16 @@ enum StreamFailure {
     Generation(TerrainGenerationError),
     ProtectedChunk(ChunkError),
     ChunkSave(PlatformError),
+    MeshUpload(PlatformError),
+    MeshRollback {
+        upload: PlatformError,
+        restore: PlatformError,
+    },
+    ChunkEviction(PlatformError),
+    EvictionRollback {
+        eviction: PlatformError,
+        restore: PlatformError,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -830,76 +843,16 @@ impl InteractiveWorld {
         renderer: &mut HardwareRenderer,
         texture: rustcraft_platform_api::TextureHandle,
     ) -> PlatformResult<()> {
-        for mesh in &self.meshes {
-            renderer.release_mesh(mesh.handle)?;
-        }
-        self.meshes.clear();
-
-        self.upload_window_meshes(
+        clear_world_meshes(&mut self.meshes, renderer)?;
+        upload_window_meshes_from_store(
+            &self.chunks,
+            &self.chunk_handles,
+            self.window,
+            &mut self.meshes,
             renderer,
             texture,
             self.streaming_transition.committed_center(),
         )
-    }
-
-    fn upload_window_meshes(
-        &mut self,
-        renderer: &mut HardwareRenderer,
-        texture: rustcraft_platform_api::TextureHandle,
-        center: ChunkPos,
-    ) -> PlatformResult<()> {
-        for &chunk in &self.chunk_handles {
-            let position = self.chunks.position(chunk).map_err(chunk_error)?;
-            if !self.window.contains(center, position) {
-                continue;
-            }
-            for section_y in 0..16 {
-                if self
-                    .chunks
-                    .section_storage_kind(chunk, section_y)
-                    .map_err(chunk_error)?
-                    .is_none()
-                {
-                    continue;
-                }
-                let mesh =
-                    ChunkMesh::build(&self.chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
-                        .map_err(mesh_error)?;
-                for (source_vertices, pass) in [
-                    (mesh.vertices(), RenderPass::Opaque),
-                    (mesh.cutout_vertices(), RenderPass::Cutout),
-                ] {
-                    if source_vertices.is_empty() {
-                        continue;
-                    }
-                    if self.meshes.len() == SAVED_WORLD_MESHES {
-                        return Err(allocation_error());
-                    }
-                    let mut vertices = Vec::new();
-                    vertices
-                        .try_reserve_exact(source_vertices.len())
-                        .map_err(|_| allocation_error())?;
-                    vertices.extend(source_vertices.iter().map(|vertex| {
-                        RenderVertex::new(
-                            vertex.texture.atlas_uv(vertex.uv),
-                            vertex.color,
-                            vertex.position,
-                        )
-                    }));
-                    let vertex_count = vertices.len();
-                    let data = MeshData::new(&vertices, Some(texture), pass)?;
-                    let handle = renderer.upload_mesh(data)?;
-                    self.meshes.push(WorldMesh {
-                        handle,
-                        chunk,
-                        section_y,
-                        vertices: vertex_count,
-                        pass,
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 
     fn advance_streaming(
@@ -1078,26 +1031,104 @@ impl InteractiveWorld {
             Ok(false) => return Err(invalid_error(Operation::Memory)),
             Err(error) => return Err(error),
         }
-        self.clear_meshes(renderer)?;
-        for handle in outgoing_handles[..evict_count]
-            .iter()
-            .flatten()
+        let old_center = self.streaming_transition.committed_center();
+        let blocked_position = evictions[..evict_count]
+            .first()
             .copied()
-        {
-            self.chunks.evict_clean(handle).map_err(chunk_error)?;
-        }
-        let evictions = &evictions[..evict_count];
-        self.chunk_handles.retain(|&handle| {
-            self.chunks
-                .position(handle)
-                .is_ok_and(|position| !evictions.contains(&position))
-        });
-        if let Err(error) = self.upload_window_meshes(renderer, texture, center) {
-            self.clear_meshes(renderer)?;
-            return Err(error);
-        }
-        if !self.streaming_transition.commit(center) {
-            return Err(invalid_error(Operation::Memory));
+            .unwrap_or(old_center);
+        let replacement = {
+            let transition = &mut self.streaming_transition;
+            let chunks = &mut self.chunks;
+            let chunk_handles = &self.chunk_handles;
+            let meshes = &mut self.meshes;
+            let renderer = &mut *renderer;
+            let window = self.window;
+            transition.execute_mesh_commit(center, blocked_position, current_tick, |stage| {
+                match stage {
+                    MeshReplacementStage::Replace => {
+                        clear_world_meshes(meshes, renderer)?;
+                        upload_window_meshes_from_store(
+                            chunks,
+                            chunk_handles,
+                            window,
+                            meshes,
+                            renderer,
+                            texture,
+                            center,
+                        )
+                    }
+                    MeshReplacementStage::Commit => chunks
+                        .evict_clean_many(&evictions[..evict_count])
+                        .map_err(chunk_error),
+                    MeshReplacementStage::Restore => {
+                        clear_world_meshes(meshes, renderer)?;
+                        upload_window_meshes_from_store(
+                            chunks,
+                            chunk_handles,
+                            window,
+                            meshes,
+                            renderer,
+                            texture,
+                            old_center,
+                        )
+                    }
+                }
+            })
+        };
+        match replacement {
+            Ok(true) => {
+                let evicted_positions = &evictions[..evict_count];
+                self.chunk_handles.retain(|&handle| {
+                    self.chunks
+                        .position(handle)
+                        .is_ok_and(|position| !evicted_positions.contains(&position))
+                });
+            }
+            Ok(false) => return Err(invalid_error(Operation::Memory)),
+            Err(MeshReplacementError::Replace(upload)) => {
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: Some(StreamEvent::Failed(
+                        blocked_position,
+                        StreamFailure::MeshUpload(upload),
+                    )),
+                });
+            }
+            Err(MeshReplacementError::ReplaceAndRestore { replace, restore }) => {
+                clear_world_meshes(&mut self.meshes, renderer)?;
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: Some(StreamEvent::Failed(
+                        blocked_position,
+                        StreamFailure::MeshRollback {
+                            upload: replace,
+                            restore,
+                        },
+                    )),
+                });
+            }
+            Err(MeshReplacementError::Commit(eviction)) => {
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: Some(StreamEvent::Failed(
+                        blocked_position,
+                        StreamFailure::ChunkEviction(eviction),
+                    )),
+                });
+            }
+            Err(MeshReplacementError::CommitAndRestore { commit, restore }) => {
+                clear_world_meshes(&mut self.meshes, renderer)?;
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: Some(StreamEvent::Failed(
+                        blocked_position,
+                        StreamFailure::EvictionRollback {
+                            eviction: commit,
+                            restore,
+                        },
+                    )),
+                });
+            }
         }
         Ok(StreamProgress {
             transitioning: false,
@@ -1123,16 +1154,84 @@ impl InteractiveWorld {
     }
 
     fn clear_meshes(&mut self, renderer: &mut HardwareRenderer) -> PlatformResult<()> {
-        for mesh in &self.meshes {
-            renderer.release_mesh(mesh.handle)?;
-        }
-        self.meshes.clear();
-        Ok(())
+        clear_world_meshes(&mut self.meshes, renderer)
     }
 
     fn vertex_count(&self) -> usize {
         self.meshes.iter().map(|mesh| mesh.vertices).sum()
     }
+}
+
+fn clear_world_meshes(
+    meshes: &mut Vec<WorldMesh>,
+    renderer: &mut HardwareRenderer,
+) -> PlatformResult<()> {
+    for mesh in meshes.iter() {
+        renderer.release_mesh(mesh.handle)?;
+    }
+    meshes.clear();
+    Ok(())
+}
+
+fn upload_window_meshes_from_store(
+    chunks: &ChunkStore,
+    chunk_handles: &[ChunkHandle],
+    window: ChunkWindow,
+    meshes: &mut Vec<WorldMesh>,
+    renderer: &mut HardwareRenderer,
+    texture: rustcraft_platform_api::TextureHandle,
+    center: ChunkPos,
+) -> PlatformResult<()> {
+    for &chunk in chunk_handles {
+        let position = chunks.position(chunk).map_err(chunk_error)?;
+        if !window.contains(center, position) {
+            continue;
+        }
+        for section_y in 0..16 {
+            if chunks
+                .section_storage_kind(chunk, section_y)
+                .map_err(chunk_error)?
+                .is_none()
+            {
+                continue;
+            }
+            let mesh = ChunkMesh::build(chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
+                .map_err(mesh_error)?;
+            for (source_vertices, pass) in [
+                (mesh.vertices(), RenderPass::Opaque),
+                (mesh.cutout_vertices(), RenderPass::Cutout),
+            ] {
+                if source_vertices.is_empty() {
+                    continue;
+                }
+                if meshes.len() == SAVED_WORLD_MESHES {
+                    return Err(allocation_error());
+                }
+                let mut vertices = Vec::new();
+                vertices
+                    .try_reserve_exact(source_vertices.len())
+                    .map_err(|_| allocation_error())?;
+                vertices.extend(source_vertices.iter().map(|vertex| {
+                    RenderVertex::new(
+                        vertex.texture.atlas_uv(vertex.uv),
+                        vertex.color,
+                        vertex.position,
+                    )
+                }));
+                let vertex_count = vertices.len();
+                let data = MeshData::new(&vertices, Some(texture), pass)?;
+                let handle = renderer.upload_mesh(data)?;
+                meshes.push(WorldMesh {
+                    handle,
+                    chunk,
+                    section_y,
+                    vertices: vertex_count,
+                    pass,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_region_file(

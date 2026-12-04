@@ -230,6 +230,61 @@ fn dirty_chunk_eviction_requires_a_save_commit_and_failed_saves_keep_dirty_state
 }
 
 #[test]
+fn batch_eviction_checks_every_chunk_before_removing_any() {
+    let mut chunks = store(2, 2, 16_384, 2);
+    let first_position = ChunkPos::new(0, 0);
+    let second_position = ChunkPos::new(1, 0);
+    let first = ready_chunk(&mut chunks, first_position);
+    let second = ready_chunk(&mut chunks, second_position);
+    assert_eq!(
+        chunks.evict_clean_many(&[first_position, first_position]),
+        Err(ChunkError::DuplicateChunkPosition)
+    );
+    assert_eq!(chunks.position(first), Ok(first_position));
+    chunks.mark_dirty(second).unwrap();
+
+    assert_eq!(
+        chunks.evict_clean_many(&[first_position, second_position]),
+        Err(ChunkError::DirtyChunk)
+    );
+    assert_eq!(chunks.position(first), Ok(first_position));
+    assert_eq!(chunks.position(second), Ok(second_position));
+    assert_eq!(chunks.resident_chunk_count(), 2);
+}
+
+#[test]
+fn batch_eviction_removes_all_prevalidated_clean_chunks() {
+    let mut chunks = store(2, 2, 16_384, 2);
+    let first = ready_chunk(&mut chunks, ChunkPos::new(0, 0));
+    let second = ready_chunk(&mut chunks, ChunkPos::new(1, 0));
+
+    chunks
+        .evict_clean_many(&[ChunkPos::new(0, 0), ChunkPos::new(1, 0)])
+        .unwrap();
+
+    assert_eq!(chunks.position(first), Err(ChunkError::StaleChunkHandle));
+    assert_eq!(chunks.position(second), Err(ChunkError::StaleChunkHandle));
+    assert_eq!(chunks.resident_chunk_count(), 0);
+}
+
+fn ready_chunk(chunks: &mut ChunkStore, position: ChunkPos) -> rustcraft_core::chunks::ChunkHandle {
+    let handle = chunks.request_chunk(position).unwrap();
+    chunks.enqueue_generation(handle).unwrap();
+    let job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for lifecycle in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, lifecycle).unwrap();
+    }
+    handle
+}
+
+#[test]
 fn empty_sections_are_sparse_and_section_quota_failure_preserves_state() {
     let mut chunks = store(1, 1, 8191, 1);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();

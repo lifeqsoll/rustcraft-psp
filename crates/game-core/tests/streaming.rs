@@ -4,7 +4,8 @@ use rustcraft_core::chunks::{
     ChunkError, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
 };
 use rustcraft_core::streaming::{
-    ChunkWindow, ChunkWindowError, StreamingRetryGate, StreamingStep, StreamingTransition,
+    ChunkWindow, ChunkWindowError, MeshReplacementError, MeshReplacementStage, StreamingRetryGate,
+    StreamingStep, StreamingTransition, replace_mesh_set_with_rollback,
 };
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
@@ -472,6 +473,215 @@ fn failed_target_mesh_preflight_keeps_chunks_resident_and_center_uncommitted() {
     assert_eq!(transition.committed_center(), start);
     assert_eq!(chunks.position(old_handle), Ok(start));
     assert_eq!(chunks.position(target_handle), Ok(target));
+}
+
+#[test]
+fn failed_window_mesh_upload_restores_old_meshes_and_leaves_eviction_for_retry() {
+    use std::cell::RefCell;
+
+    let start = ChunkPos::new(0, 0);
+    let target = ChunkPos::new(1, 0);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut transition = StreamingTransition::new(start);
+    transition.begin(target);
+    let resident = [start, target];
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(99, 99); 1];
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 0)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(evictions, [start]);
+    assert_eq!(
+        transition.preflight_meshes(target, || Ok::<_, ()>(())),
+        Ok(true)
+    );
+
+    let visible_meshes = RefCell::new(vec!["old-window"]);
+    let operations = RefCell::new(Vec::new());
+    let replacement = transition.execute_mesh_commit(target, start, 10, |stage| match stage {
+        MeshReplacementStage::Replace => {
+            operations
+                .borrow_mut()
+                .push("release-old-and-upload-target");
+            visible_meshes.borrow_mut().clear();
+            visible_meshes.borrow_mut().push("partial-target");
+            Err("target upload failed")
+        }
+        MeshReplacementStage::Commit => {
+            operations.borrow_mut().push("evict-outgoing");
+            Ok(())
+        }
+        MeshReplacementStage::Restore => {
+            operations
+                .borrow_mut()
+                .push("clear-partial-and-restore-old");
+            visible_meshes.borrow_mut().clear();
+            visible_meshes.borrow_mut().push("old-window");
+            Ok(())
+        }
+    });
+
+    assert_eq!(
+        replacement,
+        Err(MeshReplacementError::Replace("target upload failed"))
+    );
+    assert_eq!(visible_meshes.into_inner(), ["old-window"]);
+    assert_eq!(
+        operations.into_inner(),
+        [
+            "release-old-and-upload-target",
+            "clear-partial-and-restore-old"
+        ]
+    );
+    assert_eq!(resident, [start, target]);
+    assert_eq!(transition.committed_center(), start);
+    assert!(!transition.commit(target));
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 10)
+            .unwrap(),
+        StreamingStep::Waiting {
+            center: target,
+            blocked_position: start,
+        }
+    );
+}
+
+#[test]
+fn successful_window_mesh_replacement_does_not_restore_the_old_set() {
+    use std::cell::Cell;
+
+    let start = ChunkPos::new(0, 0);
+    let target = ChunkPos::new(1, 0);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut transition = StreamingTransition::new(start);
+    transition.begin(target);
+    let resident = [start, target];
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(99, 99); 1];
+    assert!(matches!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 0)
+            .unwrap(),
+        StreamingStep::ReadyToCommit { center, .. } if center == target
+    ));
+    assert_eq!(
+        transition.preflight_meshes(target, || Ok::<_, ()>(())),
+        Ok(true)
+    );
+
+    let restored = Cell::new(false);
+    let committed = Cell::new(false);
+    let result = transition.execute_mesh_commit(target, start, 1, |stage| match stage {
+        MeshReplacementStage::Replace => Ok::<_, ()>(()),
+        MeshReplacementStage::Commit => {
+            committed.set(true);
+            Ok(())
+        }
+        MeshReplacementStage::Restore => {
+            restored.set(true);
+            Ok(())
+        }
+    });
+
+    assert_eq!(result, Ok(true));
+    assert_eq!(transition.committed_center(), target);
+    assert!(committed.get());
+    assert!(!restored.get());
+}
+
+#[test]
+fn failed_atomic_eviction_restores_old_meshes_and_blocks_center_commit() {
+    use std::cell::RefCell;
+
+    let start = ChunkPos::new(-1, 0);
+    let target = ChunkPos::new(0, 0);
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(2, 2, 16_384, 2)).unwrap();
+    let old_handle = ready_empty_chunk(&mut chunks, start);
+    let target_handle = ready_empty_chunk(&mut chunks, target);
+    chunks.mark_dirty(old_handle).unwrap();
+    let window = ChunkWindow::new(0).unwrap();
+    let mut transition = StreamingTransition::new(start);
+    transition.begin(target);
+    let resident = [start, target];
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(99, 99); 1];
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 0)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(
+        transition.preflight_meshes(target, || Ok::<_, ()>(())),
+        Ok(true)
+    );
+
+    let visible_meshes = RefCell::new(vec!["old-window"]);
+    let result = transition.execute_mesh_commit(target, start, 5, |stage| match stage {
+        MeshReplacementStage::Replace => {
+            visible_meshes.borrow_mut().clear();
+            visible_meshes.borrow_mut().push("target-window");
+            Ok(())
+        }
+        MeshReplacementStage::Commit => chunks
+            .evict_clean_many(&[start])
+            .map_err(|_| "outgoing chunk is not evictable"),
+        MeshReplacementStage::Restore => {
+            visible_meshes.borrow_mut().clear();
+            visible_meshes.borrow_mut().push("old-window");
+            Ok(())
+        }
+    });
+
+    assert_eq!(
+        result,
+        Err(MeshReplacementError::Commit(
+            "outgoing chunk is not evictable"
+        ))
+    );
+    assert_eq!(visible_meshes.into_inner(), ["old-window"]);
+    assert_eq!(chunks.position(old_handle), Ok(start));
+    assert_eq!(chunks.position(target_handle), Ok(target));
+    assert_eq!(chunks.resident_chunk_count(), 2);
+    assert_eq!(transition.committed_center(), start);
+    assert_eq!(transition.blocked_position(), Some(start));
+    assert!(!transition.commit(target));
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 5)
+            .unwrap(),
+        StreamingStep::Waiting {
+            center: target,
+            blocked_position: start,
+        }
+    );
+}
+
+#[test]
+fn failed_window_mesh_recovery_preserves_both_upload_and_restore_errors() {
+    let result = replace_mesh_set_with_rollback(|stage| match stage {
+        MeshReplacementStage::Replace => Err("target upload failed"),
+        MeshReplacementStage::Commit => Ok(()),
+        MeshReplacementStage::Restore => Err("old-window restore failed"),
+    });
+
+    assert_eq!(
+        result,
+        Err(MeshReplacementError::ReplaceAndRestore {
+            replace: "target upload failed",
+            restore: "old-window restore failed",
+        })
+    );
 }
 
 fn ready_empty_chunk(

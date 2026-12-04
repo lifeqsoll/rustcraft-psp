@@ -7,6 +7,53 @@ pub const MAX_CHUNK_WINDOW_RADIUS: u8 = 4;
 
 const STREAMING_RETRY_DELAY_TICKS: u64 = 20;
 
+/// Failure while replacing the drawable mesh set for a streamed window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MeshReplacementError<E> {
+    Replace(E),
+    ReplaceAndRestore { replace: E, restore: E },
+    Commit(E),
+    CommitAndRestore { commit: E, restore: E },
+}
+
+/// The operation requested by [`replace_mesh_set_with_rollback`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MeshReplacementStage {
+    Replace,
+    Commit,
+    Restore,
+}
+
+/// Replaces a mesh set and invokes `restore` after any failed replacement.
+///
+/// The caller must keep the chunk data needed by `restore` resident until this
+/// function succeeds. The `Commit` stage must be all-or-nothing so a failed
+/// commit can still restore the old drawable window. This makes partial uploads
+/// retryable without advancing the streaming window.
+pub fn replace_mesh_set_with_rollback<E>(
+    mut operation: impl FnMut(MeshReplacementStage) -> Result<(), E>,
+) -> Result<(), MeshReplacementError<E>> {
+    match operation(MeshReplacementStage::Replace) {
+        Ok(()) => match operation(MeshReplacementStage::Commit) {
+            Ok(()) => Ok(()),
+            Err(commit_error) => match operation(MeshReplacementStage::Restore) {
+                Ok(()) => Err(MeshReplacementError::Commit(commit_error)),
+                Err(restore_error) => Err(MeshReplacementError::CommitAndRestore {
+                    commit: commit_error,
+                    restore: restore_error,
+                }),
+            },
+        },
+        Err(replace_error) => match operation(MeshReplacementStage::Restore) {
+            Ok(()) => Err(MeshReplacementError::Replace(replace_error)),
+            Err(restore_error) => Err(MeshReplacementError::ReplaceAndRestore {
+                replace: replace_error,
+                restore: restore_error,
+            }),
+        },
+    }
+}
+
 /// Delays a failed streaming transition by one second at the historical 20 TPS.
 ///
 /// The runtime calls [`should_wait`](Self::should_wait) on each frame. Once the
@@ -218,6 +265,32 @@ impl StreamingTransition {
             Ok(()) => Ok(self.finish_mesh_preflight(center, true)),
             Err(error) => {
                 self.finish_mesh_preflight(center, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// Replaces a preflighted drawable window, commits outgoing data, and only
+    /// then advances the center. Any replace/commit failure restores the old
+    /// mesh set and schedules the normal stream retry before returning.
+    pub fn execute_mesh_commit<E>(
+        &mut self,
+        center: ChunkPos,
+        blocked_position: ChunkPos,
+        current_tick: u64,
+        operation: impl FnMut(MeshReplacementStage) -> Result<(), E>,
+    ) -> Result<bool, MeshReplacementError<E>> {
+        if self.target_center != Some(center)
+            || self.commit_candidate != Some(center)
+            || self.preflighted_center != Some(center)
+            || self.blocked_position.is_some()
+        {
+            return Ok(false);
+        }
+        match replace_mesh_set_with_rollback(operation) {
+            Ok(()) => Ok(self.commit(center)),
+            Err(error) => {
+                self.fail(blocked_position, current_tick);
                 Err(error)
             }
         }
