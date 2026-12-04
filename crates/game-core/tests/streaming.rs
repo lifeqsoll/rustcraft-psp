@@ -195,6 +195,68 @@ fn failed_transition_retries_after_twenty_ticks_and_can_be_reset() {
 }
 
 #[test]
+fn failed_stream_load_uses_shared_executor_and_preserves_committed_center() {
+    let start = ChunkPos::new(-1, 0);
+    let target = ChunkPos::new(0, 0);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut transition = StreamingTransition::new(start);
+    transition.begin(target);
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(88, 88); 1];
+
+    assert_eq!(
+        transition
+            .plan_step(window, &[start], &mut loads, &mut evictions, 100)
+            .unwrap(),
+        StreamingStep::LoadChunk {
+            center: target,
+            position: target,
+            evict_count: 1,
+        }
+    );
+    let mut called = false;
+    assert!(
+        !transition
+            .execute_load(target, ChunkPos::new(1, 0), 100, || {
+                called = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+    );
+    assert!(!called);
+    assert_eq!(
+        transition.execute_load(target, target, 100, || {
+            called = true;
+            Err("injected region read failure")
+        }),
+        Err("injected region read failure")
+    );
+    assert!(called);
+    assert_eq!(transition.committed_center(), start);
+    assert_eq!(transition.blocked_position(), Some(target));
+    assert!(!transition.commit(target));
+    assert_eq!(
+        transition
+            .plan_step(window, &[start], &mut loads, &mut evictions, 119)
+            .unwrap(),
+        StreamingStep::Waiting {
+            center: target,
+            blocked_position: target,
+        }
+    );
+    assert_eq!(
+        transition
+            .plan_step(window, &[start], &mut loads, &mut evictions, 120)
+            .unwrap(),
+        StreamingStep::LoadChunk {
+            center: target,
+            position: target,
+            evict_count: 1,
+        }
+    );
+}
+
+#[test]
 fn failed_transition_retry_deadline_saturates_at_the_tick_limit() {
     let mut retry = StreamingRetryGate::default();
 

@@ -50,6 +50,7 @@ pub struct StreamingTransition {
     committed_center: ChunkPos,
     target_center: Option<ChunkPos>,
     blocked_position: Option<ChunkPos>,
+    load_candidate: Option<(ChunkPos, ChunkPos)>,
     commit_candidate: Option<ChunkPos>,
     preflighted_center: Option<ChunkPos>,
     retry_gate: StreamingRetryGate,
@@ -61,6 +62,7 @@ impl StreamingTransition {
             committed_center,
             target_center: None,
             blocked_position: None,
+            load_candidate: None,
             commit_candidate: None,
             preflighted_center: None,
             retry_gate: StreamingRetryGate {
@@ -85,6 +87,7 @@ impl StreamingTransition {
     pub fn begin(&mut self, target_center: ChunkPos) {
         self.target_center = Some(target_center);
         self.blocked_position = None;
+        self.load_candidate = None;
         self.commit_candidate = None;
         self.preflighted_center = None;
         self.retry_gate.reset();
@@ -93,6 +96,7 @@ impl StreamingTransition {
     /// Records a failed load/save attempt and schedules its next attempt.
     pub fn fail(&mut self, position: ChunkPos, current_tick: u64) {
         self.blocked_position = Some(position);
+        self.load_candidate = None;
         self.commit_candidate = None;
         self.preflighted_center = None;
         self.retry_gate.schedule(current_tick);
@@ -112,6 +116,7 @@ impl StreamingTransition {
         evictions: &mut [ChunkPos],
         current_tick: u64,
     ) -> Result<StreamingStep, ChunkWindowError> {
+        self.load_candidate = None;
         self.commit_candidate = None;
         self.preflighted_center = None;
         let Some(center) = self.target_center else {
@@ -128,6 +133,7 @@ impl StreamingTransition {
 
         let delta = window.plan(center, current, loads, evictions)?;
         if delta.load_count != 0 {
+            self.load_candidate = Some((center, loads[0]));
             return Ok(StreamingStep::LoadChunk {
                 center,
                 position: loads[0],
@@ -139,6 +145,34 @@ impl StreamingTransition {
             center,
             evict_count: delta.evict_count,
         })
+    }
+
+    /// Runs one planned load operation and schedules retry state on failure.
+    /// The runtime and host fixtures use this wrapper so a failed region read,
+    /// import, or generation step cannot advance the committed window center.
+    pub fn execute_load<E>(
+        &mut self,
+        center: ChunkPos,
+        position: ChunkPos,
+        current_tick: u64,
+        load: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.target_center != Some(center)
+            || self.load_candidate != Some((center, position))
+            || self.blocked_position.is_some()
+        {
+            return Ok(false);
+        }
+        match load() {
+            Ok(()) => {
+                self.load_candidate = None;
+                Ok(true)
+            }
+            Err(error) => {
+                self.fail(position, current_tick);
+                Err(error)
+            }
+        }
     }
 
     /// Runs target-window mesh preflight for the latest ready plan. A failure
@@ -206,6 +240,7 @@ impl StreamingTransition {
         }
         self.committed_center = target_center;
         self.target_center = None;
+        self.load_candidate = None;
         self.commit_candidate = None;
         self.preflighted_center = None;
         self.retry_gate.reset();

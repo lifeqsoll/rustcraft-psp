@@ -533,7 +533,19 @@ fn streaming_loads_saved_neighbor_across_signed_region_boundary() {
             evict_count: 1,
         }
     );
-    let target_handle = read_saved_chunk(&mut storage, &mut runtime_chunks, target_position);
+    let mut target_handle = None;
+    assert_eq!(
+        transition.execute_load(target_position, target_position, 0, || {
+            target_handle = Some(read_saved_chunk(
+                &mut storage,
+                &mut runtime_chunks,
+                target_position,
+            ));
+            Ok::<_, ()>(())
+        }),
+        Ok(true)
+    );
+    let target_handle = target_handle.expect("HostStorage loaded the target region record");
     resident[1] = target_position;
     assert_eq!(
         transition

@@ -870,116 +870,38 @@ impl InteractiveWorld {
         }
 
         if let Some(position) = load_position {
-            if self.generator.is_some() {
-                let region = position.region_and_local().0;
-                if let Some(paths) = self.generated_paths.clone()
-                    && paths
-                        .region_exists(storage, region)
-                        .map_err(|error| world_directory_error(error, Operation::Read))?
-                {
-                    let region_paths = paths
-                        .region_paths(region)
-                        .map_err(|error| world_directory_error(error, Operation::Read))?;
-                    ensure_region_cached_at(
+            let load = {
+                let transition = &mut self.streaming_transition;
+                let chunks = &mut self.chunks;
+                let chunk_handles = &mut self.chunk_handles;
+                let region_cache = &mut self.region_cache;
+                let generator = &mut self.generator;
+                let generated_paths = self.generated_paths.as_ref();
+                transition.execute_load(center, position, current_tick, || {
+                    load_streaming_chunk(
+                        chunks,
+                        chunk_handles,
+                        region_cache,
+                        generator,
+                        generated_paths,
                         storage,
                         heap,
-                        &mut self.region_cache,
-                        region,
-                        &region_paths,
-                    )?;
-                    let region_bytes = &self
-                        .region_cache
-                        .as_ref()
-                        .ok_or_else(|| invalid_error(Operation::Read))?
-                        .bytes;
-                    if region_contains_chunk(region_bytes, position)? {
-                        let report = import_region_chunk(region_bytes, position, &mut self.chunks)
-                            .map_err(|_| invalid_error(Operation::Read))?;
-                        for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
-                            self.chunks
-                                .advance_lifecycle(report.handle, state)
-                                .map_err(chunk_error)?;
-                        }
-                        self.chunk_handles.push(report.handle);
-                        return Ok(StreamProgress {
-                            transitioning: true,
-                            event: Some(StreamEvent::Loaded(position)),
-                        });
-                    }
-                }
-                let handle = self.chunks.request_chunk(position).map_err(chunk_error)?;
-                let generated = self
-                    .generator
-                    .as_mut()
-                    .ok_or_else(|| invalid_error(Operation::Memory))?
-                    .populate_chunk_store(&mut self.chunks, handle, position);
-                if let Err(error) = generated {
-                    let _ = self.chunks.evict_clean(handle);
-                    self.block_streaming(position, current_tick);
-                    return Ok(StreamProgress {
-                        transitioning: true,
-                        event: Some(StreamEvent::Failed(
-                            position,
-                            StreamFailure::Generation(error),
-                        )),
-                    });
-                }
-                for state in [
-                    ChunkLifecycle::Lighting,
-                    ChunkLifecycle::MeshPending,
-                    ChunkLifecycle::Ready,
-                ] {
-                    self.chunks
-                        .advance_lifecycle(handle, state)
-                        .map_err(chunk_error)?;
-                }
-                self.chunk_handles.push(handle);
-                return Ok(StreamProgress {
-                    transitioning: true,
-                    event: Some(StreamEvent::Loaded(position)),
-                });
-            }
-
-            let region = position.region_and_local().0;
-            if let Err(error) = ensure_region_cached(storage, heap, &mut self.region_cache, region)
-            {
-                self.block_streaming(position, current_tick);
-                return Ok(StreamProgress {
-                    transitioning: true,
-                    event: Some(StreamEvent::Failed(
                         position,
-                        StreamFailure::RegionFile(error),
-                    )),
-                });
-            }
-            let region_bytes = self
-                .region_cache
-                .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Read))?
-                .bytes
-                .as_slice();
-            match import_region_chunk(region_bytes, position, &mut self.chunks) {
-                Ok(report) => {
-                    self.chunks
-                        .advance_lifecycle(report.handle, ChunkLifecycle::MeshPending)
-                        .map_err(chunk_error)?;
-                    self.chunks
-                        .advance_lifecycle(report.handle, ChunkLifecycle::Ready)
-                        .map_err(chunk_error)?;
-                    self.chunk_handles.push(report.handle);
+                    )
+                })
+            };
+            match load {
+                Ok(true) => {
                     return Ok(StreamProgress {
                         transitioning: true,
                         event: Some(StreamEvent::Loaded(position)),
                     });
                 }
+                Ok(false) => return Err(invalid_error(Operation::Read)),
                 Err(error) => {
-                    if let Ok(handle) = self.chunks.request_chunk(position) {
-                        let _ = self.chunks.evict_clean(handle);
-                    }
-                    self.block_streaming(position, current_tick);
                     return Ok(StreamProgress {
                         transitioning: true,
-                        event: Some(StreamEvent::Failed(position, StreamFailure::Import(error))),
+                        event: Some(StreamEvent::Failed(position, error)),
                     });
                 }
             }
@@ -1508,6 +1430,95 @@ fn preflight_window_meshes(
         }
     }
     Ok(())
+}
+
+fn load_streaming_chunk(
+    chunks: &mut ChunkStore,
+    chunk_handles: &mut Vec<ChunkHandle>,
+    region_cache: &mut Option<CachedRegion>,
+    generator: &mut Option<LegacyOverworldGenerator>,
+    generated_paths: Option<&LegacyWorldPaths>,
+    storage: &mut PspStorage,
+    heap: &mut HeapAccounting,
+    position: ChunkPos,
+) -> Result<(), StreamFailure> {
+    if let Some(generator) = generator.as_mut() {
+        if let Some(paths) = generated_paths {
+            let region = position.region_and_local().0;
+            let region_exists = paths
+                .region_exists(storage, region)
+                .map_err(|error| {
+                    StreamFailure::RegionFile(world_directory_error(error, Operation::Read))
+                })?;
+            if region_exists {
+                let region_paths = paths.region_paths(region).map_err(|error| {
+                    StreamFailure::RegionFile(world_directory_error(error, Operation::Read))
+                })?;
+                ensure_region_cached_at(storage, heap, region_cache, region, &region_paths)
+                    .map_err(StreamFailure::RegionFile)?;
+                let region_bytes = &region_cache
+                    .as_ref()
+                    .ok_or_else(|| StreamFailure::RegionFile(invalid_error(Operation::Read)))?
+                    .bytes;
+                if region_contains_chunk(region_bytes, position).map_err(StreamFailure::RegionFile)?
+                {
+                    let report = import_region_chunk(region_bytes, position, chunks)
+                        .map_err(StreamFailure::Import)?;
+                    for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+                        chunks
+                            .advance_lifecycle(report.handle, state)
+                            .map_err(StreamFailure::ProtectedChunk)?;
+                    }
+                    chunk_handles.push(report.handle);
+                    return Ok(());
+                }
+            }
+        }
+
+        let handle = chunks
+            .request_chunk(position)
+            .map_err(StreamFailure::ProtectedChunk)?;
+        if let Err(error) = generator.populate_chunk_store(chunks, handle, position) {
+            let _ = chunks.evict_clean(handle);
+            return Err(StreamFailure::Generation(error));
+        }
+        for state in [
+            ChunkLifecycle::Lighting,
+            ChunkLifecycle::MeshPending,
+            ChunkLifecycle::Ready,
+        ] {
+            chunks
+                .advance_lifecycle(handle, state)
+                .map_err(StreamFailure::ProtectedChunk)?;
+        }
+        chunk_handles.push(handle);
+        return Ok(());
+    }
+
+    let region = position.region_and_local().0;
+    ensure_region_cached(storage, heap, region_cache, region).map_err(StreamFailure::RegionFile)?;
+    let region_bytes = region_cache
+        .as_ref()
+        .ok_or_else(|| StreamFailure::RegionFile(invalid_error(Operation::Read)))?
+        .bytes
+        .as_slice();
+    match import_region_chunk(region_bytes, position, chunks) {
+        Ok(report) => {
+            for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+                chunks
+                    .advance_lifecycle(report.handle, state)
+                    .map_err(StreamFailure::ProtectedChunk)?;
+            }
+            chunk_handles.push(report.handle);
+            Ok(())
+        }
+        Err(error) => {
+            if let Ok(handle) = chunks.request_chunk(position) {
+                let _ = chunks.evict_clean(handle);
+            }
+            Err(StreamFailure::Import(error))
+        }
+    }
 }
 
 fn find_safe_spawn(chunks: &ChunkStore, center_x: i32, center_z: i32) -> PlatformResult<DVec3> {
