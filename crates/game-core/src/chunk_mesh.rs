@@ -461,7 +461,7 @@ fn shape_for_mesh_world(
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
-        0 | 8..=11 | 31 | 83 => BlockShape::EMPTY,
+        0 | 8..=11 | 31 | 37 | 38 | 83 => BlockShape::EMPTY,
         1
         | 2
         | 3
@@ -515,6 +515,8 @@ fn crossed_plant_material(state: BlockState) -> Option<(TextureTile, u32)> {
             Some((texture, color))
         }
         83 => Some((TextureTile::Reeds, 0xffff_ffff)),
+        37 => Some((TextureTile::YellowFlower, 0xffff_ffff)),
+        38 => Some((TextureTile::RedFlower, 0xffff_ffff)),
         _ => None,
     }
 }

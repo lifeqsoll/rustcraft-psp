@@ -70,6 +70,8 @@ pub enum TextureTile {
     Netherrack = 63,
     SoulSand = 64,
     Glowstone = 65,
+    YellowFlower = 66,
+    RedFlower = 67,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -135,7 +137,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 66] = [
+    pub const ALL: [Self; 68] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -202,6 +204,8 @@ impl TextureTile {
         Self::Netherrack,
         Self::SoulSand,
         Self::Glowstone,
+        Self::YellowFlower,
+        Self::RedFlower,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -277,6 +281,8 @@ impl TextureTile {
             16 => Some(Self::CoalOre),
             20 => Some(Self::Glass),
             21 => Some(Self::LapisOre),
+            37 => Some(Self::YellowFlower),
+            38 => Some(Self::RedFlower),
             24 => match metadata {
                 1 => Some(Self::SandstoneCarved),
                 2 => Some(Self::SandstoneSmooth),
@@ -419,6 +425,8 @@ impl TextureTile {
             Self::Netherrack => "hellrock",
             Self::SoulSand => "hellsand",
             Self::Glowstone => "lightgem",
+            Self::YellowFlower => "yellow_flower",
+            Self::RedFlower => "red_flower",
         }
     }
 
@@ -486,5 +494,25 @@ mod tests {
             assert_eq!(fields.next(), Some(tile.name()));
         }
         assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn flower_blocks_resolve_to_their_original_cutout_tiles() {
+        use crate::blocks::BlockState;
+
+        assert_eq!(
+            TextureTile::for_block_state_face(
+                BlockState::from_raw(37),
+                super::BlockTextureFace::Top
+            ),
+            Some(TextureTile::YellowFlower)
+        );
+        assert_eq!(
+            TextureTile::for_block_state_face(
+                BlockState::from_raw(38),
+                super::BlockTextureFace::Top
+            ),
+            Some(TextureTile::RedFlower)
+        );
     }
 }

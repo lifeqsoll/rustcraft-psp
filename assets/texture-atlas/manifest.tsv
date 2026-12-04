@@ -66,3 +66,5 @@
 63	hellrock	copy	textures/blocks/hellrock.png
 64	hellsand	copy	textures/blocks/hellsand.png
 65	lightgem	copy	textures/blocks/lightgem.png
+66	yellow_flower	copy	textures/blocks/flower.png
+67	red_flower	copy	textures/blocks/rose.png

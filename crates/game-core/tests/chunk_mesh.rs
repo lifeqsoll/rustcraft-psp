@@ -907,6 +907,72 @@ fn crossed_plant_mesh_uses_the_original_152_geometry_and_materials() {
 }
 
 #[test]
+fn yellow_and_red_flowers_use_original_cutout_sprites_and_plant_geometry() {
+    use rustcraft_core::texture_atlas::TextureTile;
+
+    let mut chunks = store(1, 2, 16_384);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let yellow_pos = BlockPos::new(1, 2, 1);
+    let red_pos = BlockPos::new(3, 2, 1);
+    chunks
+        .set_block(yellow_pos, BlockState::from_raw(37))
+        .unwrap();
+    chunks.set_block(red_pos, BlockState::from_raw(38)).unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 8192).unwrap();
+    assert!(mesh.vertices().is_empty());
+    assert_eq!(mesh.cutout_vertices().len(), 48);
+
+    for (position, tile) in [
+        (yellow_pos, TextureTile::YellowFlower),
+        (red_pos, TextureTile::RedFlower),
+    ] {
+        let vertices: Vec<_> = mesh
+            .cutout_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture == tile)
+            .collect();
+        assert_eq!(vertices.len(), 24);
+        assert!(vertices.iter().all(|vertex| vertex.color == 0xffff_ffff));
+
+        let origin = mesh.origin();
+        let min = |axis| {
+            vertices
+                .iter()
+                .map(|vertex| vertex.position[axis])
+                .fold(f32::INFINITY, f32::min)
+        };
+        let max = |axis| {
+            vertices
+                .iter()
+                .map(|vertex| vertex.position[axis])
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        let x = (position.x - origin.x) as f32;
+        let y = (position.y - origin.y) as f32;
+        let z = (position.z - origin.z) as f32;
+        // Feather Gen2 maps the flower path to BlockRenderer.tesselateCross;
+        // its two planes follow the X diagonals, not axis-aligned plus planes.
+        for vertex in &vertices {
+            let local_x = vertex.position[0] - x;
+            let local_z = vertex.position[2] - z;
+            assert!(
+                (local_x - local_z).abs() < 1e-6 || (local_x + local_z - 1.0).abs() < 1e-6,
+                "flower vertex is outside the two Java 1.5.2 crossed planes: {:?}",
+                vertex.position
+            );
+        }
+        assert!((min(0) - (x + 0.05)).abs() < 1e-6);
+        assert!((max(0) - (x + 0.95)).abs() < 1e-6);
+        assert!((min(1) - y).abs() < 1e-6);
+        assert!((max(1) - (y + 1.0)).abs() < 1e-6);
+        assert!((min(2) - (z + 0.05)).abs() < 1e-6);
+        assert!((max(2) - (z + 0.95)).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn negative_chunk_mesh_uses_signed_world_origin_and_local_vertices() {
     let mut chunks = store(1, 1, 8192);
     let handle = chunks.request_chunk(ChunkPos::new(-1, -1)).unwrap();
