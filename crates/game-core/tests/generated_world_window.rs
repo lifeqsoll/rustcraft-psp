@@ -91,58 +91,88 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
     }
     let mut loads = [ChunkPos::new(0, 0); 3];
     let mut evictions = [ChunkPos::new(0, 0); 3];
-    let transition = window
-        .plan(
-            target_center,
+    let mut step = streaming
+        .plan_step(
+            window,
             &resident_positions[..handles.len()],
             &mut loads,
             &mut evictions,
+            0,
         )
         .unwrap();
-    assert_eq!(transition.load_count, 3);
-    assert_eq!(transition.evict_count, 3);
+    assert!(matches!(
+        step,
+        rustcraft_core::streaming::StreamingStep::LoadChunk {
+            center,
+            evict_count: 3,
+            ..
+        } if center == target_center
+    ));
     assert_eq!(streaming.committed_center(), start_center);
     assert_eq!(streaming.target_center(), Some(target_center));
 
-    for position in &loads[..transition.load_count] {
-        let handle = chunks.request_chunk(*position).unwrap();
-        generator
-            .populate_chunk_store(&mut chunks, handle, *position)
-            .unwrap();
-        for state in [
-            ChunkLifecycle::Lighting,
-            ChunkLifecycle::MeshPending,
-            ChunkLifecycle::Ready,
-        ] {
-            chunks.advance_lifecycle(handle, state).unwrap();
-        }
-        handles.push(handle);
-    }
+    let mut loaded_count = 0;
+    let commit_evict_count = loop {
+        match step {
+            rustcraft_core::streaming::StreamingStep::LoadChunk {
+                center,
+                position,
+                evict_count,
+            } => {
+                assert_eq!(center, target_center);
+                assert_eq!(evict_count, 3);
+                let handle = chunks.request_chunk(position).unwrap();
+                generator
+                    .populate_chunk_store(&mut chunks, handle, position)
+                    .unwrap();
+                for state in [
+                    ChunkLifecycle::Lighting,
+                    ChunkLifecycle::MeshPending,
+                    ChunkLifecycle::Ready,
+                ] {
+                    chunks.advance_lifecycle(handle, state).unwrap();
+                }
+                handles.push(handle);
+                loaded_count += 1;
+                assert!(loaded_count <= 3);
 
-    for output in &mut resident_positions {
-        *output = ChunkPos::new(0, 0);
-    }
-    for (output, &handle) in resident_positions.iter_mut().zip(&handles) {
-        *output = chunks.position(handle).unwrap();
-    }
-    let commit = window
-        .plan(
-            target_center,
-            &resident_positions[..handles.len()],
-            &mut loads,
-            &mut evictions,
-        )
-        .unwrap();
-    assert_eq!(commit.load_count, 0);
-    assert_eq!(commit.evict_count, 3);
+                for output in &mut resident_positions {
+                    *output = ChunkPos::new(0, 0);
+                }
+                for (output, &resident_handle) in resident_positions.iter_mut().zip(&handles) {
+                    *output = chunks.position(resident_handle).unwrap();
+                }
+                step = streaming
+                    .plan_step(
+                        window,
+                        &resident_positions[..handles.len()],
+                        &mut loads,
+                        &mut evictions,
+                        0,
+                    )
+                    .unwrap();
+            }
+            rustcraft_core::streaming::StreamingStep::ReadyToCommit {
+                center,
+                evict_count,
+            } => {
+                assert_eq!(center, target_center);
+                assert_eq!(loaded_count, 3);
+                break evict_count;
+            }
+            other => panic!("unexpected transition step: {other:?}"),
+        }
+    };
+    assert_eq!(commit_evict_count, 3);
 
     let preflight_mesh_count = mesh_count_for_window(&chunks, &handles, window, target_center);
     assert!(preflight_mesh_count <= RUNTIME_MESH_CAPACITY);
+    assert!(streaming.finish_mesh_preflight(target_center, true));
 
     let mut committed_handles = Vec::with_capacity(9);
     for handle in handles {
         let position = chunks.position(handle).unwrap();
-        if evictions[..commit.evict_count].contains(&position) {
+        if evictions[..commit_evict_count].contains(&position) {
             chunks.evict_clean(handle).unwrap();
         } else {
             committed_handles.push(handle);

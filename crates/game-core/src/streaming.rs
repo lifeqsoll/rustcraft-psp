@@ -50,6 +50,8 @@ pub struct StreamingTransition {
     committed_center: ChunkPos,
     target_center: Option<ChunkPos>,
     blocked_position: Option<ChunkPos>,
+    commit_candidate: Option<ChunkPos>,
+    preflighted_center: Option<ChunkPos>,
     retry_gate: StreamingRetryGate,
 }
 
@@ -59,6 +61,8 @@ impl StreamingTransition {
             committed_center,
             target_center: None,
             blocked_position: None,
+            commit_candidate: None,
+            preflighted_center: None,
             retry_gate: StreamingRetryGate {
                 retry_after_tick: None,
             },
@@ -81,13 +85,79 @@ impl StreamingTransition {
     pub fn begin(&mut self, target_center: ChunkPos) {
         self.target_center = Some(target_center);
         self.blocked_position = None;
+        self.commit_candidate = None;
+        self.preflighted_center = None;
         self.retry_gate.reset();
     }
 
     /// Records a failed load/save attempt and schedules its next attempt.
     pub fn fail(&mut self, position: ChunkPos, current_tick: u64) {
         self.blocked_position = Some(position);
+        self.commit_candidate = None;
+        self.preflighted_center = None;
         self.retry_gate.schedule(current_tick);
+    }
+
+    /// Plans the next bounded load or commit step for the active window shift.
+    ///
+    /// The output buffers are filled by [`ChunkWindow::plan`]. A caller may
+    /// load only the returned chunk, then call this again on the next frame.
+    /// `ReadyToCommit` is returned only after every missing chunk is resident;
+    /// it does not itself authorize eviction or center commit.
+    pub fn plan_step(
+        &mut self,
+        window: ChunkWindow,
+        current: &[ChunkPos],
+        loads: &mut [ChunkPos],
+        evictions: &mut [ChunkPos],
+        current_tick: u64,
+    ) -> Result<StreamingStep, ChunkWindowError> {
+        self.commit_candidate = None;
+        self.preflighted_center = None;
+        let Some(center) = self.target_center else {
+            return Ok(StreamingStep::Idle);
+        };
+        if let Some(blocked_position) = self.blocked_position
+            && self.wait_for_retry(current_tick)
+        {
+            return Ok(StreamingStep::Waiting {
+                center,
+                blocked_position,
+            });
+        }
+
+        let delta = window.plan(center, current, loads, evictions)?;
+        if delta.load_count != 0 {
+            return Ok(StreamingStep::LoadChunk {
+                center,
+                position: loads[0],
+                evict_count: delta.evict_count,
+            });
+        }
+        self.commit_candidate = Some(center);
+        Ok(StreamingStep::ReadyToCommit {
+            center,
+            evict_count: delta.evict_count,
+        })
+    }
+
+    /// Records whether target-window mesh preflight succeeded for the latest
+    /// plan. A failure clears commit readiness so eviction and center commit
+    /// stay unavailable.
+    pub fn finish_mesh_preflight(&mut self, center: ChunkPos, succeeded: bool) -> bool {
+        if self.target_center != Some(center)
+            || self.commit_candidate != Some(center)
+            || self.blocked_position.is_some()
+        {
+            return false;
+        }
+        if !succeeded {
+            self.commit_candidate = None;
+            self.preflighted_center = None;
+            return false;
+        }
+        self.preflighted_center = Some(center);
+        true
     }
 
     /// Returns whether the current transition must still wait.
@@ -108,11 +178,16 @@ impl StreamingTransition {
 
     /// Commits `target_center` only for the active, unblocked transition.
     pub fn commit(&mut self, target_center: ChunkPos) -> bool {
-        if self.target_center != Some(target_center) || self.blocked_position.is_some() {
+        if self.target_center != Some(target_center)
+            || self.blocked_position.is_some()
+            || self.preflighted_center != Some(target_center)
+        {
             return false;
         }
         self.committed_center = target_center;
         self.target_center = None;
+        self.commit_candidate = None;
+        self.preflighted_center = None;
         self.retry_gate.reset();
         true
     }
@@ -131,6 +206,30 @@ pub struct ChunkWindowDelta {
     pub desired_count: usize,
     pub load_count: usize,
     pub evict_count: usize,
+}
+
+/// The one safe operation the shared chunk-window transition planner is ready
+/// for the runtime to perform.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamingStep {
+    /// No center change is pending.
+    Idle,
+    /// A failed operation is waiting for its retry tick.
+    Waiting {
+        center: ChunkPos,
+        blocked_position: ChunkPos,
+    },
+    /// Load this missing chunk, then ask the planner again on the next frame.
+    LoadChunk {
+        center: ChunkPos,
+        position: ChunkPos,
+        evict_count: usize,
+    },
+    /// All target chunks are resident; preflight its meshes before eviction.
+    ReadyToCommit {
+        center: ChunkPos,
+        evict_count: usize,
+    },
 }
 
 /// Plans a square resident window without allocating or mutating chunk storage.

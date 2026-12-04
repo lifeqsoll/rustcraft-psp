@@ -24,7 +24,7 @@ use rustcraft_core::{
     },
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
-    streaming::{ChunkWindow, StreamingTransition},
+    streaming::{ChunkWindow, StreamingStep, StreamingTransition},
     texture_atlas::{TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH},
     world::{BlockPos, ChunkPos, RegionPos},
     worldgen::{
@@ -768,39 +768,54 @@ impl InteractiveWorld {
                 player_chunk,
             ));
         }
-        let Some(center) = self.streaming_transition.target_center() else {
+        if self.streaming_transition.target_center().is_none() {
             return Ok(StreamProgress {
                 transitioning: false,
                 event: None,
             });
-        };
-        if self.streaming_transition.blocked_position().is_some()
-            && self.streaming_transition.wait_for_retry(current_tick)
-        {
-            return Ok(StreamProgress {
-                transitioning: true,
-                event: None,
-            });
         }
-
         let mut current = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
         for (output, &handle) in current.iter_mut().zip(&self.chunk_handles) {
             *output = self.chunks.position(handle).map_err(chunk_error)?;
         }
         let mut loads = [ChunkPos::new(0, 0); 3];
         let mut evictions = [ChunkPos::new(0, 0); 3];
-        let delta = self
-            .window
-            .plan(
-                center,
+        let step = self
+            .streaming_transition
+            .plan_step(
+                self.window,
                 &current[..self.chunk_handles.len()],
                 &mut loads,
                 &mut evictions,
+                current_tick,
             )
             .map_err(|_| invalid_error(Operation::Memory))?;
+        let (center, evict_count, load_position) = match step {
+            StreamingStep::Idle => {
+                return Ok(StreamProgress {
+                    transitioning: false,
+                    event: None,
+                });
+            }
+            StreamingStep::Waiting { .. } => {
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: None,
+                });
+            }
+            StreamingStep::LoadChunk {
+                center,
+                position,
+                evict_count,
+            } => (center, evict_count, Some(position)),
+            StreamingStep::ReadyToCommit {
+                center,
+                evict_count,
+            } => (center, evict_count, None),
+        };
 
         let mut outgoing_handles = [None; 3];
-        for (index, position) in evictions[..delta.evict_count].iter().enumerate() {
+        for (index, position) in evictions[..evict_count].iter().enumerate() {
             let Some(&handle) = self
                 .chunk_handles
                 .iter()
@@ -854,8 +869,7 @@ impl InteractiveWorld {
             outgoing_handles[index] = Some(handle);
         }
 
-        if delta.load_count != 0 {
-            let position = loads[0];
+        if let Some(position) = load_position {
             if self.generator.is_some() {
                 let region = position.region_and_local().0;
                 if let Some(paths) = self.generated_paths.clone()
@@ -971,16 +985,26 @@ impl InteractiveWorld {
             }
         }
 
-        preflight_window_meshes(self, center)?;
+        if let Err(error) = preflight_window_meshes(self, center) {
+            self.streaming_transition
+                .finish_mesh_preflight(center, false);
+            return Err(error);
+        }
+        if !self
+            .streaming_transition
+            .finish_mesh_preflight(center, true)
+        {
+            return Err(invalid_error(Operation::Memory));
+        }
         self.clear_meshes(renderer)?;
-        for handle in outgoing_handles[..delta.evict_count]
+        for handle in outgoing_handles[..evict_count]
             .iter()
             .flatten()
             .copied()
         {
             self.chunks.evict_clean(handle).map_err(chunk_error)?;
         }
-        let evictions = &evictions[..delta.evict_count];
+        let evictions = &evictions[..evict_count];
         self.chunk_handles.retain(|&handle| {
             self.chunks
                 .position(handle)

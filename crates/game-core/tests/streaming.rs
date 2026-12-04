@@ -1,9 +1,10 @@
 use rustcraft_core::blocks::BlockState;
+use rustcraft_core::chunk_mesh::{ChunkMesh, ChunkMeshError};
 use rustcraft_core::chunks::{
     ChunkError, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
 };
 use rustcraft_core::streaming::{
-    ChunkWindow, ChunkWindowError, StreamingRetryGate, StreamingTransition,
+    ChunkWindow, ChunkWindowError, StreamingRetryGate, StreamingStep, StreamingTransition,
 };
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
@@ -203,6 +204,182 @@ fn failed_transition_retry_deadline_saturates_at_the_tick_limit() {
 }
 
 #[test]
+fn transition_plan_loads_one_chunk_at_a_time_and_requires_preflight_before_commit() {
+    let window = ChunkWindow::new(1).unwrap();
+    let start = ChunkPos::new(0, 0);
+    let target = ChunkPos::new(1, 0);
+    let mut transition = StreamingTransition::new(start);
+    transition.begin(target);
+    let mut resident = Vec::new();
+    for z in -1..=1 {
+        for x in -1..=1 {
+            resident.push(ChunkPos::new(x, z));
+        }
+    }
+    let mut loads = [ChunkPos::new(99, 99); 3];
+    let mut evictions = [ChunkPos::new(88, 88); 3];
+
+    let first = transition
+        .plan_step(window, &resident, &mut loads, &mut evictions, 100)
+        .unwrap();
+    let StreamingStep::LoadChunk {
+        center,
+        position: failed_load,
+        evict_count,
+    } = first
+    else {
+        panic!("the target window must request its first missing chunk");
+    };
+    assert_eq!(center, target);
+    assert_eq!(evict_count, 3);
+    assert_eq!(failed_load, ChunkPos::new(2, -1));
+    assert_eq!(
+        evictions,
+        [
+            ChunkPos::new(-1, -1),
+            ChunkPos::new(-1, 0),
+            ChunkPos::new(-1, 1)
+        ]
+    );
+    assert!(!transition.commit(target));
+
+    transition.fail(failed_load, 100);
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 119)
+            .unwrap(),
+        StreamingStep::Waiting {
+            center: target,
+            blocked_position: failed_load,
+        }
+    );
+    assert_eq!(transition.committed_center(), start);
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 120)
+            .unwrap(),
+        first
+    );
+
+    resident.push(failed_load);
+    let mut loaded = 1;
+    loop {
+        let step = transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 120)
+            .unwrap();
+        match step {
+            StreamingStep::LoadChunk {
+                center,
+                position,
+                evict_count,
+            } => {
+                assert_eq!(center, target);
+                assert_eq!(evict_count, 3);
+                resident.push(position);
+                loaded += 1;
+                assert!(loaded <= 3);
+                assert_eq!(transition.committed_center(), start);
+            }
+            StreamingStep::ReadyToCommit {
+                center,
+                evict_count,
+            } => {
+                assert_eq!(center, target);
+                assert_eq!(evict_count, 3);
+                assert_eq!(loaded, 3);
+                assert!(!transition.commit(target));
+                assert_eq!(transition.committed_center(), start);
+                assert!(
+                    resident
+                        .iter()
+                        .any(|position| *position == ChunkPos::new(-1, 0))
+                );
+                resident.retain(|position| window.contains(target, *position));
+                assert_eq!(resident.len(), 9);
+                assert!(transition.finish_mesh_preflight(target, true));
+                assert!(transition.commit(target));
+                break;
+            }
+            other => panic!("unexpected streaming step: {other:?}"),
+        }
+    }
+    assert_eq!(transition.committed_center(), target);
+}
+
+#[test]
+fn failed_target_mesh_preflight_keeps_chunks_resident_and_center_uncommitted() {
+    let start = ChunkPos::new(0, 0);
+    let target = ChunkPos::new(1, 0);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut transition = StreamingTransition::new(start);
+    transition.begin(target);
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(2, 2, 2 * 8192, 2)).unwrap();
+    let old_handle = ready_empty_chunk(&mut chunks, start);
+    let mut resident = [start, ChunkPos::new(99, 99)];
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(99, 99); 1];
+
+    assert_eq!(
+        transition
+            .plan_step(window, &resident[..1], &mut loads, &mut evictions, 0)
+            .unwrap(),
+        StreamingStep::LoadChunk {
+            center: target,
+            position: target,
+            evict_count: 1,
+        }
+    );
+    let target_handle = ready_empty_chunk(&mut chunks, target);
+    chunks
+        .set_block(BlockPos::new(17, 1, 1), BlockState::from_raw(18))
+        .unwrap();
+    resident[1] = target;
+
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 0)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(evictions, [start]);
+    assert_eq!(
+        ChunkMesh::build(&chunks, target_handle, 0, 8192),
+        Err(ChunkMeshError::UnsupportedBlockState(BlockState::from_raw(
+            18
+        )))
+    );
+
+    assert!(!transition.finish_mesh_preflight(target, false));
+    assert!(!transition.commit(target));
+    assert_eq!(transition.committed_center(), start);
+    assert_eq!(chunks.position(old_handle), Ok(start));
+    assert_eq!(chunks.position(target_handle), Ok(target));
+}
+
+fn ready_empty_chunk(
+    chunks: &mut ChunkStore,
+    position: ChunkPos,
+) -> rustcraft_core::chunks::ChunkHandle {
+    let handle = chunks.request_chunk(position).unwrap();
+    chunks.enqueue_generation(handle).unwrap();
+    let job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for state in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, state).unwrap();
+    }
+    handle
+}
+
+#[test]
 fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
     let center = ChunkPos::new(0, 0);
     let target = ChunkPos::new(1, 0);
@@ -252,6 +429,21 @@ fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
         .unwrap();
     chunks.mark_saved_after_commit(handle).unwrap();
     chunks.evict_clean(handle).unwrap();
+    let target_handle = ready_empty_chunk(&mut chunks, target);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(88, 88); 1];
+    assert_eq!(
+        transition
+            .plan_step(window, &[target], &mut loads, &mut evictions, 120)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 0,
+        }
+    );
+    assert!(transition.finish_mesh_preflight(target, true));
     assert!(transition.commit(target));
     assert_eq!(transition.committed_center(), target);
+    assert_eq!(chunks.position(target_handle), Ok(target));
 }
