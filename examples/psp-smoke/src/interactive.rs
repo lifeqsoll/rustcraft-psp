@@ -985,16 +985,18 @@ impl InteractiveWorld {
             }
         }
 
-        if let Err(error) = preflight_window_meshes(self, center) {
-            self.streaming_transition
-                .finish_mesh_preflight(center, false);
-            return Err(error);
-        }
-        if !self
-            .streaming_transition
-            .finish_mesh_preflight(center, true)
-        {
-            return Err(invalid_error(Operation::Memory));
+        let preflight = {
+            let transition = &mut self.streaming_transition;
+            let chunks = &self.chunks;
+            let chunk_handles = &self.chunk_handles;
+            transition.preflight_meshes(center, || {
+                preflight_window_meshes(chunks, chunk_handles, self.window, center)
+            })
+        };
+        match preflight {
+            Ok(true) => {}
+            Ok(false) => return Err(invalid_error(Operation::Memory)),
+            Err(error) => return Err(error),
         }
         self.clear_meshes(renderer)?;
         for handle in outgoing_handles[..evict_count]
@@ -1476,23 +1478,27 @@ fn block_coordinate(value: f64) -> PlatformResult<i32> {
     Ok(floored as i32)
 }
 
-fn preflight_window_meshes(world: &InteractiveWorld, center: ChunkPos) -> PlatformResult<()> {
+fn preflight_window_meshes(
+    chunks: &ChunkStore,
+    chunk_handles: &[ChunkHandle],
+    window: ChunkWindow,
+    center: ChunkPos,
+) -> PlatformResult<()> {
     let mut mesh_count = 0_usize;
-    for &chunk in &world.chunk_handles {
-        let position = world.chunks.position(chunk).map_err(chunk_error)?;
-        if !world.window.contains(center, position) {
+    for &chunk in chunk_handles {
+        let position = chunks.position(chunk).map_err(chunk_error)?;
+        if !window.contains(center, position) {
             continue;
         }
         for section_y in 0..16 {
-            if world
-                .chunks
+            if chunks
                 .section_storage_kind(chunk, section_y)
                 .map_err(chunk_error)?
                 .is_none()
             {
                 continue;
             }
-            let mesh = ChunkMesh::build(&world.chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
+            let mesh = ChunkMesh::build(chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
                 .map_err(mesh_error)?;
             mesh_count += usize::from(!mesh.vertices().is_empty());
             mesh_count += usize::from(!mesh.cutout_vertices().is_empty());

@@ -165,9 +165,17 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
     };
     assert_eq!(commit_evict_count, 3);
 
-    let preflight_mesh_count = mesh_count_for_window(&chunks, &handles, window, target_center);
-    assert!(preflight_mesh_count <= RUNTIME_MESH_CAPACITY);
-    assert!(streaming.finish_mesh_preflight(target_center, true));
+    assert_eq!(
+        streaming.preflight_meshes(target_center, || {
+            let mesh_count = mesh_count_for_window(&chunks, &handles, window, target_center);
+            if mesh_count <= RUNTIME_MESH_CAPACITY {
+                Ok(())
+            } else {
+                Err(mesh_count)
+            }
+        }),
+        Ok(true)
+    );
 
     let mut committed_handles = Vec::with_capacity(9);
     for handle in handles {

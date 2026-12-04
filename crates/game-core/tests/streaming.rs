@@ -296,7 +296,10 @@ fn transition_plan_loads_one_chunk_at_a_time_and_requires_preflight_before_commi
                 );
                 resident.retain(|position| window.contains(target, *position));
                 assert_eq!(resident.len(), 9);
-                assert!(transition.finish_mesh_preflight(target, true));
+                assert_eq!(
+                    transition.preflight_meshes(target, || Ok::<_, ()>(())),
+                    Ok(true)
+                );
                 assert!(transition.commit(target));
                 break;
             }
@@ -346,13 +349,13 @@ fn failed_target_mesh_preflight_keeps_chunks_resident_and_center_uncommitted() {
     );
     assert_eq!(evictions, [start]);
     assert_eq!(
-        ChunkMesh::build(&chunks, target_handle, 0, 8192),
+        transition.preflight_meshes(target, || {
+            ChunkMesh::build(&chunks, target_handle, 0, 8192).map(|_| ())
+        }),
         Err(ChunkMeshError::UnsupportedBlockState(BlockState::from_raw(
             18
         )))
     );
-
-    assert!(!transition.finish_mesh_preflight(target, false));
     assert!(!transition.commit(target));
     assert_eq!(transition.committed_center(), start);
     assert_eq!(chunks.position(old_handle), Ok(start));
@@ -442,7 +445,10 @@ fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
             evict_count: 0,
         }
     );
-    assert!(transition.finish_mesh_preflight(target, true));
+    assert_eq!(
+        transition.preflight_meshes(target, || Ok::<_, ()>(())),
+        Ok(true)
+    );
     assert!(transition.commit(target));
     assert_eq!(transition.committed_center(), target);
     assert_eq!(chunks.position(target_handle), Ok(target));

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustcraft_core::blocks::BlockState;
+use rustcraft_core::chunk_mesh::ChunkMesh;
 use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig};
+use rustcraft_core::streaming::{ChunkWindow, StreamingStep, StreamingTransition};
 use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
 use rustcraft_core::worldgen::LegacyWorldType;
 use rustcraft_core::worldgen::terrain::LegacyOverworldGenerator;
@@ -391,6 +393,181 @@ fn generated_world_files_and_anvil_chunk_reload_from_a_host_directory() {
     assert_eq!(
         export_chunk_block_arrays(&reloaded_chunks, imported.handle).unwrap(),
         expected_saved_blocks.expect("saved chunk generated")
+    );
+}
+
+#[test]
+fn streaming_loads_saved_neighbor_across_signed_region_boundary() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("STREAM").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+
+    let old_position = ChunkPos::new(-1, 0);
+    let target_position = ChunkPos::new(0, 0);
+    let mut generator = LegacyOverworldGenerator::new(3, LegacyWorldType::Default).unwrap();
+    let mut generated = ChunkStore::new(WORLD_CONFIG).unwrap();
+    let mut expected_target = None;
+    let mut opacity = [0; 4096];
+    for (block_id, value) in opacity.iter_mut().enumerate().skip(1) {
+        if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
+            *value = properties.light_opacity;
+        }
+    }
+
+    for position in [old_position, target_position] {
+        let handle = generated.request_chunk(position).unwrap();
+        generator
+            .populate_chunk_store(&mut generated, handle, position)
+            .unwrap();
+        for next in [
+            ChunkLifecycle::Lighting,
+            ChunkLifecycle::MeshPending,
+            ChunkLifecycle::Ready,
+        ] {
+            generated.advance_lifecycle(handle, next).unwrap();
+        }
+        let blocks = export_chunk_block_arrays(&generated, handle).unwrap();
+        if position == target_position {
+            expected_target = Some(blocks.clone());
+        }
+        let document = build_legacy_generated_chunk_nbt(
+            vec![LegacyGeneratedChunkData {
+                blocks,
+                biomes: generator
+                    .biome_ids_for_chunk(position.x, position.z)
+                    .unwrap(),
+            }],
+            17,
+            &opacity,
+            NbtLimits::DEFAULT,
+        )
+        .unwrap()
+        .remove(0);
+        let region_position = position.region_and_local().0;
+        let region_path = format!(
+            "{}/r.{}.{}.mca",
+            paths.region_dir(),
+            region_position.x,
+            region_position.z
+        );
+        let empty_region = vec![0; 8192];
+        let file = storage
+            .open(
+                &region_path,
+                OpenOptions {
+                    read: false,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    append: false,
+                },
+            )
+            .unwrap();
+        write_all(&mut storage, file, &empty_region).unwrap();
+        storage.flush(file).unwrap();
+        storage.close(file).unwrap();
+        let plan = prepare_chunk_write(
+            &empty_region,
+            region_position,
+            position,
+            &document,
+            17,
+            RegionWriteLimits::DEFAULT,
+        )
+        .unwrap();
+        commit_region_write(
+            &mut storage,
+            &region_path,
+            &format!("{region_path}.journal"),
+            &format!("{region_path}.journal.tmp"),
+            &empty_region,
+            &plan,
+            RegionLimits::DEFAULT,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(old_position.region_and_local().0, RegionPos::new(-1, 0));
+    assert_eq!(target_position.region_and_local().0, RegionPos::new(0, 0));
+
+    let mut runtime_chunks = ChunkStore::new(WORLD_CONFIG).unwrap();
+    let read_saved_chunk =
+        |storage: &mut HostStorage, chunks: &mut ChunkStore, position: ChunkPos| {
+            let region_position = position.region_and_local().0;
+            let region_path = format!(
+                "{}/r.{}.{}.mca",
+                paths.region_dir(),
+                region_position.x,
+                region_position.z
+            );
+            let mut buffer = vec![0; RegionLimits::DEFAULT.max_file_bytes];
+            let length = read_region_snapshot_recovering(
+                storage,
+                &region_path,
+                &format!("{region_path}.journal"),
+                &mut buffer,
+                RegionLimits::DEFAULT,
+            )
+            .unwrap();
+            let report = import_region_chunk(&buffer[..length], position, chunks).unwrap();
+            for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+                chunks.advance_lifecycle(report.handle, next).unwrap();
+            }
+            report.handle
+        };
+    let old_handle = read_saved_chunk(&mut storage, &mut runtime_chunks, old_position);
+    let mut transition = StreamingTransition::new(old_position);
+    transition.begin(target_position);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut resident = [old_position, ChunkPos::new(99, 99)];
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(88, 88); 1];
+    assert_eq!(
+        transition
+            .plan_step(window, &resident[..1], &mut loads, &mut evictions, 0)
+            .unwrap(),
+        StreamingStep::LoadChunk {
+            center: target_position,
+            position: target_position,
+            evict_count: 1,
+        }
+    );
+    let target_handle = read_saved_chunk(&mut storage, &mut runtime_chunks, target_position);
+    resident[1] = target_position;
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 0)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target_position,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(evictions, [old_position]);
+
+    assert_eq!(
+        transition.preflight_meshes(target_position, || {
+            for section_y in 0..16 {
+                if runtime_chunks
+                    .section_storage_kind(target_handle, section_y)
+                    .unwrap()
+                    .is_some()
+                {
+                    ChunkMesh::build(&runtime_chunks, target_handle, section_y, 8192).unwrap();
+                }
+            }
+            Ok::<_, ()>(())
+        }),
+        Ok(true)
+    );
+    runtime_chunks.evict_clean(old_handle).unwrap();
+    assert!(transition.commit(target_position));
+    assert_eq!(transition.committed_center(), target_position);
+    assert_eq!(runtime_chunks.position(target_handle), Ok(target_position));
+    assert_eq!(
+        export_chunk_block_arrays(&runtime_chunks, target_handle).unwrap(),
+        expected_target.expect("target chunk was generated")
     );
 }
 

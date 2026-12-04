@@ -141,10 +141,30 @@ impl StreamingTransition {
         })
     }
 
-    /// Records whether target-window mesh preflight succeeded for the latest
-    /// plan. A failure clears commit readiness so eviction and center commit
-    /// stay unavailable.
-    pub fn finish_mesh_preflight(&mut self, center: ChunkPos, succeeded: bool) -> bool {
+    /// Runs target-window mesh preflight for the latest ready plan. A failure
+    /// clears commit readiness, so callers cannot proceed to eviction or
+    /// center commit. The same gate is used by the runtime and host fixtures.
+    pub fn preflight_meshes<E>(
+        &mut self,
+        center: ChunkPos,
+        preflight: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.target_center != Some(center)
+            || self.commit_candidate != Some(center)
+            || self.blocked_position.is_some()
+        {
+            return Ok(false);
+        }
+        match preflight() {
+            Ok(()) => Ok(self.finish_mesh_preflight(center, true)),
+            Err(error) => {
+                self.finish_mesh_preflight(center, false);
+                Err(error)
+            }
+        }
+    }
+
+    fn finish_mesh_preflight(&mut self, center: ChunkPos, succeeded: bool) -> bool {
         if self.target_center != Some(center)
             || self.commit_candidate != Some(center)
             || self.blocked_position.is_some()
