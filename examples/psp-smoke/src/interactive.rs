@@ -29,17 +29,20 @@ use rustcraft_core::{
     },
 };
 use rustcraft_platform_api::{
-    Buttons, Camera, Clock, Diagnostics, FrameMetrics, HeapAccounting, InputState, InputTracker,
-    Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock, OpenOptions, Operation,
-    PlatformError, PlatformResult, RenderPass, RenderVertex, Renderer, SeekFrom, Storage,
-    TextureData, TextureFormat,
+    Buttons, Camera, Clock, Diagnostics, ErrorKind, FrameMetrics, HeapAccounting, InputState,
+    InputTracker, Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock, OpenOptions,
+    Operation, PlatformError, PlatformResult, RenderPass, RenderVertex, Renderer, SeekFrom,
+    Storage, TextureData, TextureFormat,
     input_mapper::{ControllerMapper, InputContext},
     read_exact, write_all,
 };
 use rustcraft_platform_psp::{
     PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
 };
-use rustcraft_save_anvil::{ChunkImportError, RegionLimits, import_region_chunk};
+use rustcraft_save_anvil::{
+    ChunkImportError, CompressionLimits, LegacyWorldData, LegacyWorldPaths, NbtLimits, NbtString,
+    RegionLimits, WorldDirectoryError, import_region_chunk,
+};
 
 const CHUNK_WINDOW_RADIUS: u8 = 1;
 const CHUNK_WINDOW_CHUNKS: usize = 9;
@@ -56,6 +59,7 @@ const LOG_MAX_BYTES: u64 = 256 * 1024;
 const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
 const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
 const REGION_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/";
+const GENERATED_WORLD_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/CREATIVE";
 const TEXTURE_ATLAS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
@@ -88,6 +92,12 @@ struct InteractiveWorld {
 struct CachedRegion {
     position: RegionPos,
     bytes: Vec<u8>,
+}
+
+struct GeneratedWorldSession {
+    paths: LegacyWorldPaths,
+    seed: i64,
+    created: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -785,15 +795,108 @@ fn sync_heap_usage(
     Ok(())
 }
 
-fn player_chunk(position: DVec3) -> PlatformResult<ChunkPos> {
-    fn block(value: f64) -> PlatformResult<i32> {
-        let floored = libm::floor(value);
-        if !floored.is_finite() || floored < f64::from(i32::MIN) || floored > f64::from(i32::MAX) {
-            return Err(invalid_error(Operation::Memory));
-        }
-        Ok(floored as i32)
+fn generated_world_data(
+    seed: i64,
+    spawn: DVec3,
+    last_played: i64,
+) -> PlatformResult<LegacyWorldData> {
+    Ok(LegacyWorldData {
+        seed,
+        generator_name: NbtString::from_utf8("default"),
+        generator_version: 1,
+        generator_options: NbtString::default(),
+        game_type: 1,
+        map_features: true,
+        spawn_x: block_coordinate(spawn.x)?,
+        spawn_y: block_coordinate(spawn.y)?,
+        spawn_z: block_coordinate(spawn.z)?,
+        time: 0,
+        day_time: 0,
+        size_on_disk: 0,
+        last_played,
+        level_name: NbtString::from_utf8("RustCraft Creative"),
+        version: 19133,
+        rain_time: 0,
+        raining: false,
+        thunder_time: 0,
+        thundering: false,
+        hardcore: false,
+        allow_commands: true,
+        initialized: true,
+        game_rules: Vec::new(),
+        player: None,
+    })
+}
+
+fn save_generated_world_metadata(
+    storage: &mut PspStorage,
+    session: &GeneratedWorldSession,
+    spawn: DVec3,
+    last_played: i64,
+) -> PlatformResult<()> {
+    session
+        .paths
+        .save_world_data(
+            storage,
+            generated_world_data(session.seed, spawn, last_played)?,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .map_err(|error| world_directory_error(error, Operation::Write))
+}
+
+fn world_directory_error(error: WorldDirectoryError, operation: Operation) -> PlatformError {
+    match error {
+        WorldDirectoryError::Storage(error) => error,
+        _ => invalid_error(operation),
     }
-    Ok(BlockPos::new(block(position.x)?, 0, block(position.z)?).chunk())
+}
+
+fn wall_clock_unix_millis() -> PlatformResult<i64> {
+    let mut date = core::mem::MaybeUninit::<psp::sys::ScePspDateTime>::uninit();
+    // SAFETY: `date` points to writable storage for the PSP RTC result.
+    let result = unsafe { psp::sys::sceRtcGetCurrentClock(date.as_mut_ptr(), 0) };
+    if result < 0 {
+        return Err(PlatformError::new(
+            Operation::Clock,
+            ErrorKind::Backend,
+            result,
+        ));
+    }
+    // SAFETY: a successful RTC call initializes the full date structure.
+    let date = unsafe { date.assume_init() };
+    let mut seconds = 0_u64;
+    // SAFETY: `date` is a valid PSP date and `seconds` is writable.
+    let result = unsafe { psp::sys::sceRtcGetTime64_t(&date, &mut seconds) };
+    if result < 0 {
+        return Err(PlatformError::new(
+            Operation::Clock,
+            ErrorKind::Backend,
+            result,
+        ));
+    }
+    let millis = seconds
+        .checked_mul(1_000)
+        .and_then(|value| value.checked_add(u64::from(date.microseconds / 1_000)))
+        .ok_or_else(|| invalid_error(Operation::Clock))?;
+    i64::try_from(millis).map_err(|_| invalid_error(Operation::Clock))
+}
+
+fn player_chunk(position: DVec3) -> PlatformResult<ChunkPos> {
+    Ok(BlockPos::new(
+        block_coordinate(position.x)?,
+        0,
+        block_coordinate(position.z)?,
+    )
+    .chunk())
+}
+
+fn block_coordinate(value: f64) -> PlatformResult<i32> {
+    let floored = libm::floor(value);
+    if !floored.is_finite() || floored < f64::from(i32::MIN) || floored > f64::from(i32::MAX) {
+        return Err(invalid_error(Operation::Memory));
+    }
+    Ok(floored as i32)
 }
 
 fn preflight_window_meshes(world: &InteractiveWorld, center: ChunkPos) -> PlatformResult<()> {
@@ -984,16 +1087,55 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let initial_memory = initial_diagnostics.memory_snapshot()?;
     let mut stats = RuntimeStats::new(started, initial_memory);
     log.flush(storage);
+    let generated_session = if cfg!(feature = "generated-world") {
+        let now_millis = wall_clock_unix_millis()?;
+        let paths = LegacyWorldPaths::new(GENERATED_WORLD_PATH)
+            .map_err(|error| world_directory_error(error, Operation::Open))?;
+        let opened = paths
+            .open_or_initialize_world(
+                storage,
+                generated_world_data(RUNTIME_WORLD_SEED, DVec3::new(0.5, 64.0, 0.5), now_millis)?,
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .map_err(|error| world_directory_error(error, Operation::Open))?;
+        paths
+            .write_session_lock(storage, now_millis)
+            .map_err(|error| world_directory_error(error, Operation::Write))?;
+        log.line(
+            storage,
+            format_args!(
+                "world_metadata,created={},seed={},path={GENERATED_WORLD_PATH}",
+                opened.created, opened.seed
+            ),
+        );
+        Some(GeneratedWorldSession {
+            paths,
+            seed: opened.seed,
+            created: opened.created,
+        })
+    } else {
+        None
+    };
+    let generated_seed = generated_session
+        .as_ref()
+        .map_or(RUNTIME_WORLD_SEED, |session| session.seed);
     let (mut world, spawn) = if cfg!(feature = "generated-world") {
         log.line(
             storage,
-            format_args!("session,world_mode=generated,seed={RUNTIME_WORLD_SEED}"),
+            format_args!("session,world_mode=generated,seed={generated_seed}"),
         );
-        InteractiveWorld::build_generated(RUNTIME_WORLD_SEED, storage, log)?
+        InteractiveWorld::build_generated(generated_seed, storage, log)?
     } else {
         log.line(storage, "session,world_mode=saved_anvil");
         InteractiveWorld::build_saved(storage, &mut heap, log)?
     };
+    if let Some(session) = generated_session.as_ref()
+        && session.created
+    {
+        let now_millis = wall_clock_unix_millis()?;
+        save_generated_world_metadata(storage, session, spawn, now_millis)?;
+    }
     log.line(storage, "startup,stage=world_ready");
     log.flush(storage);
     log.line(storage, "startup,stage=renderer_begin");
@@ -1691,6 +1833,17 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     }
 
     let snapshot = player.snapshot().map_err(player_error)?;
+    if let Some(session) = generated_session.as_ref() {
+        let now_millis = wall_clock_unix_millis()?;
+        save_generated_world_metadata(storage, session, spawn, now_millis)?;
+        log.line(
+            storage,
+            format_args!(
+                "world_metadata,saved=true,seed={},reason=clean_exit",
+                session.seed
+            ),
+        );
+    }
     log.line(
         storage,
         format_args!(

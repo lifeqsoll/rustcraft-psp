@@ -456,6 +456,86 @@ fn world_seed_load_recovers_from_a_corrupt_primary_metadata_file() {
     );
 }
 
+#[test]
+fn world_directory_initializes_once_and_reuses_its_saved_seed() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("WORLD").unwrap();
+
+    let first = paths
+        .open_or_initialize_world(
+            &mut storage,
+            world_data(Vec::new()),
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(first.seed, 3);
+    assert!(first.created);
+
+    let mut ignored_defaults = world_data(Vec::new());
+    ignored_defaults.seed = 99;
+    let second = paths
+        .open_or_initialize_world(
+            &mut storage,
+            ignored_defaults,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(second.seed, 3);
+    assert!(!second.created);
+}
+
+#[test]
+fn existing_world_with_unreadable_seed_is_not_replaced_by_defaults() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("WORLD").unwrap();
+    paths
+        .open_or_initialize_world(
+            &mut storage,
+            world_data(Vec::new()),
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+
+    let file = storage
+        .open(
+            paths.level_dat(),
+            OpenOptions {
+                read: false,
+                write: true,
+                create: false,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    write_all(&mut storage, file, b"corrupt existing world").unwrap();
+    storage.flush(file).unwrap();
+    storage.close(file).unwrap();
+
+    let mut replacement_defaults = world_data(Vec::new());
+    replacement_defaults.seed = 99;
+    assert!(
+        paths
+            .open_or_initialize_world(
+                &mut storage,
+                replacement_defaults,
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .is_err()
+    );
+    assert!(
+        paths
+            .load_world_seed(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+            .is_err()
+    );
+}
+
 fn world_data(
     player: Vec<rustcraft_save_anvil::NamedTag>,
 ) -> rustcraft_save_anvil::LegacyWorldData {

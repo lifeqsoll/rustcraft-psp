@@ -1,12 +1,12 @@
 # Creative generated-world flight test
 
-This native Rust PSP EBOOT is built with the `generated-world` profile. It creates a seed-3 3×3 world window and enables the currently verified Creative flight slice. It is a partial playable build, not complete Minecraft gameplay.
+This native Rust PSP EBOOT is built with the `generated-world` profile. On first run it initializes an isolated Creative world with seed 3; later runs read the saved seed before generating the 3×3 window. It enables the currently verified Creative flight slice. It is a partial playable build, not complete Minecraft gameplay.
 
 ## Install and launch
 
 1. Copy the complete `RustCraft-PSP-Creative-Flight-Test` folder to `ms0:/PSP/GAME/`.
 2. Prepare the 1.5.2 block atlas from your own verified local client JAR with `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The output is `.agent-private/staging/texture-atlas/atlas.rgba`; the tool requires the verified JAR hash.
-3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/` and copy the atlas to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`. This generated profile does not need a region file.
+3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/` and copy the atlas to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`. This generated profile does not need a region file. It stores its own `level.dat` and `session.lock` under `ms0:/PSP/SAVEDATA/RUSTCFT1/CREATIVE/`; the imported `WORLD/` folder remains separate.
 4. On the PSP, open **Game → Memory Stick** and launch the EBOOT. The atlas must be present and valid.
 
 ## Controls
@@ -32,4 +32,4 @@ The gameplay Cross/Circle swap applies only in the world. Menu button behavior r
 
 ## Known limits
 
-The generated terrain currently covers only the verified base/surface pass for the seed-3 runtime profile. Flight uses the original 1.5.2 double-tap window, air speed, and vertical momentum damping. The basic picker exposes nine currently rendered blocks; Cross equips one and L equips a 64-item stack into the selected slot. Stack transfers, splitting, quick-transfer, item drops, the complete Creative catalog, saved inventory, durable world creation/saving, full Java world-generation parity, remaining block shapes, lighting integration, fluids, survival rules, entities, redstone, dimensions, sound, and full Minecraft menus remain incomplete. Exact sneak eye-height transitions and ordinary ground sneaking also remain incomplete. The native EBOOT cross-build passed; this package has not been tested on a physical PSP-3000. PPSSPP smoke evidence, if recorded, does not count as hardware validation.
+The generated terrain currently covers only the verified base/surface pass for the stored seed. The runtime creates `level.dat` and writes seed/spawn/last-played metadata on clean exit, but does not yet save player position, inventory or block edits into Anvil chunks; PSP/PPSSPP save-and-reopen behavior remains unverified. Flight uses the original 1.5.2 double-tap window, air speed, and vertical momentum damping. The basic picker exposes nine currently rendered blocks; Cross equips one and L equips a 64-item stack into the selected slot. Stack transfers, splitting, quick-transfer, item drops, the complete Creative catalog, full Java world-generation parity, remaining block shapes, lighting integration, fluids, survival rules, entities, redstone, dimensions, sound, and full Minecraft menus remain incomplete. Exact sneak eye-height transitions and ordinary ground sneaking also remain incomplete. The native EBOOT cross-build passed; this package has not been tested on a physical PSP-3000. PPSSPP smoke evidence, if recorded, does not count as hardware validation.

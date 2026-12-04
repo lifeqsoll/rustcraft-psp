@@ -38,6 +38,13 @@ pub struct LegacyWorldPaths {
     session_lock: String,
 }
 
+/// Seed returned when a world directory is opened or initialized.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LegacyWorldOpen {
+    pub seed: i64,
+    pub created: bool,
+}
+
 /// Invalid world paths, storage failures, or invalid world/player NBT.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorldDirectoryError {
@@ -135,6 +142,35 @@ impl LegacyWorldPaths {
             ensure_directory(storage, path)?;
         }
         Ok(())
+    }
+
+    /// Open an existing world or create metadata exactly once for a new
+    /// directory. Existing but unreadable metadata is returned as an error;
+    /// it is never replaced by the caller's defaults.
+    pub fn open_or_initialize_world<S: Storage>(
+        &self,
+        storage: &mut S,
+        initial_world: LegacyWorldData,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<LegacyWorldOpen, WorldDirectoryError> {
+        let (parent, name) = split_parent(&self.root);
+        if directory_contains(storage, parent, name)? {
+            self.create_layout(storage)?;
+            let seed = self.load_world_seed(storage, nbt_limits, compression_limits)?;
+            return Ok(LegacyWorldOpen {
+                seed,
+                created: false,
+            });
+        }
+
+        self.create_layout(storage)?;
+        let seed = initial_world.seed;
+        self.save_world_data(storage, initial_world, nbt_limits, compression_limits)?;
+        Ok(LegacyWorldOpen {
+            seed,
+            created: true,
+        })
     }
 
     /// Write a complete explicit WorldData snapshot through a flushed staging
@@ -496,6 +532,31 @@ fn ensure_directory<S: Storage>(storage: &mut S, path: &str) -> Result<(), World
         None => storage
             .create_dir(path)
             .map_err(WorldDirectoryError::Storage),
+    }
+}
+
+fn directory_contains<S: Storage>(
+    storage: &mut S,
+    parent: &str,
+    name: &str,
+) -> Result<bool, WorldDirectoryError> {
+    let directory = storage.open_dir(parent)?;
+    let result = (|| {
+        let mut entry = DirectoryEntry::new();
+        loop {
+            if !storage.read_dir(directory, &mut entry)? {
+                return Ok(false);
+            }
+            if entry.name() == name.as_bytes() {
+                return Ok(entry.is_directory);
+            }
+        }
+    })();
+    let close = storage.close_dir(directory);
+    match (result, close) {
+        (Err(error), _) => Err(WorldDirectoryError::Storage(error)),
+        (Ok(_), Err(error)) => Err(WorldDirectoryError::Storage(error)),
+        (Ok(found), Ok(())) => Ok(found),
     }
 }
 
