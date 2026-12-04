@@ -5,16 +5,19 @@ use alloc::vec::Vec;
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunks::{BlockQuery, ChunkLifecycle, ChunkStore, ChunkStoreConfig};
 use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
+use rustcraft_core::worldgen::LegacyWorldType;
+use rustcraft_core::worldgen::terrain::LegacyOverworldGenerator;
 use rustcraft_platform_api::{
     DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage,
 };
 use rustcraft_save_anvil::{
-    ChunkSaveError, CompactionError, CompressionKind, LegacyChunkNbtMetadata,
-    LegacySectionLightArrays, NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits,
-    RegionWriteLimits, Tag, TransactionError, build_legacy_chunk_nbt,
-    commit_chunk_block_edit_from_storage, commit_region_write, compact_region,
-    export_chunk_block_arrays, import_region_chunk, prepare_chunk_write,
-    read_region_snapshot_recovering, recover_region_compaction, recover_region_write,
+    ChunkSaveError, CompactionError, CompressionKind, CompressionLimits, LegacyChunkNbtMetadata,
+    LegacyGeneratedChunkData, LegacySectionLightArrays, NamedTag, NbtLimits, NbtString, RegionFile,
+    RegionLimits, RegionWriteLimits, Tag, TransactionError, build_legacy_chunk_nbt,
+    build_legacy_generated_chunk_nbt, commit_chunk_block_edit_from_storage, commit_region_write,
+    compact_region, decode, decompress, export_chunk_block_arrays, import_region_chunk,
+    prepare_chunk_write, read_region_snapshot_recovering, recover_region_compaction,
+    recover_region_write,
 };
 
 const SECTOR_BYTES: usize = 4096;
@@ -284,6 +287,14 @@ fn chunk_nbt() -> NamedTag {
             ]),
         )]),
     )
+}
+
+fn compound_field<'a>(fields: &'a [NamedTag], name: &str) -> &'a Tag {
+    fields
+        .iter()
+        .find(|field| field.name == NbtString::from_utf8(name))
+        .map(|field| &field.payload)
+        .unwrap_or_else(|| panic!("missing NBT field {name}"))
 }
 
 fn set_record(bytes: &mut [u8], x: u8, z: u8, sector: u32, timestamp: u32) {
@@ -564,6 +575,168 @@ fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
     );
     assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Ready));
     assert!(!chunks.is_dirty(handle).unwrap());
+}
+
+#[test]
+fn seeded_base_terrain_anvil_records_roundtrip_with_computed_metadata() {
+    const SEED: i64 = 3;
+    const WINDOW_ORIGIN: ChunkPos = ChunkPos::new(-35, -3);
+    const WORLD_CONFIG: ChunkStoreConfig = ChunkStoreConfig::new(9, 9 * 16, 9 * 16 * 8192, 0);
+
+    let mut generator = LegacyOverworldGenerator::new(SEED, LegacyWorldType::Default).unwrap();
+    let mut source = ChunkStore::new(WORLD_CONFIG).unwrap();
+    let mut handles = Vec::new();
+    let mut generated = Vec::new();
+    for local_z in 0..3 {
+        for local_x in 0..3 {
+            let position = ChunkPos::new(WINDOW_ORIGIN.x + local_x, WINDOW_ORIGIN.z + local_z);
+            let handle = source.request_chunk(position).unwrap();
+            generator
+                .populate_chunk_store(&mut source, handle, position)
+                .unwrap();
+            for next in [
+                ChunkLifecycle::Lighting,
+                ChunkLifecycle::MeshPending,
+                ChunkLifecycle::Ready,
+            ] {
+                source.advance_lifecycle(handle, next).unwrap();
+            }
+            generated.push(LegacyGeneratedChunkData {
+                blocks: export_chunk_block_arrays(&source, handle).unwrap(),
+                biomes: generator
+                    .biome_ids_for_chunk(position.x, position.z)
+                    .unwrap(),
+            });
+            handles.push(handle);
+        }
+    }
+
+    let mut opacity_by_block_id = [0_u8; 4096];
+    for (block_id, opacity) in opacity_by_block_id.iter_mut().enumerate().skip(1) {
+        if let Some(properties) =
+            rustcraft_save_anvil::legacy_152_block_light_properties(block_id as u16)
+        {
+            *opacity = properties.light_opacity;
+        }
+    }
+    let expected_biomes: Vec<_> = generated.iter().map(|chunk| chunk.biomes.clone()).collect();
+    let documents =
+        build_legacy_generated_chunk_nbt(generated, 0, &opacity_by_block_id, NbtLimits::DEFAULT)
+            .unwrap();
+    assert_eq!(documents.len(), 9);
+    for (index, document) in documents.iter().enumerate() {
+        let Tag::Compound(root_fields) = &document.payload else {
+            panic!("generated chunk root must be a compound");
+        };
+        let Tag::Compound(level_fields) = compound_field(root_fields, "Level") else {
+            panic!("generated chunk Level must be a compound");
+        };
+        assert_eq!(compound_field(level_fields, "LastUpdate"), &Tag::Long(0));
+        assert_eq!(
+            compound_field(level_fields, "TerrainPopulated"),
+            &Tag::Byte(0)
+        );
+        assert!(matches!(
+            compound_field(level_fields, "HeightMap"),
+            Tag::IntArray(values) if values.len() == 256
+        ));
+        assert_eq!(
+            compound_field(level_fields, "Biomes"),
+            &Tag::ByteArray(expected_biomes[index].clone())
+        );
+        for list_name in ["Entities", "TileEntities"] {
+            assert!(matches!(
+                compound_field(level_fields, list_name),
+                Tag::List { values, .. } if values.is_empty()
+            ));
+        }
+        assert!(
+            !level_fields
+                .iter()
+                .any(|field| field.name == NbtString::from_utf8("TileTicks"))
+        );
+        let Tag::List { values, .. } = compound_field(level_fields, "Sections") else {
+            panic!("generated chunk Sections must be a list");
+        };
+        for section in values {
+            let Tag::Compound(section_fields) = section else {
+                panic!("generated section must be a compound");
+            };
+            for light_name in ["BlockLight", "SkyLight"] {
+                assert!(matches!(
+                    compound_field(section_fields, light_name),
+                    Tag::ByteArray(values) if values.len() == 2048
+                ));
+            }
+            assert!(matches!(
+                compound_field(section_fields, "BlockLight"),
+                Tag::ByteArray(values) if values.iter().all(|value| *value == 0)
+            ));
+        }
+    }
+
+    let mut storage = MemoryStorage::with_region(vec![0; SECTOR_BYTES * 2]);
+    let region_position = RegionPos::new(-2, -1);
+    let mut snapshot = storage.get(REGION_PATH).unwrap().to_vec();
+    for (index, document) in documents.iter().enumerate() {
+        let position = ChunkPos::new(
+            WINDOW_ORIGIN.x + (index % 3) as i32,
+            WINDOW_ORIGIN.z + (index / 3) as i32,
+        );
+        let plan = prepare_chunk_write(
+            &snapshot,
+            region_position,
+            position,
+            document,
+            0,
+            RegionWriteLimits::DEFAULT,
+        )
+        .unwrap();
+        commit_region_write(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            &snapshot,
+            &plan,
+            RegionLimits::DEFAULT,
+        )
+        .unwrap();
+        snapshot = storage.get(REGION_PATH).unwrap().to_vec();
+    }
+    assert!(storage.get(JOURNAL_PATH).is_none());
+
+    let saved_region = storage.get(REGION_PATH).unwrap();
+    let parsed_region = RegionFile::parse(saved_region, RegionLimits::DEFAULT).unwrap();
+    let mut restored = ChunkStore::new(WORLD_CONFIG).unwrap();
+    for (index, document) in documents.iter().enumerate() {
+        let position = ChunkPos::new(
+            WINDOW_ORIGIN.x + (index % 3) as i32,
+            WINDOW_ORIGIN.z + (index / 3) as i32,
+        );
+        let (_, local) = position.region_and_local();
+        let record = parsed_region
+            .chunk(local.x(), local.z())
+            .unwrap()
+            .expect("saved generated chunk record");
+        let nbt = decompress(
+            record.compressed_data,
+            record.compression,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(decode(&nbt, NbtLimits::DEFAULT).unwrap(), *document);
+
+        let report = import_region_chunk(saved_region, position, &mut restored).unwrap();
+        for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+            restored.advance_lifecycle(report.handle, next).unwrap();
+        }
+        assert_eq!(
+            export_chunk_block_arrays(&restored, report.handle).unwrap(),
+            export_chunk_block_arrays(&source, handles[index]).unwrap(),
+            "generated block arrays changed at {position:?}"
+        );
+    }
 }
 
 #[test]

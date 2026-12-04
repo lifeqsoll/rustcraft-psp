@@ -1,4 +1,35 @@
+use rustcraft_core::worldgen::terrain::LegacyOverworldGenerator;
 use rustcraft_core::worldgen::{BiomeQuery, BiomeSource, LegacyWorldType};
+
+#[test]
+fn generated_chunk_biome_bytes_match_152_block_biome_fixture() {
+    let row = include_str!("fixtures/mc152-biome-layers-v1.tsv")
+        .lines()
+        .find(|line| line.starts_with("default-negative-blocks-voronoi|"))
+        .expect("the pinned server fixture includes a block-resolution chunk");
+    let fields: Vec<_> = row.split('|').collect();
+    assert_eq!(fields[3], "1");
+    assert_eq!(fields[6..8], ["16", "16"]);
+    let seed = fields[1].parse::<i64>().unwrap();
+    let world_type = match fields[2] {
+        "default" => LegacyWorldType::Default,
+        "largeBiomes" => LegacyWorldType::LargeBiomes,
+        "default_1_1" => LegacyWorldType::Default1_1,
+        other => panic!("unknown world type {other}"),
+    };
+    let chunk_x = fields[4].parse::<i32>().unwrap().div_euclid(16);
+    let chunk_z = fields[5].parse::<i32>().unwrap().div_euclid(16);
+    let expected: Vec<u8> = fields[8]
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    let mut generator = LegacyOverworldGenerator::new(seed, world_type).unwrap();
+
+    assert_eq!(
+        generator.biome_ids_for_chunk(chunk_x, chunk_z).unwrap(),
+        expected
+    );
+}
 
 #[test]
 fn biome_layer_outputs_match_152_reference_fixtures() {

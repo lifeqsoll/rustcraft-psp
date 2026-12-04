@@ -316,6 +316,26 @@ impl LegacyOverworldGenerator {
         Ok(blocks)
     }
 
+    /// Returns the 1.5.2 block-resolution biome IDs stored by a chunk.
+    ///
+    /// The returned 256 bytes are ordered z-major, with local X changing
+    /// fastest, matching the legacy `Biomes` chunk array.
+    pub fn biome_ids_for_chunk(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<Vec<u8>, TerrainGenerationError> {
+        self.biome_source
+            .biome_ids(
+                BiomeQuery::Block,
+                chunk_x.wrapping_mul(CHUNK_EDGE as i32),
+                chunk_z.wrapping_mul(CHUNK_EDGE as i32),
+                CHUNK_EDGE,
+                CHUNK_EDGE,
+            )
+            .map_err(TerrainGenerationError::from)
+    }
+
     /// Applies the original 1.5.2 biome surface replacer and bedrock pass to
     /// the interpolated base terrain.
     pub fn surface_block_ids_for_chunk(
@@ -324,13 +344,7 @@ impl LegacyOverworldGenerator {
         chunk_z: i32,
     ) -> Result<Vec<u8>, TerrainGenerationError> {
         let mut blocks = self.base_block_ids_for_chunk(chunk_x, chunk_z)?;
-        let block_biomes = self.biome_source.biome_ids(
-            BiomeQuery::Block,
-            chunk_x.wrapping_mul(CHUNK_EDGE as i32),
-            chunk_z.wrapping_mul(CHUNK_EDGE as i32),
-            CHUNK_EDGE,
-            CHUNK_EDGE,
-        )?;
+        let block_biomes = self.biome_ids_for_chunk(chunk_x, chunk_z)?;
         let block_origin_x = chunk_x.wrapping_mul(CHUNK_EDGE as i32);
         let block_origin_z = chunk_z.wrapping_mul(CHUNK_EDGE as i32);
         let surface_noise = self.surface_noise.generate_region_3d(

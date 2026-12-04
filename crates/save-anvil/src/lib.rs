@@ -16,6 +16,7 @@ mod chunk_nbt;
 mod chunk_save;
 mod compaction;
 mod compression;
+mod generated_chunk;
 mod height_map;
 mod legacy_152_light_properties;
 mod region;
@@ -39,6 +40,9 @@ pub use chunk_save::{
 };
 pub use compaction::{CompactionError, compact_region, recover_region_compaction};
 pub use compression::{CompressionError, CompressionKind, CompressionLimits, compress, decompress};
+pub use generated_chunk::{
+    GeneratedChunkNbtError, LegacyGeneratedChunkData, build_legacy_generated_chunk_nbt,
+};
 pub use height_map::{
     LegacyColumnSkylightError, LegacyHeightMapError, rebuild_legacy_column_skylight,
     rebuild_legacy_height_map,
