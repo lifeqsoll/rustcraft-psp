@@ -1,15 +1,19 @@
-//! Bounded player hotbar state for the current Creative building slice.
+//! Allocation-free Creative catalog, navigation and player hotbar state.
 //!
-//! The catalog is intentionally limited to blocks whose 1.5.2 shape and
-//! texture are already implemented by the renderer. This is not the complete
-//! historical Creative inventory.
+//! The catalog contains block states currently supported by RustCraft's
+//! renderer. It is a useful Creative building inventory, but not the complete
+//! historical Minecraft item registry.
 
 use crate::blocks::BlockState;
 
 pub const HOTBAR_SLOT_COUNT: usize = 9;
 pub const DEFAULT_CREATIVE_STACK_COUNT: u8 = 64;
+pub const CREATIVE_GRID_COLUMNS: usize = 9;
+pub const CREATIVE_GRID_ROWS: usize = 5;
+pub const CREATIVE_GRID_VISIBLE_ITEMS: usize = CREATIVE_GRID_COLUMNS * CREATIVE_GRID_ROWS;
+pub const CREATIVE_SCROLLBAR_TRAVEL: u16 = 95;
 
-const CREATIVE_BLOCK_STATES: [BlockState; HOTBAR_SLOT_COUNT] = [
+const STARTER_HOTBAR_STATES: [BlockState; HOTBAR_SLOT_COUNT] = [
     BlockState::from_raw(1),  // Stone
     BlockState::from_raw(2),  // Grass
     BlockState::from_raw(3),  // Dirt
@@ -21,7 +25,131 @@ const CREATIVE_BLOCK_STATES: [BlockState; HOTBAR_SLOT_COUNT] = [
     BlockState::from_raw(16), // Coal ore
 ];
 
-pub const CREATIVE_CATALOG: [BlockState; HOTBAR_SLOT_COUNT] = CREATIVE_BLOCK_STATES;
+/// One canonical source list for the catalog, category filters and inventory.
+/// States use the Java 1.5.2 block ID/metadata encoding.
+pub const CREATIVE_CATALOG: [BlockState; 62] = [
+    BlockState::from_raw(1),
+    BlockState::from_raw(2),
+    BlockState::from_raw(3),
+    BlockState::from_raw(4),
+    BlockState::from_raw(5),
+    BlockState::from_raw(0x1005),
+    BlockState::from_raw(0x2005),
+    BlockState::from_raw(0x3005),
+    BlockState::from_raw(7),
+    BlockState::from_raw(12),
+    BlockState::from_raw(13),
+    BlockState::from_raw(24),
+    BlockState::from_raw(0x1018),
+    BlockState::from_raw(0x2018),
+    BlockState::from_raw(43),
+    BlockState::from_raw(0x102b),
+    BlockState::from_raw(0x202b),
+    BlockState::from_raw(0x302b),
+    BlockState::from_raw(0x402b),
+    BlockState::from_raw(0x502b),
+    BlockState::from_raw(0x602b),
+    BlockState::from_raw(0x702b),
+    BlockState::from_raw(45),
+    BlockState::from_raw(49),
+    BlockState::from_raw(112),
+    BlockState::from_raw(155),
+    BlockState::from_raw(20),
+    BlockState::from_raw(35),
+    BlockState::from_raw(0x1023),
+    BlockState::from_raw(0x2023),
+    BlockState::from_raw(0x3023),
+    BlockState::from_raw(0x4023),
+    BlockState::from_raw(0x5023),
+    BlockState::from_raw(0x6023),
+    BlockState::from_raw(0x7023),
+    BlockState::from_raw(0x8023),
+    BlockState::from_raw(0x9023),
+    BlockState::from_raw(0xa023),
+    BlockState::from_raw(0xb023),
+    BlockState::from_raw(0xc023),
+    BlockState::from_raw(0xd023),
+    BlockState::from_raw(0xe023),
+    BlockState::from_raw(0xf023),
+    BlockState::from_raw(80),
+    BlockState::from_raw(82),
+    BlockState::from_raw(87),
+    BlockState::from_raw(88),
+    BlockState::from_raw(89),
+    BlockState::from_raw(98),
+    BlockState::from_raw(0x1062),
+    BlockState::from_raw(0x2062),
+    BlockState::from_raw(14),
+    BlockState::from_raw(15),
+    BlockState::from_raw(16),
+    BlockState::from_raw(21),
+    BlockState::from_raw(41),
+    BlockState::from_raw(42),
+    BlockState::from_raw(56),
+    BlockState::from_raw(57),
+    BlockState::from_raw(73),
+    BlockState::from_raw(133),
+    BlockState::from_raw(152),
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CreativeInventoryTab {
+    #[default]
+    All,
+    Building,
+    Decoration,
+    Materials,
+}
+
+impl CreativeInventoryTab {
+    pub const ALL: [Self; 4] = [Self::All, Self::Building, Self::Decoration, Self::Materials];
+
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::All => 0,
+            Self::Building => 1,
+            Self::Decoration => 2,
+            Self::Materials => 3,
+        }
+    }
+
+    pub const fn from_index(index: u8) -> Self {
+        match index {
+            1 => Self::Building,
+            2 => Self::Decoration,
+            3 => Self::Materials,
+            _ => Self::All,
+        }
+    }
+
+    const fn includes(self, state: BlockState) -> bool {
+        let id = state.legacy_id().raw();
+        match self {
+            Self::All => true,
+            Self::Decoration => id == 20 || id == 35 || id == 89,
+            Self::Materials => matches!(id, 14 | 15 | 16 | 21 | 41 | 42 | 56 | 57 | 73 | 133 | 152),
+            Self::Building => !matches!(
+                id,
+                14 | 15 | 16 | 21 | 41 | 42 | 56 | 57 | 73 | 133 | 152 | 20 | 35 | 89
+            ),
+        }
+    }
+}
+
+fn catalog_count_for(tab: CreativeInventoryTab) -> usize {
+    CREATIVE_CATALOG
+        .iter()
+        .filter(|state| tab.includes(**state))
+        .count()
+}
+
+fn catalog_state_for(tab: CreativeInventoryTab, index: usize) -> Option<BlockState> {
+    CREATIVE_CATALOG
+        .iter()
+        .copied()
+        .filter(|state| tab.includes(*state))
+        .nth(index)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ItemStack {
@@ -159,7 +287,7 @@ impl CreativeHotbar {
 impl Default for CreativeHotbar {
     fn default() -> Self {
         Self {
-            slots: CREATIVE_BLOCK_STATES.map(|block_state| {
+            slots: STARTER_HOTBAR_STATES.map(|block_state| {
                 Some(ItemStack {
                     block_state,
                     count: DEFAULT_CREATIVE_STACK_COUNT,
@@ -174,6 +302,7 @@ impl Default for CreativeHotbar {
 pub enum CreativeInventorySelection {
     Catalog(u8),
     Hotbar(u8),
+    Tab(CreativeInventoryTab),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,27 +311,109 @@ pub enum CreativeInventoryAction {
     Unchanged,
 }
 
-/// Bounded Creative catalog and nine-slot player inventory with a carried stack.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Fixed-size catalog navigation and nine-slot inventory state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CreativeInventory {
-    cursor_slot: u8,
+    catalog_cursor: u8,
+    tab: CreativeInventoryTab,
+    tab_focused: bool,
     hotbar_cursor: Option<u8>,
     carried: Option<ItemStack>,
 }
 
+impl Default for CreativeInventory {
+    fn default() -> Self {
+        Self {
+            catalog_cursor: 0,
+            tab: CreativeInventoryTab::All,
+            tab_focused: false,
+            hotbar_cursor: None,
+            carried: None,
+        }
+    }
+}
+
 impl CreativeInventory {
     pub const fn cursor_slot(self) -> u8 {
-        self.cursor_slot
+        self.catalog_cursor
     }
 
-    pub const fn selected_block_state(self) -> BlockState {
-        CREATIVE_CATALOG[self.cursor_slot as usize]
+    pub fn selected_block_state(self) -> BlockState {
+        match catalog_state_for(self.tab, self.catalog_cursor as usize) {
+            Some(state) => state,
+            None => BlockState::from_raw(0),
+        }
     }
 
     pub const fn selection(self) -> CreativeInventorySelection {
-        match self.hotbar_cursor {
-            Some(slot) => CreativeInventorySelection::Hotbar(slot),
-            None => CreativeInventorySelection::Catalog(self.cursor_slot),
+        if self.tab_focused {
+            CreativeInventorySelection::Tab(self.tab)
+        } else if let Some(slot) = self.hotbar_cursor {
+            CreativeInventorySelection::Hotbar(slot)
+        } else {
+            CreativeInventorySelection::Catalog(self.catalog_cursor)
+        }
+    }
+
+    pub const fn tab(self) -> CreativeInventoryTab {
+        self.tab
+    }
+
+    pub fn tab_icon_state(self, tab: CreativeInventoryTab) -> Option<BlockState> {
+        let index = if matches!(tab, CreativeInventoryTab::All) {
+            1
+        } else if matches!(tab, CreativeInventoryTab::Decoration) {
+            1
+        } else {
+            0
+        };
+        catalog_state_for(tab, index)
+    }
+
+    pub fn catalog_item_count(self) -> usize {
+        catalog_count_for(self.tab)
+    }
+
+    /// Returns the filtered catalog item at one of the 45 visible grid cells.
+    pub fn visible_catalog_item(self, cell: usize) -> Option<BlockState> {
+        if cell >= CREATIVE_GRID_VISIBLE_ITEMS {
+            return None;
+        }
+        let index = usize::from(self.scroll_row()) * CREATIVE_GRID_COLUMNS + cell;
+        catalog_state_for(self.tab, index)
+    }
+
+    pub fn catalog_item(self, index: u8) -> Option<BlockState> {
+        catalog_state_for(self.tab, usize::from(index))
+    }
+
+    pub fn scroll_row(self) -> u8 {
+        let count = self.catalog_item_count();
+        let rows = count.div_ceil(CREATIVE_GRID_COLUMNS);
+        let max_scroll = rows.saturating_sub(CREATIVE_GRID_ROWS);
+        let selected_row = usize::from(self.catalog_cursor) / CREATIVE_GRID_COLUMNS;
+        let first_visible = if selected_row < CREATIVE_GRID_ROWS {
+            0
+        } else {
+            selected_row + 1 - CREATIVE_GRID_ROWS
+        };
+        first_visible.min(max_scroll) as u8
+    }
+
+    pub fn scrollbar_thumb_offset(self) -> u16 {
+        let rows = self.catalog_item_count().div_ceil(CREATIVE_GRID_COLUMNS);
+        let max_scroll = rows.saturating_sub(CREATIVE_GRID_ROWS);
+        if max_scroll == 0 {
+            0
+        } else {
+            (u32::from(self.scroll_row()) * u32::from(CREATIVE_SCROLLBAR_TRAVEL)
+                / max_scroll as u32) as u16
+        }
+    }
+
+    pub fn commit_hotbar_selection(&self, hotbar: &mut CreativeHotbar) {
+        if let Some(index) = self.hotbar_cursor {
+            let _ = hotbar.select(index);
         }
     }
 
@@ -210,14 +421,38 @@ impl CreativeInventory {
         self.carried
     }
 
-    /// Moves through the 3×3 catalog and the nine hotbar slots.
+    /// Moves through tabs, the 9×5 catalog viewport and the hotbar.
     pub fn move_cursor(&mut self, horizontal: i8, vertical: i8) {
+        if self.tab_focused {
+            if horizontal != 0 {
+                let index = (i16::from(self.tab.index()) + i16::from(horizontal.signum()))
+                    .clamp(0, (CreativeInventoryTab::ALL.len() - 1) as i16)
+                    as u8;
+                self.set_tab(CreativeInventoryTab::from_index(index));
+            }
+            if vertical > 0 {
+                self.tab_focused = false;
+                self.catalog_cursor = 0;
+            }
+            return;
+        }
+
         if let Some(slot) = self.hotbar_cursor {
             if vertical < 0 {
                 self.hotbar_cursor = None;
-                let column =
-                    (i16::from(slot % 3) + i16::from(horizontal.signum())).clamp(0, 2) as u8;
-                self.cursor_slot = 6 + column;
+                let last_row_start = self.catalog_item_count().saturating_sub(1)
+                    / CREATIVE_GRID_COLUMNS
+                    * CREATIVE_GRID_COLUMNS;
+                let column = (i16::from(slot)
+                    + if horizontal == 0 {
+                        0
+                    } else {
+                        i16::from(horizontal.signum())
+                    })
+                .clamp(0, (CREATIVE_GRID_COLUMNS - 1) as i16) as usize;
+                self.catalog_cursor = (last_row_start + column)
+                    .min(self.catalog_item_count().saturating_sub(1))
+                    as u8;
             } else if horizontal != 0 {
                 self.hotbar_cursor =
                     Some((i16::from(slot) + i16::from(horizontal.signum())).clamp(0, 8) as u8);
@@ -225,22 +460,60 @@ impl CreativeInventory {
             return;
         }
 
-        let column = i16::from(self.cursor_slot % 3);
-        let row = i16::from(self.cursor_slot / 3);
-        let column = (column + i16::from(horizontal.signum())).clamp(0, 2);
-        if vertical > 0 && row == 2 {
-            self.hotbar_cursor = Some(column as u8);
-        } else {
-            let row = (row + i16::from(vertical.signum())).clamp(0, 2);
-            self.cursor_slot = (row * 3 + column) as u8;
+        let count = self.catalog_item_count();
+        if count == 0 {
+            return;
         }
+        let index = usize::from(self.catalog_cursor);
+        let row = index / CREATIVE_GRID_COLUMNS;
+        let column = index % CREATIVE_GRID_COLUMNS;
+
+        if vertical < 0 && row == 0 {
+            self.tab_focused = true;
+            return;
+        }
+        if vertical > 0 && row + 1 >= count.div_ceil(CREATIVE_GRID_COLUMNS) {
+            let column = (i16::try_from(column).unwrap_or(i16::MAX)
+                + if horizontal == 0 {
+                    0
+                } else {
+                    i16::from(horizontal.signum())
+                })
+            .clamp(0, (HOTBAR_SLOT_COUNT - 1) as i16) as u8;
+            self.hotbar_cursor = Some(column);
+            return;
+        }
+
+        if vertical != 0 {
+            let next_row = (i16::try_from(row).unwrap_or(i16::MAX) + i16::from(vertical.signum()))
+                .clamp(0, (count.div_ceil(CREATIVE_GRID_COLUMNS) - 1) as i16)
+                as usize;
+            self.catalog_cursor = (next_row * CREATIVE_GRID_COLUMNS + column).min(count - 1) as u8;
+        }
+        if horizontal != 0 {
+            let current = usize::from(self.catalog_cursor);
+            let row = current / CREATIVE_GRID_COLUMNS;
+            let column = current % CREATIVE_GRID_COLUMNS;
+            let next_column = (i16::try_from(column).unwrap_or(i16::MAX)
+                + i16::from(horizontal.signum()))
+            .clamp(0, (CREATIVE_GRID_COLUMNS - 1) as i16) as usize;
+            self.catalog_cursor = (row * CREATIVE_GRID_COLUMNS + next_column).min(count - 1) as u8;
+        }
+    }
+
+    fn set_tab(&mut self, tab: CreativeInventoryTab) {
+        self.tab = tab;
+        self.catalog_cursor = 0;
+        self.hotbar_cursor = None;
     }
 
     /// CROSS: pick up or deposit exactly one item.
     pub fn click_cross(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
         match self.selection() {
             CreativeInventorySelection::Catalog(index) => {
-                let block_state = CREATIVE_CATALOG[index as usize];
+                let block_state = self
+                    .catalog_item(index)
+                    .expect("catalog cursor is in range");
                 match self.carried {
                     None => {
                         self.carried = Some(ItemStack {
@@ -283,6 +556,7 @@ impl CreativeInventory {
                     _ => CreativeInventoryAction::Unchanged,
                 }
             }
+            CreativeInventorySelection::Tab(_) => CreativeInventoryAction::Unchanged,
         }
     }
 
@@ -290,7 +564,9 @@ impl CreativeInventory {
     pub fn click_left(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
         match self.selection() {
             CreativeInventorySelection::Catalog(index) => {
-                let block_state = CREATIVE_CATALOG[index as usize];
+                let block_state = self
+                    .catalog_item(index)
+                    .expect("catalog cursor is in range");
                 match self.carried {
                     None => {
                         self.carried = Some(ItemStack {
@@ -340,6 +616,7 @@ impl CreativeInventory {
                     _ => CreativeInventoryAction::Unchanged,
                 }
             }
+            CreativeInventorySelection::Tab(_) => CreativeInventoryAction::Unchanged,
         }
     }
 
@@ -348,7 +625,9 @@ impl CreativeInventory {
         match self.selection() {
             CreativeInventorySelection::Catalog(index) if self.carried.is_none() => {
                 self.carried = Some(ItemStack {
-                    block_state: CREATIVE_CATALOG[index as usize],
+                    block_state: self
+                        .catalog_item(index)
+                        .expect("catalog cursor is in range"),
                     count: DEFAULT_CREATIVE_STACK_COUNT.div_ceil(2),
                 });
                 CreativeInventoryAction::Changed
@@ -380,6 +659,7 @@ impl CreativeInventory {
                     _ => CreativeInventoryAction::Unchanged,
                 }
             }
+            CreativeInventorySelection::Tab(_) => CreativeInventoryAction::Unchanged,
         }
     }
 
@@ -387,7 +667,9 @@ impl CreativeInventory {
     pub fn quick_transfer(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
         match self.selection() {
             CreativeInventorySelection::Catalog(index) => {
-                let block_state = CREATIVE_CATALOG[index as usize];
+                let block_state = self
+                    .catalog_item(index)
+                    .expect("catalog cursor is in range");
                 if let Some(target) = hotbar.slots.iter_mut().flatten().find(|stack| {
                     stack.block_state == block_state && stack.count < DEFAULT_CREATIVE_STACK_COUNT
                 }) {
@@ -442,6 +724,7 @@ impl CreativeInventory {
                     CreativeInventoryAction::Unchanged
                 }
             }
+            CreativeInventorySelection::Tab(_) => CreativeInventoryAction::Unchanged,
         }
     }
 

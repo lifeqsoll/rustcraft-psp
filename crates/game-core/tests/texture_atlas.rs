@@ -39,12 +39,29 @@ fn every_starter_catalog_item_has_a_dropped_sprite_tile() {
     );
     for state in CREATIVE_CATALOG {
         assert!(
-            TextureTile::for_dropped_item(state.legacy_id().raw()).is_some(),
-            "legacy ID {} must have a dropped-item atlas tile",
-            state.legacy_id().raw()
+            TextureTile::for_dropped_item_state(state).is_some(),
+            "legacy block state {:#06x} must have a dropped-item atlas tile",
+            state.raw()
         );
     }
     assert_eq!(TextureTile::for_dropped_item(999), None);
+}
+
+#[test]
+fn every_creative_catalog_state_has_all_original_icon_faces() {
+    for state in CREATIVE_CATALOG {
+        for face in [
+            HotbarBlockFace::Top,
+            HotbarBlockFace::Left,
+            HotbarBlockFace::Right,
+        ] {
+            assert!(
+                TextureTile::for_hotbar_block_state_face(state, face).is_some(),
+                "legacy block state {:#06x} is missing {face:?} icon texture",
+                state.raw()
+            );
+        }
+    }
 }
 
 #[test]

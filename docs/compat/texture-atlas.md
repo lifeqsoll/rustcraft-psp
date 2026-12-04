@@ -1,15 +1,17 @@
-# Original 1.5.2 block atlas and hotbar GUI slice
+# Original 1.5.2 block atlas and GUI slices
 
 This is a partial asset/rendering slice for a fixed 3x3 saved-world window. It does not satisfy MESH-01 or the full texture and block compatibility requirements in `SPEC.md`.
 
 ## Source and preparation
 
 - Source: the locally verified Minecraft Java Edition 1.5.2 client JAR, SHA-256 `dc0fa48951f61c12eafede5e46e248aa86ab86d1e4c28cd880c1d9c348ec44d6`.
-- Source resources are `textures/blocks/*.png` and `gui/gui.png`; the atlas builder requires the exact JAR hash, exact 16×16 non-interlaced RGBA block inputs, and all names in [`assets/texture-atlas/manifest.tsv`](../../assets/texture-atlas/manifest.tsv).
+- Source resources are `textures/blocks/*.png`, `gui/gui.png`, `gui/creative_inv/list_items.png`, and `gui/allitems.png`; the atlas builder requires the exact JAR hash, exact 16×16 non-interlaced RGBA block inputs, and all names in [`assets/texture-atlas/manifest.tsv`](../../assets/texture-atlas/manifest.tsv).
 - Run `python3 -m unittest tools/test_texture_atlas.py`, then `python3 tools/texture_atlas.py --jar .agent-private/original/1.5.2/client.jar`.
-- Output is private: `.agent-private/staging/texture-atlas/atlas.rgba`, 128×128 RGBA8888 (65,536 bytes, 36 tiles). The current output SHA-256 is `cb719f894965a7a7a7f411601fc5fd275aaad616ae15deceba52931ebb8d3998`.
+- Output is private: `.agent-private/staging/texture-atlas/atlas.rgba`, 256×128 RGBA8888 (131,072 bytes, 66 original block tiles). Current SHA-256: `99b4c0b57580db45e9615f84d3e40d5d454d2b247e028aad5c4ba3329a2e42df`.
 - The same command writes `.agent-private/staging/texture-atlas/hotbar.rgba`, an exact top-left 256×64 RGBA8888 crop of `gui/gui.png` (65,536 bytes; current SHA-256 `8ed564b403a74ba17cba61ce0884635b426823b34ca78de01c245be5d6464396`). The vanilla hotbar background uses source rectangle `(0,0,182,22)` and its selected-slot frame uses `(0,22,24,22)`; slots are spaced 20 pixels apart.
-- Copy both generated files separately to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba` and `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/hotbar.rgba`. They are intentionally absent from Git and the EBOOT. No PNG, JAR, extracted asset or atlas binary is redistributed.
+- The same command writes `creative-inventory.rgba`, an exact top-left 195×136 RGBA8888 crop of `gui/creative_inv/list_items.png` (106,080 bytes; SHA-256 `ab4188c271fad5059dcb6a022459dee9298e11c6f60d180350e52920f45b04a0`). This is the original nine-column, five-row catalog panel with its nine-slot hotbar and scrollbar track.
+- It also writes `creative-tabs.rgba` (128×64 RGBA8888, 32,768 bytes; SHA-256 `47fa919053ef7e84acb1779adf4b20304929a5b799ead308b458a5367d58c7ac`), cropped from the original `gui/allitems.png`. It contains four normal/selected top-tab frames and the original 12×15 scrollbar thumb.
+- Copy all four generated files separately to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`, `hotbar.rgba`, `creative-inventory.rgba`, and `creative-tabs.rgba`. They are intentionally absent from Git and the EBOOT. No PNG, JAR, extracted asset or atlas binary is redistributed.
 
 The two grass entries are local preprocessing recipes. `grass_top_tinted` applies one fixed plains-like tint (`7cbd6b`); `grass_side_composite` composites the original side and overlay PNGs with that tint. Vanilla biome colors vary by temperature, rainfall and saved biome data, so these fixed colors are temporary alpha behavior, not exact 1.5.2 rendering.
 

@@ -46,7 +46,7 @@ sprint physics and oracle-verified timing are still incomplete. See
 The default `interactive` profile reads a copied Minecraft 1.5.2
 `r.-1.-1.mca` from `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` and loads a
 player-centered 3×3 window around chunk `(-24,-21)`. The current staged view
-contains 42 populated sections. It loads a 36-tile atlas prepared locally from
+contains 42 populated sections. It loads a 66-tile atlas prepared locally from
 the verified 1.5.2 client JAR at
 `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`; the EBOOT does not bundle the
 atlas. Grass tint is currently a fixed default approximation. The Anvil path

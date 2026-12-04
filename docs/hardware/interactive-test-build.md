@@ -7,11 +7,11 @@ This temporary build exercises RustCraft's chunk storage, renderer, fixed-tick p
 The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 already configured to run homebrew.
 
 1. Copy the complete `RustCraft-PSP-Hardware-Test` folder into `ms0:/PSP/GAME/` without renaming `EBOOT.PBP`.
-2. From a verified local Minecraft 1.5.2 client JAR, run `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The packer checks the JAR SHA-256 and writes only to `.agent-private/staging/texture-atlas/atlas.rgba` and `hotbar.rgba`.
-3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` on the Memory Stick and copy `atlas.rgba` and `hotbar.rgba` to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/`.
+2. From a verified local Minecraft 1.5.2 client JAR, run `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The packer checks the JAR SHA-256 and writes only to `.agent-private/staging/texture-atlas/atlas.rgba`, `hotbar.rgba`, `creative-inventory.rgba`, and `creative-tabs.rgba`.
+3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/` on the Memory Stick and copy all four files to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/`.
 4. Copy a 1.5.2 `r.-1.-1.mca` region file into the `region/` directory. This build reads chunks `(-25,-22)`, `(-24,-22)`, `(-25,-21)`, and `(-24,-21)`. Keep the original Minecraft save intact; copy its region file into this RustCraft folder.
 5. On the PSP, open **Game → Memory Stick**, select **RustCraft PSP Hardware Test**, and launch it.
-6. The game should remain open until you hold Start for about one second or use the PSP HOME exit flow. The profile cannot start if the atlas or region file is missing, has the wrong size, or is malformed.
+6. The game should remain open until you hold Start for about one second or use the PSP HOME exit flow. The profile cannot start if an extracted asset or required region file is missing, has the wrong size, or is malformed.
 
 ## Controls
 
@@ -27,7 +27,7 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Triangle | Jump; while airborne in the generated-world profile, tap twice within seven simulation ticks to toggle Creative flight; hold to rise |
 | Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
 | L + R | Open or close the basic Creative block picker |
-| Inventory: D-pad / analog nub | Move through the 3×3 block catalog; move down from the bottom row to the hotbar row, then left/right across its nine slots |
+| Inventory: D-pad / analog nub | Move through the nine-column, five-row block catalog; move up from the top row to the category tabs, left/right to change tabs, and down to return. The selection scrolls the catalog and its thumb. |
 | Inventory: Cross (×) | Pick up or deposit one item; incompatible hotbar stacks are left unchanged |
 | Inventory: L trigger | Pick up/deposit a full stack; compatible stacks merge, valid full-stack swaps are allowed, and any remainder stays carried |
 | Inventory: R trigger | Pick up half a stack or deposit one item |

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "assets/texture-atlas/manifest.tsv"
 EXPECTED_JAR_SHA256 = "dc0fa48951f61c12eafede5e46e248aa86ab86d1e4c28cd880c1d9c348ec44d6"
 TILE_SIZE = 16
-ATLAS_COLUMNS = 8
+ATLAS_COLUMNS = 16
 ATLAS_ROWS = 8
 ATLAS_WIDTH = TILE_SIZE * ATLAS_COLUMNS
 ATLAS_HEIGHT = TILE_SIZE * ATLAS_ROWS
@@ -27,6 +27,16 @@ ATLAS_BYTES = ATLAS_WIDTH * ATLAS_HEIGHT * 4
 HOTBAR_TEXTURE_WIDTH = 256
 HOTBAR_TEXTURE_HEIGHT = 64
 HOTBAR_TEXTURE_BYTES = HOTBAR_TEXTURE_WIDTH * HOTBAR_TEXTURE_HEIGHT * 4
+CREATIVE_INVENTORY_TEXTURE_WIDTH = 195
+CREATIVE_INVENTORY_TEXTURE_HEIGHT = 136
+CREATIVE_INVENTORY_TEXTURE_BYTES = (
+    CREATIVE_INVENTORY_TEXTURE_WIDTH * CREATIVE_INVENTORY_TEXTURE_HEIGHT * 4
+)
+CREATIVE_TABS_TEXTURE_WIDTH = 128
+CREATIVE_TABS_TEXTURE_HEIGHT = 64
+CREATIVE_TABS_TEXTURE_BYTES = (
+    CREATIVE_TABS_TEXTURE_WIDTH * CREATIVE_TABS_TEXTURE_HEIGHT * 4
+)
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -193,6 +203,62 @@ def build_hotbar_texture(read_entry) -> bytes:
     return gui_pixels[:HOTBAR_TEXTURE_BYTES]
 
 
+def build_creative_inventory_texture(read_entry) -> bytes:
+    pixels = decode_rgba_png(
+        read_entry("gui/creative_inv/list_items.png"),
+        "gui/creative_inv/list_items.png",
+        expected_dimensions=(256, 256),
+    )
+    source_stride = 256 * 4
+    row_bytes = CREATIVE_INVENTORY_TEXTURE_WIDTH * 4
+    cropped = bytearray(CREATIVE_INVENTORY_TEXTURE_BYTES)
+    for row in range(CREATIVE_INVENTORY_TEXTURE_HEIGHT):
+        source = row * source_stride
+        destination = row * row_bytes
+        cropped[destination : destination + row_bytes] = pixels[
+            source : source + row_bytes
+        ]
+    return bytes(cropped)
+
+
+def build_creative_tabs_texture(read_entry) -> bytes:
+    """Pack four original top-tab states and the original scrollbar thumb."""
+    pixels = decode_rgba_png(
+        read_entry("gui/allitems.png"),
+        "gui/allitems.png",
+        expected_dimensions=(256, 256),
+    )
+    output = bytearray(CREATIVE_TABS_TEXTURE_BYTES)
+    source_stride = 256 * 4
+    destination_stride = CREATIVE_TABS_TEXTURE_WIDTH * 4
+    tab_width = 28
+    tab_height = 32
+    for tab in range(4):
+        for state in range(2):
+            source_x = tab * tab_width
+            source_y = state * tab_height
+            destination_x = tab * tab_width
+            destination_y = state * tab_height
+            for row in range(tab_height):
+                source = (source_y + row) * source_stride + source_x * 4
+                destination = (destination_y + row) * destination_stride + destination_x * 4
+                byte_count = tab_width * 4
+                output[destination : destination + byte_count] = pixels[
+                    source : source + byte_count
+                ]
+
+    # The vanilla creative list thumb is the 12x15 sprite at x=232, y=0.
+    thumb_width = 12
+    thumb_height = 15
+    for row in range(thumb_height):
+        source = row * source_stride + 232 * 4
+        destination = row * destination_stride + 112 * 4
+        output[destination : destination + thumb_width * 4] = pixels[
+            source : source + thumb_width * 4
+        ]
+    return bytes(output)
+
+
 def build_atlas(tiles: tuple[Tile, ...], read_entry) -> bytes:
     atlas = bytearray(ATLAS_BYTES)
     for tile in tiles:
@@ -286,6 +352,16 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=ROOT / ".agent-private/staging/texture-atlas/hotbar.rgba",
     )
+    parser.add_argument(
+        "--inventory-output",
+        type=Path,
+        default=ROOT / ".agent-private/staging/texture-atlas/creative-inventory.rgba",
+    )
+    parser.add_argument(
+        "--tabs-output",
+        type=Path,
+        default=ROOT / ".agent-private/staging/texture-atlas/creative-tabs.rgba",
+    )
     arguments = parser.parse_args(argv)
     try:
         manifest = load_manifest()
@@ -293,6 +369,8 @@ def main(argv: list[str] | None = None) -> int:
         with archive:
             pixels = build_atlas(manifest, archive.read)
             hotbar_pixels = build_hotbar_texture(archive.read)
+            inventory_pixels = build_creative_inventory_texture(archive.read)
+            tabs_pixels = build_creative_tabs_texture(archive.read)
         output = write_private(
             arguments.output,
             pixels,
@@ -316,6 +394,34 @@ def main(argv: list[str] | None = None) -> int:
                 "purpose": "original 1.5.2 hotbar and selected-slot sprites",
             },
         )
+        inventory_output = write_private(
+            arguments.inventory_output,
+            inventory_pixels,
+            jar_sha,
+            {
+                "source_entry": "gui/creative_inv/list_items.png",
+                "crop_origin": [0, 0],
+                "dimensions": [
+                    CREATIVE_INVENTORY_TEXTURE_WIDTH,
+                    CREATIVE_INVENTORY_TEXTURE_HEIGHT,
+                ],
+                "format": "RGBA8888",
+                "purpose": "original 1.5.2 Creative inventory panel pixels",
+            },
+        )
+        tabs_output = write_private(
+            arguments.tabs_output,
+            tabs_pixels,
+            jar_sha,
+            {
+                "source_entry": "gui/allitems.png",
+                "tab_source_rectangles": [[0, 0, 112, 32], [0, 32, 112, 32]],
+                "scrollbar_thumb_source_rectangle": [232, 0, 12, 15],
+                "dimensions": [CREATIVE_TABS_TEXTURE_WIDTH, CREATIVE_TABS_TEXTURE_HEIGHT],
+                "format": "RGBA8888",
+                "purpose": "original 1.5.2 Creative tab frames and list thumb",
+            },
+        )
     except (AtlasError, OSError, zipfile.BadZipFile, zlib.error) as error:
         print(f"texture atlas: {error}", file=sys.stderr)
         return 1
@@ -323,6 +429,14 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"hotbar={hotbar_output} bytes={len(hotbar_pixels)} "
         f"sha256={hashlib.sha256(hotbar_pixels).hexdigest()}"
+    )
+    print(
+        f"inventory={inventory_output} bytes={len(inventory_pixels)} "
+        f"sha256={hashlib.sha256(inventory_pixels).hexdigest()}"
+    )
+    print(
+        f"tabs={tabs_output} bytes={len(tabs_pixels)} "
+        f"sha256={hashlib.sha256(tabs_pixels).hexdigest()}"
     )
     return 0
 

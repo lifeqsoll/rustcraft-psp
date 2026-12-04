@@ -353,7 +353,33 @@ pub(crate) fn shape_for_state(
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
         0 | 8..=11 | 31 | 83 => BlockShape::EMPTY,
-        1 | 2 | 3 | 4 | 5 | 7 | 12..=16 | 21 | 24 | 43 | 56 | 73 | 82 => BlockShape::FULL,
+        1
+        | 2
+        | 3
+        | 4
+        | 5
+        | 7
+        | 12..=16
+        | 20
+        | 21
+        | 24
+        | 35
+        | 41
+        | 42
+        | 43
+        | 45
+        | 49
+        | 56
+        | 57
+        | 73
+        | 80
+        | 82
+        | 87..=89
+        | 98
+        | 112
+        | 133
+        | 152
+        | 155 => BlockShape::FULL,
         44 if state.metadata() & 0x08 == 0 => BlockShape::LOWER_SLAB,
         44 => BlockShape::UPPER_SLAB,
         id if is_stair_id(id) => stair_shape(chunks, position, state)?,
@@ -889,7 +915,7 @@ fn texture_for_block_face(state: BlockState, face: BlockFace) -> Option<TextureT
         }),
         3 => Some(TextureTile::Dirt),
         4 => Some(TextureTile::Cobblestone),
-        5 => Some(TextureTile::OakPlanks),
+        5 => TextureTile::for_block_state_face(state, block_texture_face(face)),
         7 => Some(TextureTile::Bedrock),
         12 => Some(TextureTile::Sand),
         13 => Some(TextureTile::Gravel),
@@ -897,7 +923,8 @@ fn texture_for_block_face(state: BlockState, face: BlockFace) -> Option<TextureT
         15 => Some(TextureTile::IronOre),
         16 => Some(TextureTile::CoalOre),
         21 => Some(TextureTile::LapisOre),
-        24 | 128 => Some(sandstone()),
+        24 => TextureTile::for_block_state_face(state, block_texture_face(face)),
+        128 => Some(sandstone()),
         43 | 44 => slab_texture(state, face),
         56 => Some(TextureTile::DiamondOre),
         73 => Some(TextureTile::RedstoneOre),
@@ -911,7 +938,15 @@ fn texture_for_block_face(state: BlockState, face: BlockFace) -> Option<TextureT
         135 => Some(TextureTile::BirchPlanks),
         136 => Some(TextureTile::JunglePlanks),
         156 => Some(quartz()),
-        _ => None,
+        _ => TextureTile::for_block_state_face(state, block_texture_face(face)),
+    }
+}
+
+fn block_texture_face(face: BlockFace) -> crate::texture_atlas::BlockTextureFace {
+    match face {
+        BlockFace::Up => crate::texture_atlas::BlockTextureFace::Top,
+        BlockFace::Down => crate::texture_atlas::BlockTextureFace::Bottom,
+        _ => crate::texture_atlas::BlockTextureFace::Side,
     }
 }
 

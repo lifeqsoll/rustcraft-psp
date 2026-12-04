@@ -40,6 +40,36 @@ pub enum TextureTile {
     TallGrass = 33,
     Fern = 34,
     Reeds = 35,
+    SandstoneCarved = 36,
+    SandstoneSmooth = 37,
+    Cloth0 = 38,
+    Cloth1 = 39,
+    Cloth2 = 40,
+    Cloth3 = 41,
+    Cloth4 = 42,
+    Cloth5 = 43,
+    Cloth6 = 44,
+    Cloth7 = 45,
+    Cloth8 = 46,
+    Cloth9 = 47,
+    Cloth10 = 48,
+    Cloth11 = 49,
+    Cloth12 = 50,
+    Cloth13 = 51,
+    Cloth14 = 52,
+    Cloth15 = 53,
+    GoldBlock = 54,
+    IronBlock = 55,
+    DiamondBlock = 56,
+    LapisBlock = 57,
+    EmeraldBlock = 58,
+    RedstoneBlock = 59,
+    Obsidian = 60,
+    Snow = 61,
+    Glass = 62,
+    Netherrack = 63,
+    SoulSand = 64,
+    Glowstone = 65,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -48,6 +78,13 @@ pub enum HotbarBlockFace {
     Top,
     Left,
     Right,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockTextureFace {
+    Top,
+    Bottom,
+    Side,
 }
 
 impl HotbarBlockFace {
@@ -61,10 +98,10 @@ impl HotbarBlockFace {
     }
 }
 
-pub const TEXTURE_ATLAS_WIDTH: u16 = 128;
+pub const TEXTURE_ATLAS_WIDTH: u16 = 256;
 pub const TEXTURE_ATLAS_HEIGHT: u16 = 128;
 pub const TEXTURE_TILE_SIZE: u16 = 16;
-pub const TEXTURE_ATLAS_COLUMNS: u16 = 8;
+pub const TEXTURE_ATLAS_COLUMNS: u16 = 16;
 pub const TEXTURE_ATLAS_BYTES: usize =
     TEXTURE_ATLAS_WIDTH as usize * TEXTURE_ATLAS_HEIGHT as usize * 4;
 
@@ -98,7 +135,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 66] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -135,6 +172,36 @@ impl TextureTile {
         Self::TallGrass,
         Self::Fern,
         Self::Reeds,
+        Self::SandstoneCarved,
+        Self::SandstoneSmooth,
+        Self::Cloth0,
+        Self::Cloth1,
+        Self::Cloth2,
+        Self::Cloth3,
+        Self::Cloth4,
+        Self::Cloth5,
+        Self::Cloth6,
+        Self::Cloth7,
+        Self::Cloth8,
+        Self::Cloth9,
+        Self::Cloth10,
+        Self::Cloth11,
+        Self::Cloth12,
+        Self::Cloth13,
+        Self::Cloth14,
+        Self::Cloth15,
+        Self::GoldBlock,
+        Self::IronBlock,
+        Self::DiamondBlock,
+        Self::LapisBlock,
+        Self::EmeraldBlock,
+        Self::RedstoneBlock,
+        Self::Obsidian,
+        Self::Snow,
+        Self::Glass,
+        Self::Netherrack,
+        Self::SoulSand,
+        Self::Glowstone,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -151,19 +218,137 @@ impl TextureTile {
             14 => Some(Self::GoldOre),
             15 => Some(Self::IronOre),
             16 => Some(Self::CoalOre),
+            20 => Some(Self::Glass),
+            35 => Some(Self::Cloth0),
             _ => None,
+        }
+    }
+
+    pub const fn for_dropped_item_state(state: crate::blocks::BlockState) -> Option<Self> {
+        match Self::for_block_state_face(state, BlockTextureFace::Top) {
+            Some(tile) => Some(tile),
+            None => None,
         }
     }
 
     /// Original atlas tile used for one visible face of a hotbar block icon.
     pub const fn for_hotbar_block_face(legacy_id: u16, face: HotbarBlockFace) -> Option<Self> {
-        if legacy_id == 2 {
-            return match face {
-                HotbarBlockFace::Top => Some(Self::GrassTop),
-                HotbarBlockFace::Left | HotbarBlockFace::Right => Some(Self::GrassSide),
-            };
+        Self::for_hotbar_block_state_face(crate::blocks::BlockState::from_raw(legacy_id), face)
+    }
+
+    pub const fn for_hotbar_block_state_face(
+        state: crate::blocks::BlockState,
+        face: HotbarBlockFace,
+    ) -> Option<Self> {
+        let face = match face {
+            HotbarBlockFace::Top => BlockTextureFace::Top,
+            HotbarBlockFace::Left | HotbarBlockFace::Right => BlockTextureFace::Side,
+        };
+        Self::for_block_state_face(state, face)
+    }
+
+    /// Resolve a catalog block state's original 1.5.2 tile for one face.
+    pub const fn for_block_state_face(
+        state: crate::blocks::BlockState,
+        face: BlockTextureFace,
+    ) -> Option<Self> {
+        let id = state.legacy_id().raw();
+        let metadata = state.metadata();
+        match id {
+            1 => Some(Self::Stone),
+            2 => match face {
+                BlockTextureFace::Top => Some(Self::GrassTop),
+                BlockTextureFace::Bottom => Some(Self::Dirt),
+                BlockTextureFace::Side => Some(Self::GrassSide),
+            },
+            3 => Some(Self::Dirt),
+            4 => Some(Self::Cobblestone),
+            5 => match metadata {
+                1 => Some(Self::SprucePlanks),
+                2 => Some(Self::BirchPlanks),
+                3 => Some(Self::JunglePlanks),
+                _ => Some(Self::OakPlanks),
+            },
+            7 => Some(Self::Bedrock),
+            12 => Some(Self::Sand),
+            13 => Some(Self::Gravel),
+            14 => Some(Self::GoldOre),
+            15 => Some(Self::IronOre),
+            16 => Some(Self::CoalOre),
+            20 => Some(Self::Glass),
+            21 => Some(Self::LapisOre),
+            24 => match metadata {
+                1 => Some(Self::SandstoneCarved),
+                2 => Some(Self::SandstoneSmooth),
+                _ => match face {
+                    BlockTextureFace::Top => Some(Self::SandstoneTop),
+                    BlockTextureFace::Bottom => Some(Self::SandstoneBottom),
+                    BlockTextureFace::Side => Some(Self::SandstoneSide),
+                },
+            },
+            35 => Some(match metadata {
+                1 => Self::Cloth1,
+                2 => Self::Cloth2,
+                3 => Self::Cloth3,
+                4 => Self::Cloth4,
+                5 => Self::Cloth5,
+                6 => Self::Cloth6,
+                7 => Self::Cloth7,
+                8 => Self::Cloth8,
+                9 => Self::Cloth9,
+                10 => Self::Cloth10,
+                11 => Self::Cloth11,
+                12 => Self::Cloth12,
+                13 => Self::Cloth13,
+                14 => Self::Cloth14,
+                15 => Self::Cloth15,
+                _ => Self::Cloth0,
+            }),
+            41 => Some(Self::GoldBlock),
+            42 => Some(Self::IronBlock),
+            43 | 44 => match metadata & 7 {
+                1 => match face {
+                    BlockTextureFace::Top => Some(Self::SandstoneTop),
+                    BlockTextureFace::Bottom => Some(Self::SandstoneBottom),
+                    BlockTextureFace::Side => Some(Self::SandstoneSide),
+                },
+                2 => Some(Self::OakPlanks),
+                3 => Some(Self::Cobblestone),
+                4 => Some(Self::Brick),
+                5 => Some(Self::StoneBrick),
+                6 => Some(Self::NetherBrick),
+                7 => match face {
+                    BlockTextureFace::Top => Some(Self::QuartzTop),
+                    BlockTextureFace::Bottom => Some(Self::QuartzBottom),
+                    BlockTextureFace::Side => Some(Self::QuartzSide),
+                },
+                _ => Some(Self::Stone),
+            },
+            45 => Some(Self::Brick),
+            49 => Some(Self::Obsidian),
+            56 => Some(Self::DiamondOre),
+            57 => Some(Self::DiamondBlock),
+            73 => Some(Self::RedstoneOre),
+            80 => Some(Self::Snow),
+            82 => Some(Self::Clay),
+            87 => Some(Self::Netherrack),
+            88 => Some(Self::SoulSand),
+            89 => Some(Self::Glowstone),
+            98 => match metadata {
+                1 => Some(Self::MossyStoneBrick),
+                2 => Some(Self::CrackedStoneBrick),
+                _ => Some(Self::StoneBrick),
+            },
+            112 => Some(Self::NetherBrick),
+            133 => Some(Self::EmeraldBlock),
+            152 => Some(Self::RedstoneBlock),
+            155 => match face {
+                BlockTextureFace::Top => Some(Self::QuartzTop),
+                BlockTextureFace::Bottom => Some(Self::QuartzBottom),
+                BlockTextureFace::Side => Some(Self::QuartzSide),
+            },
+            _ => None,
         }
-        Self::for_dropped_item(legacy_id)
     }
 
     pub const fn name(self) -> &'static str {
@@ -204,6 +389,36 @@ impl TextureTile {
             Self::TallGrass => "tallgrass",
             Self::Fern => "fern",
             Self::Reeds => "reeds",
+            Self::SandstoneCarved => "sandstone_carved",
+            Self::SandstoneSmooth => "sandstone_smooth",
+            Self::Cloth0 => "cloth_0",
+            Self::Cloth1 => "cloth_1",
+            Self::Cloth2 => "cloth_2",
+            Self::Cloth3 => "cloth_3",
+            Self::Cloth4 => "cloth_4",
+            Self::Cloth5 => "cloth_5",
+            Self::Cloth6 => "cloth_6",
+            Self::Cloth7 => "cloth_7",
+            Self::Cloth8 => "cloth_8",
+            Self::Cloth9 => "cloth_9",
+            Self::Cloth10 => "cloth_10",
+            Self::Cloth11 => "cloth_11",
+            Self::Cloth12 => "cloth_12",
+            Self::Cloth13 => "cloth_13",
+            Self::Cloth14 => "cloth_14",
+            Self::Cloth15 => "cloth_15",
+            Self::GoldBlock => "blockGold",
+            Self::IronBlock => "blockIron",
+            Self::DiamondBlock => "blockDiamond",
+            Self::LapisBlock => "blockLapis",
+            Self::EmeraldBlock => "blockEmerald",
+            Self::RedstoneBlock => "blockRedstone",
+            Self::Obsidian => "obsidian",
+            Self::Snow => "snow",
+            Self::Glass => "glass",
+            Self::Netherrack => "hellrock",
+            Self::SoulSand => "hellsand",
+            Self::Glowstone => "lightgem",
         }
     }
 
@@ -223,7 +438,7 @@ impl TextureTile {
 
 #[cfg(test)]
 mod tests {
-    use super::TextureTile;
+    use super::{TEXTURE_ATLAS_COLUMNS, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH, TextureTile};
 
     const MANIFEST: &str = include_str!("../../../assets/texture-atlas/manifest.tsv");
 
@@ -234,10 +449,10 @@ mod tests {
                 let atlas = tile.atlas_uv(uv);
                 assert!((0.0..=1.0).contains(&atlas[0]));
                 assert!((0.0..=1.0).contains(&atlas[1]));
-                let col = index % 8;
-                let row = index / 8;
-                let px = atlas[0] * 128.0;
-                let py = atlas[1] * 128.0;
+                let col = index % usize::from(TEXTURE_ATLAS_COLUMNS);
+                let row = index / usize::from(TEXTURE_ATLAS_COLUMNS);
+                let px = atlas[0] * f32::from(TEXTURE_ATLAS_WIDTH);
+                let py = atlas[1] * f32::from(TEXTURE_ATLAS_HEIGHT);
                 assert!((col as f32 * 16.0 + 0.5..=col as f32 * 16.0 + 15.5).contains(&px));
                 assert!((row as f32 * 16.0 + 0.5..=row as f32 * 16.0 + 15.5).contains(&py));
             }
@@ -248,11 +463,11 @@ mod tests {
     fn known_corner_uvs_are_texel_centers() {
         assert_eq!(
             TextureTile::Stone.atlas_uv([0.0, 0.0]),
-            [0.5 / 128.0, 0.5 / 128.0]
+            [0.5 / 256.0, 0.5 / 128.0]
         );
         assert_eq!(
             TextureTile::MossyStoneBrick.atlas_uv([1.0, 1.0]),
-            [127.5 / 128.0, 63.5 / 128.0]
+            [255.5 / 256.0, 31.5 / 128.0]
         );
     }
 

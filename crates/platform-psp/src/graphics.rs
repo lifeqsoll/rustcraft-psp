@@ -9,8 +9,8 @@ use psp::{
     cache::dcache_writeback_range,
     sys::{
         self, AlphaFunc, BlendFactor, BlendOp, ClearBuffer, DepthFunc, DisplayPixelFormat,
-        DisplaySetBufSync, FrontFaceDirection, GuContextType, GuPrimitive, GuState,
-        GuSyncBehavior, GuSyncMode, MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector4, ShadingModel,
+        DisplaySetBufSync, FrontFaceDirection, GuContextType, GuPrimitive, GuState, GuSyncBehavior,
+        GuSyncMode, MatrixMode, MipmapLevel, ScePspFMatrix4, ScePspFVector4, ShadingModel,
         TextureColorComponent, TextureEffect, TextureFilter, TexturePixelFormat, VertexType,
     },
 };

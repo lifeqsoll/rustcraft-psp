@@ -371,27 +371,18 @@ fn creative_placement_uses_the_selected_stack_without_decrementing_it() {
 
 #[test]
 fn all_blocks_in_the_current_creative_catalog_are_placeable() {
-    for (slot, expected) in CREATIVE_CATALOG.into_iter().enumerate() {
+    for expected in CREATIVE_CATALOG {
         let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
         let ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
         let hit = ray_trace_chunk_blocks(&chunks, ray, 6.0).unwrap().unwrap();
         let target = BlockPos::new(0, 33, 3);
-        let mut hotbar = CreativeHotbar::default();
-        hotbar.select(slot as u8).unwrap();
-        let selected = hotbar.selected_stack().unwrap();
-
-        assert_eq!(selected.block_state(), expected);
-        assert_eq!(
-            place_chunk_block(&mut chunks, hit, selected.block_state()),
-            Ok(target)
-        );
+        assert_eq!(place_chunk_block(&mut chunks, hit, expected), Ok(target));
         assert_eq!(
             chunks.block(target),
             rustcraft_core::chunks::BlockQuery::Loaded(expected),
             "legacy_id={}",
             expected.legacy_id().raw()
         );
-        assert_eq!(hotbar.selected_stack(), Some(selected));
     }
 }
 

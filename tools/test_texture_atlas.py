@@ -38,8 +38,8 @@ def rgba_png(pixel, width=16, height=16):
 class TextureAtlasTests(unittest.TestCase):
     def test_manifest_has_fixed_contiguous_tile_indices(self):
         tiles = texture_atlas.load_manifest()
-        self.assertEqual([tile.index for tile in tiles], list(range(36)))
-        self.assertEqual(len({tile.name for tile in tiles}), 36)
+        self.assertEqual([tile.index for tile in tiles], list(range(66)))
+        self.assertEqual(len({tile.name for tile in tiles}), 66)
 
     def test_missing_original_texture_is_an_error(self):
         tile = texture_atlas.Tile(0, "missing", "copy", ("textures/blocks/missing.png",))
@@ -78,6 +78,43 @@ class TextureAtlasTests(unittest.TestCase):
         self.assertEqual(len(pixels), texture_atlas.HOTBAR_TEXTURE_BYTES)
         self.assertEqual(pixels[:4], bytes((0, 0, 0, 255)))
         self.assertEqual(pixels[-4:], bytes((255, 63, 62, 255)))
+
+    def test_creative_inventory_texture_is_the_exact_original_panel_crop(self):
+        source = rgba_png(
+            lambda x, y: (x & 0xFF, y & 0xFF, (x + y) & 0xFF, (x ^ y) & 0xFF),
+            256,
+            256,
+        )
+        requested_entries = []
+
+        def read_entry(name):
+            requested_entries.append(name)
+            return source
+
+        pixels = texture_atlas.build_creative_inventory_texture(read_entry)
+
+        self.assertEqual(requested_entries, ["gui/creative_inv/list_items.png"])
+        self.assertEqual(len(pixels), texture_atlas.CREATIVE_INVENTORY_TEXTURE_BYTES)
+        self.assertEqual(pixels[:4], bytes((0, 0, 0, 0)))
+        self.assertEqual(pixels[-4:], bytes((194, 135, 73, (194 ^ 135) & 0xFF)))
+
+    def test_creative_tabs_are_exact_original_tab_and_scroll_thumb_crops(self):
+        source = rgba_png(
+            lambda x, y: (x & 0xFF, y & 0xFF, (x + y) & 0xFF, (x ^ y) & 0xFF),
+            256,
+            256,
+        )
+
+        pixels = texture_atlas.build_creative_tabs_texture(lambda _name: source)
+
+        self.assertEqual(len(pixels), texture_atlas.CREATIVE_TABS_TEXTURE_BYTES)
+        self.assertEqual(pixels[:4], bytes((0, 0, 0, 0)))
+        # Fourth tab's selected top frame is copied from source x=84,y=32.
+        offset = (32 * texture_atlas.CREATIVE_TABS_TEXTURE_WIDTH + 84) * 4
+        self.assertEqual(pixels[offset : offset + 4], bytes((84, 32, 116, 116)))
+        # Scroll thumb starts at the source crop (232,0) and destination (112,0).
+        offset = 112 * 4
+        self.assertEqual(pixels[offset : offset + 4], bytes((232, 0, 232, 232)))
 
     def test_atlas_output_is_deterministic_and_tiles_are_in_manifest_order(self):
         tiles = (

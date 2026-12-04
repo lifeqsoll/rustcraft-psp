@@ -18,5 +18,6 @@ default = []
 interactive = []
 generated-world = ["interactive"]
 render-diagnostic = ["interactive"]
+inventory-preview = ["generated-world"]
 
 [workspace]

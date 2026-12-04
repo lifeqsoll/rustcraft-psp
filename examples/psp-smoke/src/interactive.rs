@@ -19,9 +19,10 @@ use rustcraft_core::{
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     dropped_items::{DroppedItemError, DroppedItemPool, PLAYER_DROP_PICKUP_DELAY_TICKS},
+    gui_raster::{RgbaRect, merge_rgba8888_runs},
     inventory::{
         CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
-        CreativeInventorySelection, HOTBAR_SLOT_COUNT, ItemStack,
+        CreativeInventorySelection, CreativeInventoryTab, HOTBAR_SLOT_COUNT, ItemStack,
     },
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
@@ -64,13 +65,35 @@ const CHUNK_WINDOW_CHUNKS: usize = 9;
 const RESIDENT_CHUNKS: usize = 12;
 const SAVED_WORLD_MESHES: usize = 48;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
-const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 5;
+const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9;
 const RENDERER_VERTICES: usize = 8192;
 const RENDERER_TEXTURE_BYTES: usize = TEXTURE_ATLAS_BYTES;
 const HOTBAR_TEXTURE_WIDTH: u16 = 256;
 const HOTBAR_TEXTURE_HEIGHT: u16 = 64;
 const HOTBAR_TEXTURE_BYTES: usize =
     HOTBAR_TEXTURE_WIDTH as usize * HOTBAR_TEXTURE_HEIGHT as usize * 4;
+const CREATIVE_INVENTORY_PANEL_WIDTH: u16 = 195;
+const CREATIVE_INVENTORY_PANEL_HEIGHT: u16 = 136;
+const CREATIVE_INVENTORY_PANEL_BYTES: usize =
+    CREATIVE_INVENTORY_PANEL_WIDTH as usize * CREATIVE_INVENTORY_PANEL_HEIGHT as usize * 4;
+const CREATIVE_INVENTORY_PANEL_LEFT: f32 = (480.0 - CREATIVE_INVENTORY_PANEL_WIDTH as f32) * 0.5;
+const CREATIVE_INVENTORY_PANEL_TOP: f32 = (272.0 - CREATIVE_INVENTORY_PANEL_HEIGHT as f32) * 0.5;
+const CREATIVE_INVENTORY_GRID_LEFT: f32 = 8.0;
+const CREATIVE_INVENTORY_GRID_TOP: f32 = 17.0;
+const CREATIVE_INVENTORY_SLOT_SPACING: f32 = 18.0;
+const CREATIVE_INVENTORY_HOTBAR_TOP: f32 = 112.0;
+const CREATIVE_INVENTORY_TAB_WIDTH: u16 = 28;
+const CREATIVE_INVENTORY_TAB_HEIGHT: u16 = 32;
+const CREATIVE_INVENTORY_TAB_TEXTURE_WIDTH: u16 = 128;
+const CREATIVE_INVENTORY_TAB_TEXTURE_HEIGHT: u16 = 64;
+const CREATIVE_INVENTORY_TAB_TEXTURE_BYTES: usize = CREATIVE_INVENTORY_TAB_TEXTURE_WIDTH as usize
+    * CREATIVE_INVENTORY_TAB_TEXTURE_HEIGHT as usize
+    * 4;
+const CREATIVE_INVENTORY_TABS_LEFT: f32 =
+    CREATIVE_INVENTORY_PANEL_LEFT + (CREATIVE_INVENTORY_PANEL_WIDTH as f32 - 112.0) * 0.5;
+const CREATIVE_INVENTORY_TABS_TOP: f32 = CREATIVE_INVENTORY_PANEL_TOP - 28.0;
+const CREATIVE_INVENTORY_SCROLLBAR_LEFT: f32 = CREATIVE_INVENTORY_PANEL_LEFT + 174.0;
+const CREATIVE_INVENTORY_SCROLLBAR_TOP: f32 = CREATIVE_INVENTORY_PANEL_TOP + 17.0;
 const HOTBAR_BAR_WIDTH: f32 = HOTBAR_BACKGROUND_RECT[2] as f32;
 const HOTBAR_BAR_HEIGHT: f32 = HOTBAR_BACKGROUND_RECT[3] as f32;
 const HOTBAR_BAR_LEFT: f32 = (480.0 - HOTBAR_BAR_WIDTH) * 0.5;
@@ -86,6 +109,9 @@ const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
 const REGION_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/";
 const TEXTURE_ATLAS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba";
 const HOTBAR_TEXTURE_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/hotbar.rgba";
+const CREATIVE_INVENTORY_PANEL_PATH: &str =
+    "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/creative-inventory.rgba";
+const CREATIVE_INVENTORY_TABS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/creative-tabs.rgba";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
@@ -2266,8 +2292,44 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         HOTBAR_TEXTURE_HEIGHT,
         HOTBAR_TEXTURE_WIDTH,
         TextureFormat::Rgba8888,
-        &texture_pixels.0,
+        &texture_pixels.0[..HOTBAR_TEXTURE_BYTES],
     )?)?;
+    let inventory_panel_vertices = {
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(CREATIVE_INVENTORY_PANEL_BYTES)
+            .map_err(|_| allocation_error())?;
+        pixels.resize(CREATIVE_INVENTORY_PANEL_BYTES, 0);
+        read_original_creative_inventory_panel(storage, &mut pixels)?;
+        build_creative_inventory_panel_vertices(&pixels)?
+    };
+    let inventory_tabs_raster_rectangles = {
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(CREATIVE_INVENTORY_TAB_TEXTURE_BYTES)
+            .map_err(|_| allocation_error())?;
+        pixels.resize(CREATIVE_INVENTORY_TAB_TEXTURE_BYTES, 0);
+        read_original_creative_inventory_tabs(storage, &mut pixels)?;
+        merge_rgba8888_runs(
+            CREATIVE_INVENTORY_TAB_TEXTURE_WIDTH,
+            CREATIVE_INVENTORY_TAB_TEXTURE_HEIGHT,
+            &pixels,
+        )
+        .map_err(|_| allocation_error())?
+    };
+    let inventory_panel_mesh = renderer.upload_mesh(MeshData::new(
+        &inventory_panel_vertices,
+        None,
+        RenderPass::Translucent,
+    )?)?;
+    drop(inventory_panel_vertices);
+    let inventory_dim_vertices = build_inventory_dim_vertices()?;
+    let inventory_dim_mesh = renderer.upload_mesh(MeshData::new(
+        &inventory_dim_vertices,
+        None,
+        RenderPass::Translucent,
+    )?)?;
+    drop(inventory_dim_vertices);
     world.upload_meshes(&mut renderer, texture)?;
     let selection_vertices = selection_mesh_vertices()?;
     let selection_mesh = renderer.upload_mesh(MeshData::new(
@@ -2328,6 +2390,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         .and_then(|saved| saved.inventory)
     {
         restore_creative_hotbar(inventory)?
+    } else if cfg!(feature = "inventory-preview") {
+        CreativeHotbar::empty()
     } else {
         CreativeHotbar::default()
     };
@@ -2364,10 +2428,63 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut dropped_item_mesh_dirty = true;
     let mut dropped_item_mesh_view: Option<(i32, BlockPos)> = None;
     let mut creative_inventory = CreativeInventory::default();
-    let mut inventory_open = false;
+    let mut inventory_icon_vertices = Vec::new();
+    inventory_icon_vertices
+        .try_reserve_exact((HOTBAR_SLOT_COUNT + 45 + 4) * 18)
+        .map_err(|_| allocation_error())?;
+    build_creative_inventory_icon_vertices(
+        &creative_inventory,
+        &hotbar,
+        &mut inventory_icon_vertices,
+    )?;
+    let mut inventory_icon_mesh = Some(renderer.upload_mesh(MeshData::new(
+        &inventory_icon_vertices,
+        Some(texture),
+        RenderPass::Translucent,
+    )?)?);
+    let mut inventory_cursor_vertices = Vec::new();
+    inventory_cursor_vertices
+        .try_reserve_exact(6)
+        .map_err(|_| allocation_error())?;
+    build_creative_inventory_cursor_vertices(
+        creative_inventory.selection(),
+        &creative_inventory,
+        &mut inventory_cursor_vertices,
+    )?;
+    let mut inventory_cursor_mesh = Some(renderer.upload_mesh(MeshData::new(
+        &inventory_cursor_vertices,
+        Some(hotbar_texture),
+        RenderPass::Translucent,
+    )?)?);
+    let mut inventory_tabs_vertices = Vec::new();
+    inventory_tabs_vertices
+        .try_reserve_exact(4096)
+        .map_err(|_| allocation_error())?;
+    build_creative_inventory_tab_vertices(
+        &inventory_tabs_raster_rectangles,
+        &creative_inventory,
+        &mut inventory_tabs_vertices,
+    )?;
+    let mut inventory_tabs_mesh = Some(renderer.upload_mesh(MeshData::new(
+        &inventory_tabs_vertices,
+        None,
+        RenderPass::Translucent,
+    )?)?);
+    let mut inventory_open = cfg!(feature = "inventory-preview");
+    let mut inventory_widgets_dirty = false;
     let mut inventory_repeat_at = 0_u64;
     let mut controller = ControllerMapper::default();
-    controller.switch_context(InputContext::Gameplay, menu_held);
+    controller.switch_context(
+        if inventory_open {
+            InputContext::PlayerInventory
+        } else {
+            InputContext::Gameplay
+        },
+        menu_held,
+    );
+    if inventory_open {
+        log.line(storage, "inventory_preview,open=true");
+    }
     let mut action_stream = ActionStream::<GAME_INPUT_QUEUE_CAPACITY>::new();
     let mut button_state = TickButtonInput::<GAME_INPUT_QUEUE_CAPACITY>::new();
     let mut previous_gameplay_buttons = [false; 4];
@@ -2464,8 +2581,20 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             update_hud = true;
         }
 
-        if mapped.inventory_toggle && !pause_open && !quick_actions_open {
+        if inventory_open && mapped.menu_back && !mapped.inventory_toggle {
+            creative_inventory.commit_hotbar_selection(&mut hotbar);
+            inventory_open = false;
+            inventory_widgets_dirty = false;
+            controller.switch_context(InputContext::Gameplay, input_state.held);
+            tick_clock.resync_after_suspend(now);
+            update_hud = true;
+            log.line(storage, "inventory_close,source=circle");
+        } else if mapped.inventory_toggle && !pause_open && !quick_actions_open {
+            if inventory_open {
+                creative_inventory.commit_hotbar_selection(&mut hotbar);
+            }
             inventory_open = !inventory_open;
+            inventory_widgets_dirty = inventory_open;
             controller.switch_context(
                 if inventory_open {
                     InputContext::PlayerInventory
@@ -2511,20 +2640,33 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if horizontal != 0 || vertical != 0 {
                 creative_inventory.move_cursor(horizontal, vertical);
                 update_hud = true;
+                inventory_widgets_dirty = true;
+                log.line(
+                    storage,
+                    format_args!(
+                        "inventory_navigate,selection={:?},tab={:?},scroll_row={}",
+                        creative_inventory.selection(),
+                        creative_inventory.tab(),
+                        creative_inventory.scroll_row()
+                    ),
+                );
             }
             if mapped.inventory_pick_one {
                 let result = creative_inventory.click_cross(&mut hotbar);
                 update_hud = true;
+                inventory_widgets_dirty |= result == CreativeInventoryAction::Changed;
                 log_inventory_action(storage, log, "one_item", result, &creative_inventory);
             }
             if mapped.inventory_pick_stack {
                 let result = creative_inventory.click_left(&mut hotbar);
                 update_hud = true;
+                inventory_widgets_dirty |= result == CreativeInventoryAction::Changed;
                 log_inventory_action(storage, log, "stack", result, &creative_inventory);
             }
             if mapped.inventory_split_stack {
                 let result = creative_inventory.click_right(&mut hotbar);
                 update_hud = true;
+                inventory_widgets_dirty |= result == CreativeInventoryAction::Changed;
                 log_inventory_action(
                     storage,
                     log,
@@ -2536,6 +2678,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if mapped.inventory_quick_transfer {
                 let result = creative_inventory.quick_transfer(&mut hotbar);
                 update_hud = true;
+                inventory_widgets_dirty |= result == CreativeInventoryAction::Changed;
                 log_inventory_action(storage, log, "quick_transfer", result, &creative_inventory);
             }
         }
@@ -3012,23 +3155,71 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             renderer.release_mesh(hud_mesh)?;
             hud_mesh =
                 renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Cutout)?)?;
-            build_hotbar_bar_vertices(hotbar.selected_slot(), &mut hotbar_bar_vertices)?;
-            renderer.release_mesh(hotbar_bar_mesh)?;
-            hotbar_bar_mesh = renderer.upload_mesh(MeshData::new(
-                &hotbar_bar_vertices,
-                Some(hotbar_texture),
-                RenderPass::Translucent,
-            )?)?;
-            build_hotbar_icon_vertices(&hotbar, &mut hotbar_icon_vertices)?;
-            if let Some(previous) = hotbar_icon_mesh.take() {
-                renderer.release_mesh(previous)?;
+            if !inventory_open {
+                build_hotbar_bar_vertices(hotbar.selected_slot(), &mut hotbar_bar_vertices)?;
+                renderer.release_mesh(hotbar_bar_mesh)?;
+                hotbar_bar_mesh = renderer.upload_mesh(MeshData::new(
+                    &hotbar_bar_vertices,
+                    Some(hotbar_texture),
+                    RenderPass::Translucent,
+                )?)?;
+                build_hotbar_icon_vertices(&hotbar, &mut hotbar_icon_vertices)?;
+                if let Some(previous) = hotbar_icon_mesh.take() {
+                    renderer.release_mesh(previous)?;
+                }
+                if !hotbar_icon_vertices.is_empty() {
+                    hotbar_icon_mesh = Some(renderer.upload_mesh(MeshData::new(
+                        &hotbar_icon_vertices,
+                        Some(texture),
+                        RenderPass::Translucent,
+                    )?)?);
+                }
             }
-            if !hotbar_icon_vertices.is_empty() {
-                hotbar_icon_mesh = Some(renderer.upload_mesh(MeshData::new(
-                    &hotbar_icon_vertices,
+            if inventory_open && inventory_widgets_dirty {
+                build_creative_inventory_icon_vertices(
+                    &creative_inventory,
+                    &hotbar,
+                    &mut inventory_icon_vertices,
+                )?;
+                if let Some(previous) = inventory_icon_mesh.take() {
+                    renderer.release_mesh(previous)?;
+                }
+                inventory_icon_mesh = Some(renderer.upload_mesh(MeshData::new(
+                    &inventory_icon_vertices,
                     Some(texture),
                     RenderPass::Translucent,
                 )?)?);
+                build_creative_inventory_tab_vertices(
+                    &inventory_tabs_raster_rectangles,
+                    &creative_inventory,
+                    &mut inventory_tabs_vertices,
+                )?;
+                if let Some(previous) = inventory_tabs_mesh.take() {
+                    renderer.release_mesh(previous)?;
+                }
+                inventory_tabs_mesh = Some(renderer.upload_mesh(MeshData::new(
+                    &inventory_tabs_vertices,
+                    None,
+                    RenderPass::Translucent,
+                )?)?);
+                build_creative_inventory_cursor_vertices(
+                    creative_inventory.selection(),
+                    &creative_inventory,
+                    &mut inventory_cursor_vertices,
+                )?;
+                if let Some(previous) = inventory_cursor_mesh.take() {
+                    renderer.release_mesh(previous)?;
+                }
+                if inventory_cursor_vertices.is_empty() {
+                    inventory_cursor_mesh = None;
+                } else {
+                    inventory_cursor_mesh = Some(renderer.upload_mesh(MeshData::new(
+                        &inventory_cursor_vertices,
+                        Some(hotbar_texture),
+                        RenderPass::Translucent,
+                    )?)?);
+                }
+                inventory_widgets_dirty = false;
             }
             last_hud_update = now;
             update_hud = false;
@@ -3065,10 +3256,24 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             )?;
             renderer.draw_mesh(selection_mesh, &transform)?;
         }
-        renderer.draw_mesh(hud_mesh, &hud_transform)?;
-        renderer.draw_mesh(hotbar_bar_mesh, &hud_transform)?;
-        if let Some(mesh) = hotbar_icon_mesh {
-            renderer.draw_mesh(mesh, &hud_transform)?;
+        if inventory_open {
+            renderer.draw_mesh(inventory_dim_mesh, &hud_transform)?;
+            renderer.draw_mesh(inventory_panel_mesh, &hud_transform)?;
+            if let Some(mesh) = inventory_tabs_mesh {
+                renderer.draw_mesh(mesh, &hud_transform)?;
+            }
+            if let Some(mesh) = inventory_icon_mesh {
+                renderer.draw_mesh(mesh, &hud_transform)?;
+            }
+            if let Some(mesh) = inventory_cursor_mesh {
+                renderer.draw_mesh(mesh, &hud_transform)?;
+            }
+        } else {
+            renderer.draw_mesh(hud_mesh, &hud_transform)?;
+            renderer.draw_mesh(hotbar_bar_mesh, &hud_transform)?;
+            if let Some(mesh) = hotbar_icon_mesh {
+                renderer.draw_mesh(mesh, &hud_transform)?;
+            }
         }
 
         let frame_started = last_frame_started;
@@ -3256,8 +3461,19 @@ fn make_hud(
     }
     if inventory_open {
         text.push(format_args!("CREATIVE INVENTORY"))?;
-        text.push(format_args!("DPAD/NUB MOVE CROSS=1 L=STACK R=HALF"))?;
-        text.push(format_args!("SQUARE+CROSS TRANSFER L+R CLOSE"))?;
+        text.push(format_args!(
+            "TAB {:?}  PAGE {}/{}",
+            creative_inventory.tab(),
+            creative_inventory.scroll_row() + 1,
+            creative_inventory
+                .catalog_item_count()
+                .div_ceil(9)
+                .saturating_sub(4)
+                .max(1)
+        ))?;
+        text.push(format_args!("NUB/DPAD MOVE  UP FROM TOP: TABS"))?;
+        text.push(format_args!("CROSS ITEM  L STACK  R HALF"))?;
+        text.push(format_args!("SQUARE+CROSS MOVE  CIRCLE CLOSE"))?;
         if let Some(carried) = creative_inventory.carried_stack() {
             text.push(format_args!(
                 "CARRIED: {} X{}",
@@ -3267,38 +3483,16 @@ fn make_hud(
         } else {
             text.push(format_args!("CARRIED: EMPTY"))?;
         }
-        for row in 0..3 {
-            let first = row * 3;
-            text.push(format_args!(
-                "{}{} {}{} {}{}",
-                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first) {
-                    ">"
-                } else {
-                    " "
-                },
-                creative_block_name(CREATIVE_CATALOG[first as usize].legacy_id().raw()),
-                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first + 1)
-                {
-                    ">"
-                } else {
-                    " "
-                },
-                creative_block_name(CREATIVE_CATALOG[first as usize + 1].legacy_id().raw()),
-                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first + 2)
-                {
-                    ">"
-                } else {
-                    " "
-                },
-                creative_block_name(CREATIVE_CATALOG[first as usize + 2].legacy_id().raw())
-            ))?;
-        }
         match creative_inventory.selection() {
             CreativeInventorySelection::Catalog(index) => {
+                let state = creative_inventory
+                    .catalog_item(index)
+                    .ok_or_else(|| invalid_error(Operation::Render))?;
                 text.push(format_args!(
-                    "SOURCE {}: {} X64",
+                    "ITEM {}: ID {} META {}",
                     index + 1,
-                    creative_block_name(CREATIVE_CATALOG[index as usize].legacy_id().raw())
+                    state.legacy_id().raw(),
+                    state.metadata()
                 ))?;
             }
             CreativeInventorySelection::Hotbar(index) => {
@@ -3312,6 +3506,9 @@ fn make_hud(
                 } else {
                     text.push(format_args!("TARGET {}: EMPTY", index + 1))?;
                 }
+            }
+            CreativeInventorySelection::Tab(tab) => {
+                text.push(format_args!("TAB SELECTED: {:?}", tab))?;
             }
         }
         return Ok(text);
@@ -3569,58 +3766,9 @@ fn build_hotbar_icon_vertices(
         let Some(stack) = stack else {
             continue;
         };
-        let block_id = stack.block_state().legacy_id().raw();
         let x = HOTBAR_BAR_LEFT + 3.0 + index as f32 * f32::from(HOTBAR_SLOT_SPACING);
         let y = -HOTBAR_BAR_TOP + 3.0;
-        let depth = -0.008;
-        let top_tile = TextureTile::for_hotbar_block_face(block_id, HotbarBlockFace::Top)
-            .ok_or_else(|| invalid_error(Operation::Render))?;
-        let left_tile = TextureTile::for_hotbar_block_face(block_id, HotbarBlockFace::Left)
-            .ok_or_else(|| invalid_error(Operation::Render))?;
-        let right_tile = TextureTile::for_hotbar_block_face(block_id, HotbarBlockFace::Right)
-            .ok_or_else(|| invalid_error(Operation::Render))?;
-        append_hotbar_icon_face(
-            vertices,
-            [
-                [0.0, 1.0, 0.0],
-                [0.0, 1.0, 1.0],
-                [1.0, 1.0, 1.0],
-                [1.0, 1.0, 0.0],
-            ],
-            top_tile,
-            hotbar_face_color(HotbarBlockFace::Top),
-            x,
-            y,
-            depth,
-        );
-        append_hotbar_icon_face(
-            vertices,
-            [
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-                [0.0, 1.0, 1.0],
-                [0.0, 1.0, 0.0],
-            ],
-            left_tile,
-            hotbar_face_color(HotbarBlockFace::Left),
-            x,
-            y,
-            depth,
-        );
-        append_hotbar_icon_face(
-            vertices,
-            [
-                [1.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [1.0, 1.0, 0.0],
-            ],
-            right_tile,
-            hotbar_face_color(HotbarBlockFace::Right),
-            x,
-            y,
-            depth,
-        );
+        append_creative_block_icon(vertices, stack.block_state(), x, y, -0.008)?;
     }
     if vertices.len() > RENDERER_VERTICES {
         return Err(PlatformError::new(
@@ -3629,6 +3777,293 @@ fn build_hotbar_icon_vertices(
             0,
         ));
     }
+    Ok(())
+}
+
+fn build_creative_inventory_panel_vertices(pixels: &[u8]) -> PlatformResult<Vec<RenderVertex>> {
+    if pixels.len() != CREATIVE_INVENTORY_PANEL_BYTES {
+        return Err(invalid_error(Operation::Read));
+    }
+    let rectangles = merge_rgba8888_runs(
+        CREATIVE_INVENTORY_PANEL_WIDTH,
+        CREATIVE_INVENTORY_PANEL_HEIGHT,
+        pixels,
+    )
+    .map_err(|_| allocation_error())?;
+    let vertex_count = rectangles
+        .len()
+        .checked_mul(6)
+        .ok_or_else(|| invalid_error(Operation::Render))?;
+    if vertex_count > RENDERER_VERTICES {
+        return Err(PlatformError::new(
+            Operation::Render,
+            rustcraft_platform_api::ErrorKind::BudgetExceeded,
+            0,
+        ));
+    }
+    let mut vertices = Vec::new();
+    vertices
+        .try_reserve_exact(vertex_count)
+        .map_err(|_| allocation_error())?;
+    for RgbaRect {
+        x,
+        y,
+        width,
+        height,
+        rgba: [red, green, blue, alpha],
+    } in rectangles
+    {
+        append_rect(
+            &mut vertices,
+            CREATIVE_INVENTORY_PANEL_LEFT + f32::from(x),
+            -(CREATIVE_INVENTORY_PANEL_TOP + f32::from(y)),
+            f32::from(width),
+            f32::from(height),
+            0.0,
+            rgba(red, green, blue, alpha),
+        );
+    }
+    Ok(vertices)
+}
+
+fn build_inventory_dim_vertices() -> PlatformResult<Vec<RenderVertex>> {
+    let mut vertices = Vec::new();
+    vertices
+        .try_reserve_exact(6)
+        .map_err(|_| allocation_error())?;
+    append_rect(
+        &mut vertices,
+        0.012,
+        0.0,
+        480.0,
+        272.0,
+        0.0,
+        rgba(0, 0, 0, 128),
+    );
+    Ok(vertices)
+}
+
+fn build_creative_inventory_icon_vertices(
+    inventory: &CreativeInventory,
+    hotbar: &CreativeHotbar,
+    vertices: &mut Vec<RenderVertex>,
+) -> PlatformResult<()> {
+    vertices.clear();
+    for cell in 0..45 {
+        let Some(block_state) = inventory.visible_catalog_item(cell) else {
+            continue;
+        };
+        let column = cell % 9;
+        let row = cell / 9;
+        let x = CREATIVE_INVENTORY_PANEL_LEFT
+            + CREATIVE_INVENTORY_GRID_LEFT
+            + column as f32 * CREATIVE_INVENTORY_SLOT_SPACING;
+        let y = CREATIVE_INVENTORY_PANEL_TOP
+            + CREATIVE_INVENTORY_GRID_TOP
+            + row as f32 * CREATIVE_INVENTORY_SLOT_SPACING;
+        append_creative_block_icon(vertices, block_state, x, y, -0.008)?;
+    }
+    for (index, stack) in hotbar.slots().iter().enumerate() {
+        let Some(stack) = stack else {
+            continue;
+        };
+        let x = CREATIVE_INVENTORY_PANEL_LEFT
+            + CREATIVE_INVENTORY_GRID_LEFT
+            + index as f32 * CREATIVE_INVENTORY_SLOT_SPACING;
+        let y = CREATIVE_INVENTORY_PANEL_TOP + CREATIVE_INVENTORY_HOTBAR_TOP;
+        append_creative_block_icon(vertices, stack.block_state(), x, y, -0.008)?;
+    }
+    for (index, tab) in CreativeInventoryTab::ALL.into_iter().enumerate() {
+        let Some(block_state) = inventory.tab_icon_state(tab) else {
+            continue;
+        };
+        let x = CREATIVE_INVENTORY_TABS_LEFT
+            + index as f32 * f32::from(CREATIVE_INVENTORY_TAB_WIDTH)
+            + 7.0;
+        let y = CREATIVE_INVENTORY_TABS_TOP + 8.0;
+        append_creative_block_icon(vertices, block_state, x, y, -0.014)?;
+    }
+    if vertices.len() > RENDERER_VERTICES {
+        return Err(PlatformError::new(
+            Operation::Render,
+            rustcraft_platform_api::ErrorKind::BudgetExceeded,
+            0,
+        ));
+    }
+    Ok(())
+}
+
+fn build_creative_inventory_cursor_vertices(
+    selection: CreativeInventorySelection,
+    inventory: &CreativeInventory,
+    vertices: &mut Vec<RenderVertex>,
+) -> PlatformResult<()> {
+    let (slot_x, slot_y) = match selection {
+        CreativeInventorySelection::Catalog(index)
+            if usize::from(index) < inventory.catalog_item_count() =>
+        {
+            let visible_index =
+                usize::from(index).saturating_sub(usize::from(inventory.scroll_row()) * 9);
+            (
+                CREATIVE_INVENTORY_GRID_LEFT
+                    + (visible_index % 9) as f32 * CREATIVE_INVENTORY_SLOT_SPACING,
+                CREATIVE_INVENTORY_GRID_TOP
+                    + (visible_index / 9) as f32 * CREATIVE_INVENTORY_SLOT_SPACING,
+            )
+        }
+        CreativeInventorySelection::Hotbar(index) if usize::from(index) < HOTBAR_SLOT_COUNT => (
+            CREATIVE_INVENTORY_GRID_LEFT + f32::from(index) * CREATIVE_INVENTORY_SLOT_SPACING,
+            CREATIVE_INVENTORY_HOTBAR_TOP,
+        ),
+        CreativeInventorySelection::Tab(_) => {
+            vertices.clear();
+            return Ok(());
+        }
+        _ => return Err(invalid_error(Operation::Render)),
+    };
+    vertices.clear();
+    append_gui_sprite_quad(
+        vertices,
+        CREATIVE_INVENTORY_PANEL_LEFT + slot_x - 3.0,
+        -(CREATIVE_INVENTORY_PANEL_TOP + slot_y - 2.0),
+        -0.012,
+        HOTBAR_SELECTED_RECT,
+    );
+    Ok(())
+}
+
+fn build_creative_inventory_tab_vertices(
+    rectangles: &[RgbaRect],
+    inventory: &CreativeInventory,
+    vertices: &mut Vec<RenderVertex>,
+) -> PlatformResult<()> {
+    vertices.clear();
+    for (index, tab) in CreativeInventoryTab::ALL.into_iter().enumerate() {
+        let selected = inventory.selection() == CreativeInventorySelection::Tab(tab);
+        let source_y = if selected { 32 } else { 0 };
+        append_inventory_raster_crop(
+            vertices,
+            rectangles,
+            [
+                index as u16 * CREATIVE_INVENTORY_TAB_WIDTH,
+                source_y,
+                28,
+                32,
+            ],
+            CREATIVE_INVENTORY_TABS_LEFT + index as f32 * f32::from(CREATIVE_INVENTORY_TAB_WIDTH),
+            CREATIVE_INVENTORY_TABS_TOP,
+            -0.010,
+        );
+    }
+    append_inventory_raster_crop(
+        vertices,
+        rectangles,
+        [112, 0, 12, 15],
+        CREATIVE_INVENTORY_SCROLLBAR_LEFT,
+        CREATIVE_INVENTORY_SCROLLBAR_TOP + f32::from(inventory.scrollbar_thumb_offset()),
+        -0.010,
+    );
+    if vertices.len() > RENDERER_VERTICES {
+        return Err(PlatformError::new(
+            Operation::Render,
+            rustcraft_platform_api::ErrorKind::BudgetExceeded,
+            0,
+        ));
+    }
+    Ok(())
+}
+
+fn append_inventory_raster_crop(
+    vertices: &mut Vec<RenderVertex>,
+    rectangles: &[RgbaRect],
+    source: [u16; 4],
+    destination_x: f32,
+    destination_top: f32,
+    depth: f32,
+) {
+    let [source_x, source_y, source_width, source_height] = source;
+    let source_right = source_x + source_width;
+    let source_bottom = source_y + source_height;
+    for rectangle in rectangles {
+        let left = rectangle.x.max(source_x);
+        let top = rectangle.y.max(source_y);
+        let right = (rectangle.x + rectangle.width).min(source_right);
+        let bottom = (rectangle.y + rectangle.height).min(source_bottom);
+        if left >= right || top >= bottom {
+            continue;
+        }
+        append_rect(
+            vertices,
+            destination_x + f32::from(left - source_x),
+            -(destination_top + f32::from(top - source_y)),
+            f32::from(right - left),
+            f32::from(bottom - top),
+            depth,
+            rgba(
+                rectangle.rgba[0],
+                rectangle.rgba[1],
+                rectangle.rgba[2],
+                rectangle.rgba[3],
+            ),
+        );
+    }
+}
+
+fn append_creative_block_icon(
+    vertices: &mut Vec<RenderVertex>,
+    block_state: BlockState,
+    x: f32,
+    y: f32,
+    depth: f32,
+) -> PlatformResult<()> {
+    let top_tile = TextureTile::for_hotbar_block_state_face(block_state, HotbarBlockFace::Top)
+        .ok_or_else(|| invalid_error(Operation::Render))?;
+    let left_tile = TextureTile::for_hotbar_block_state_face(block_state, HotbarBlockFace::Left)
+        .ok_or_else(|| invalid_error(Operation::Render))?;
+    let right_tile = TextureTile::for_hotbar_block_state_face(block_state, HotbarBlockFace::Right)
+        .ok_or_else(|| invalid_error(Operation::Render))?;
+    append_hotbar_icon_face(
+        vertices,
+        [
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0],
+        ],
+        top_tile,
+        hotbar_face_color(HotbarBlockFace::Top),
+        x,
+        y,
+        depth,
+    );
+    append_hotbar_icon_face(
+        vertices,
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [0.0, 1.0, 0.0],
+        ],
+        left_tile,
+        hotbar_face_color(HotbarBlockFace::Left),
+        x,
+        y,
+        depth,
+    );
+    append_hotbar_icon_face(
+        vertices,
+        [
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ],
+        right_tile,
+        hotbar_face_color(HotbarBlockFace::Right),
+        x,
+        y,
+        depth,
+    );
     Ok(())
 }
 
@@ -4027,13 +4462,61 @@ fn read_original_atlas(
 }
 
 fn read_original_hotbar_texture(storage: &mut PspStorage, output: &mut [u8]) -> PlatformResult<()> {
-    if output.len() != HOTBAR_TEXTURE_BYTES {
+    if output.len() < HOTBAR_TEXTURE_BYTES {
         return Err(invalid_error(Operation::Read));
     }
     let file = storage.open(HOTBAR_TEXTURE_PATH, OpenOptions::READ)?;
     let result = (|| {
         let length = storage.seek(file, 0, SeekFrom::End)?;
         if length != HOTBAR_TEXTURE_BYTES as u64 {
+            return Err(invalid_error(Operation::Read));
+        }
+        storage.seek(file, 0, SeekFrom::Start)?;
+        read_exact(storage, file, &mut output[..HOTBAR_TEXTURE_BYTES])
+    })();
+    let close = storage.close(file);
+    match (result, close) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+    }
+}
+
+fn read_original_creative_inventory_panel(
+    storage: &mut PspStorage,
+    output: &mut [u8],
+) -> PlatformResult<()> {
+    if output.len() != CREATIVE_INVENTORY_PANEL_BYTES {
+        return Err(invalid_error(Operation::Read));
+    }
+    let file = storage.open(CREATIVE_INVENTORY_PANEL_PATH, OpenOptions::READ)?;
+    let result = (|| {
+        let length = storage.seek(file, 0, SeekFrom::End)?;
+        if length != CREATIVE_INVENTORY_PANEL_BYTES as u64 {
+            return Err(invalid_error(Operation::Read));
+        }
+        storage.seek(file, 0, SeekFrom::Start)?;
+        read_exact(storage, file, output)
+    })();
+    let close = storage.close(file);
+    match (result, close) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+    }
+}
+
+fn read_original_creative_inventory_tabs(
+    storage: &mut PspStorage,
+    output: &mut [u8],
+) -> PlatformResult<()> {
+    if output.len() != CREATIVE_INVENTORY_TAB_TEXTURE_BYTES {
+        return Err(invalid_error(Operation::Read));
+    }
+    let file = storage.open(CREATIVE_INVENTORY_TABS_PATH, OpenOptions::READ)?;
+    let result = (|| {
+        let length = storage.seek(file, 0, SeekFrom::End)?;
+        if length != CREATIVE_INVENTORY_TAB_TEXTURE_BYTES as u64 {
             return Err(invalid_error(Operation::Read));
         }
         storage.seek(file, 0, SeekFrom::Start)?;
