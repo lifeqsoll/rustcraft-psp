@@ -24,6 +24,7 @@ pub enum TransactionError {
     ConcurrentModification,
     RegionTooLarge,
     RegionTooShort,
+    SnapshotBufferTooSmall,
 }
 
 impl From<PlatformError> for TransactionError {
@@ -245,6 +246,55 @@ pub fn recover_region_write<S: Storage>(
     }
 }
 
+/// Recover a pending write journal, then read and validate the region into a
+/// caller-owned bounded buffer.
+///
+/// This is the safe entry point for loading a region that may have been
+/// interrupted during a chunk write. The journal is checked and recovered
+/// before the region file is opened for reading. `output` must be large enough
+/// for the region's actual size after recovery. Recovery can leave safely
+/// unreferenced append sectors at the end, so this can exceed the previous file
+/// size. Otherwise this function returns
+/// [`TransactionError::SnapshotBufferTooSmall`]. Access to this region must be
+/// serialized with other writers for the duration of loading and saving.
+pub fn read_region_snapshot_recovering<S: Storage>(
+    storage: &mut S,
+    region_path: &str,
+    journal_path: &str,
+    output: &mut [u8],
+    limits: RegionLimits,
+) -> Result<usize, TransactionError> {
+    validate_recovery_paths(region_path, journal_path)?;
+    if path_exists(storage, journal_path)? {
+        recover_region_write(storage, region_path, journal_path, limits)?;
+    }
+
+    let region_file = storage.open(region_path, OpenOptions::READ)?;
+    let result = (|| {
+        let length = file_len(storage, region_file)?;
+        if length > limits.max_file_bytes as u64 {
+            return Err(TransactionError::RegionTooLarge);
+        }
+        if length < REGION_HEADER_BYTES as u64 {
+            return Err(TransactionError::RegionTooShort);
+        }
+        let length = usize::try_from(length).map_err(|_| TransactionError::RegionTooLarge)?;
+        if length > output.len() {
+            return Err(TransactionError::SnapshotBufferTooSmall);
+        }
+        storage.seek(region_file, 0, SeekFrom::Start)?;
+        read_exact(storage, region_file, &mut output[..length])?;
+        crate::RegionFile::parse(&output[..length], limits)?;
+        Ok(length)
+    })();
+    let close = storage.close(region_file);
+    match (result, close) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(TransactionError::Storage(error)),
+        (Ok(length), Ok(())) => Ok(length),
+    }
+}
+
 fn publish_journal<S: Storage>(
     storage: &mut S,
     temp_path: &str,
@@ -426,6 +476,17 @@ fn validate_paths(
         || journal_path == journal_temp_path
         || parent_path(region_path) != parent_path(journal_path)
         || parent_path(region_path) != parent_path(journal_temp_path)
+    {
+        return Err(TransactionError::InvalidPaths);
+    }
+    Ok(())
+}
+
+fn validate_recovery_paths(region_path: &str, journal_path: &str) -> Result<(), TransactionError> {
+    if region_path.is_empty()
+        || journal_path.is_empty()
+        || region_path == journal_path
+        || parent_path(region_path) != parent_path(journal_path)
     {
         return Err(TransactionError::InvalidPaths);
     }

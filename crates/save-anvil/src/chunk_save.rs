@@ -5,6 +5,7 @@ use rustcraft_core::chunks::{ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore
 use rustcraft_core::world::RegionPos;
 use rustcraft_platform_api::Storage;
 
+use crate::read_region_snapshot_recovering;
 use crate::{
     ChunkEditWriteError, ChunkExportError, LegacySectionLightArrays, RegionWriteLimits,
     TransactionError, commit_region_write, export_chunk_block_arrays,
@@ -106,4 +107,49 @@ pub fn commit_chunk_block_edit<S: Storage>(
             }),
         },
     }
+}
+
+/// Recover a pending region journal, read a validated snapshot into a caller
+/// buffer, then save one dirty imported chunk through the journaled writer.
+///
+/// The caller owns the snapshot memory so PSP builds can use a configured
+/// scratch allocation instead of allocating another full region copy. This
+/// helper orders recovery before snapshot reading, but still requires explicit
+/// vanilla-compatible timestamp and lighting inputs. It does not recompute
+/// height maps, block/sky light, world time, or other world metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_chunk_block_edit_from_storage<S: Storage>(
+    chunks: &mut ChunkStore,
+    handle: ChunkHandle,
+    storage: &mut S,
+    region_path: &str,
+    journal_path: &str,
+    journal_temp_path: &str,
+    snapshot_buffer: &mut [u8],
+    region_position: RegionPos,
+    new_section_lighting: Vec<LegacySectionLightArrays>,
+    timestamp: u32,
+    limits: RegionWriteLimits,
+) -> Result<(), ChunkSaveError> {
+    let snapshot_len = read_region_snapshot_recovering(
+        storage,
+        region_path,
+        journal_path,
+        snapshot_buffer,
+        limits.region,
+    )
+    .map_err(ChunkSaveError::Transaction)?;
+    commit_chunk_block_edit(
+        chunks,
+        handle,
+        storage,
+        region_path,
+        journal_path,
+        journal_temp_path,
+        &snapshot_buffer[..snapshot_len],
+        region_position,
+        new_section_lighting,
+        timestamp,
+        limits,
+    )
 }

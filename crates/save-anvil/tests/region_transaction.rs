@@ -11,9 +11,10 @@ use rustcraft_platform_api::{
 use rustcraft_save_anvil::{
     ChunkSaveError, CompactionError, CompressionKind, LegacyChunkNbtMetadata,
     LegacySectionLightArrays, NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits,
-    RegionWriteLimits, Tag, TransactionError, build_legacy_chunk_nbt, commit_chunk_block_edit,
-    commit_region_write, compact_region, export_chunk_block_arrays, import_region_chunk,
-    prepare_chunk_write, recover_region_compaction, recover_region_write,
+    RegionWriteLimits, Tag, TransactionError, build_legacy_chunk_nbt,
+    commit_chunk_block_edit_from_storage, commit_region_write, compact_region,
+    export_chunk_block_arrays, import_region_chunk, prepare_chunk_write,
+    read_region_snapshot_recovering, recover_region_compaction, recover_region_write,
 };
 
 const SECTOR_BYTES: usize = 4096;
@@ -508,20 +509,43 @@ fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
     chunks
         .set_block(SECOND_BLOCK, BlockState::from_raw(0x2002))
         .unwrap();
-    let edited_document = serialize(&chunks, handle).unwrap();
-    chunks
-        .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
-        .unwrap();
-    chunks
-        .advance_lifecycle(handle, ChunkLifecycle::Saving)
-        .unwrap();
-    save(
+    let mut snapshot_buffer = vec![0; RegionLimits::DEFAULT.max_file_bytes];
+    copied_world.failure = Failure::Write(copied_world.writes + 4);
+    assert!(matches!(
+        commit_chunk_block_edit_from_storage(
+            &mut chunks,
+            handle,
+            &mut copied_world,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            &mut snapshot_buffer,
+            RegionPos::new(-2, -1),
+            Vec::new(),
+            778,
+            RegionWriteLimits::DEFAULT,
+        ),
+        Err(ChunkSaveError::Transaction(_))
+    ));
+    assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Ready));
+    assert!(chunks.is_dirty(handle).unwrap());
+    assert!(copied_world.get(JOURNAL_PATH).is_some());
+
+    copied_world.failure = Failure::None;
+    commit_chunk_block_edit_from_storage(
+        &mut chunks,
+        handle,
         &mut copied_world,
-        &first_saved_region,
-        &edited_document,
+        REGION_PATH,
+        JOURNAL_PATH,
+        JOURNAL_TEMP_PATH,
+        &mut snapshot_buffer,
+        RegionPos::new(-2, -1),
+        Vec::new(),
         778,
-    );
-    chunks.mark_saved_after_commit(handle).unwrap();
+        RegionWriteLimits::DEFAULT,
+    )
+    .unwrap();
     let edited_region = copied_world.get(REGION_PATH).unwrap().to_vec();
 
     let mut reloaded = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
@@ -539,6 +563,7 @@ fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
         BlockQuery::Loaded(BlockState::from_raw(0x2002))
     );
     assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Ready));
+    assert!(!chunks.is_dirty(handle).unwrap());
 }
 
 #[test]
@@ -656,16 +681,17 @@ fn commits_and_reloads_a_vanilla_chunk_edit_in_memory() {
     assert!(chunks.is_dirty(imported.handle).unwrap());
 
     let mut copied_world = MemoryStorage::with_region(source_region.clone());
-    copied_world.failure = Failure::Write(1);
+    let mut snapshot_buffer = vec![0; RegionLimits::DEFAULT.max_file_bytes];
+    copied_world.failure = Failure::Write(copied_world.writes + 4);
     assert!(matches!(
-        commit_chunk_block_edit(
+        commit_chunk_block_edit_from_storage(
             &mut chunks,
             imported.handle,
             &mut copied_world,
             REGION_PATH,
             JOURNAL_PATH,
             JOURNAL_TEMP_PATH,
-            &source_region,
+            &mut snapshot_buffer,
             region_position,
             Vec::new(),
             old_timestamp.wrapping_add(1),
@@ -675,20 +701,17 @@ fn commits_and_reloads_a_vanilla_chunk_edit_in_memory() {
     ));
     assert_eq!(chunks.lifecycle(imported.handle), Ok(ChunkLifecycle::Ready));
     assert!(chunks.is_dirty(imported.handle).unwrap());
-    assert_eq!(
-        copied_world.get(REGION_PATH),
-        Some(source_region.as_slice())
-    );
+    assert!(copied_world.get(JOURNAL_PATH).is_some());
 
     copied_world.failure = Failure::None;
-    commit_chunk_block_edit(
+    commit_chunk_block_edit_from_storage(
         &mut chunks,
         imported.handle,
         &mut copied_world,
         REGION_PATH,
         JOURNAL_PATH,
         JOURNAL_TEMP_PATH,
-        &source_region,
+        &mut snapshot_buffer,
         region_position,
         Vec::new(),
         old_timestamp.wrapping_add(1),
@@ -794,6 +817,79 @@ fn recovers_old_header_after_partial_append_or_header_failure() {
             assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
         }
     }
+}
+
+#[test]
+fn region_snapshot_loading_recovers_journal_before_returning_region_bytes() {
+    let snapshot = initial_region();
+    let plan = prepare(&snapshot);
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    storage.failure = Failure::Write(4); // timestamp publication after location update
+    assert!(
+        commit_region_write(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            &snapshot,
+            &plan,
+            RegionLimits::DEFAULT,
+        )
+        .is_err()
+    );
+    assert!(storage.get(JOURNAL_PATH).is_some());
+
+    storage.failure = Failure::None;
+    let mut output = vec![0; snapshot.len() + plan.append_sectors().len()];
+    let loaded = read_region_snapshot_recovering(
+        &mut storage,
+        REGION_PATH,
+        JOURNAL_PATH,
+        &mut output,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+
+    assert_eq!(loaded, snapshot.len() + plan.append_sectors().len());
+    assert_old_chunk_is_intact(&output[..loaded]);
+    assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
+    assert!(storage.get(JOURNAL_PATH).is_none());
+}
+
+#[test]
+fn region_snapshot_loading_recovers_before_reporting_a_small_buffer() {
+    let snapshot = initial_region();
+    let plan = prepare(&snapshot);
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    storage.failure = Failure::Write(4);
+    assert!(
+        commit_region_write(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            &snapshot,
+            &plan,
+            RegionLimits::DEFAULT,
+        )
+        .is_err()
+    );
+    assert!(storage.get(JOURNAL_PATH).is_some());
+
+    storage.failure = Failure::None;
+    let mut output = vec![0; SECTOR_BYTES * 2 - 1];
+    assert_eq!(
+        read_region_snapshot_recovering(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            &mut output,
+            RegionLimits::DEFAULT,
+        ),
+        Err(TransactionError::SnapshotBufferTooSmall),
+    );
+    assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
+    assert!(storage.get(JOURNAL_PATH).is_none());
 }
 
 #[test]
