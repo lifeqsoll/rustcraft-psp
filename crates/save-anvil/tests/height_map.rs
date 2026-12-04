@@ -2,15 +2,33 @@ use rustcraft_core::chunks::SECTION_BLOCK_COUNT;
 use rustcraft_core::world::ChunkPos;
 use rustcraft_save_anvil::{
     LegacyChunkBlockArrays, LegacyHeightMapError, LegacySectionBlockArrays,
-    rebuild_legacy_height_map,
+    LegacySectionLightArrays, rebuild_legacy_column_skylight, rebuild_legacy_height_map,
 };
 
-const ORACLE_FIXTURE: &str = include_str!("fixtures/mc152-heightmap-edits-v1.tsv");
+const ORACLE_FIXTURE: &str = include_str!("fixtures/mc152-heightmap-edits-v2.tsv");
+const SKY_LIGHT_FIXTURE: &str = include_str!("fixtures/mc152-direct-skylight-r1.tsv");
 const COLUMN_COUNT: usize = 256;
 const NIBBLE_BYTES: usize = SECTION_BLOCK_COUNT / 2;
 
 fn block_index(local_y: usize, local_z: usize, local_x: usize) -> usize {
     local_y * 256 + local_z * 16 + local_x
+}
+
+fn blank_section_lighting(y: u8) -> LegacySectionLightArrays {
+    LegacySectionLightArrays {
+        y,
+        block_light: vec![0x5a; NIBBLE_BYTES],
+        sky_light: vec![0; NIBBLE_BYTES],
+    }
+}
+
+fn nibble(bytes: &[u8], index: usize) -> u8 {
+    let packed = bytes[index / 2];
+    if index & 1 == 0 {
+        packed & 0x0f
+    } else {
+        packed >> 4
+    }
 }
 
 fn reference_chunk(scenario: &str, after: bool) -> LegacyChunkBlockArrays {
@@ -40,6 +58,9 @@ fn reference_chunk(scenario: &str, after: bool) -> LegacyChunkBlockArrays {
         }
         ("place_transparent", true) => {
             upper.blocks[block_index(4, 3, 2)] = 20;
+        }
+        ("place_water", true) => {
+            upper.blocks[block_index(4, 3, 2)] = 8;
         }
         _ => {}
     }
@@ -71,8 +92,14 @@ fn oracle_height_map(scenario: &str, stage: &str) -> [i32; COLUMN_COUNT] {
 fn rebuilds_1_5_2_height_map_for_opaque_and_transparent_block_edits() {
     let mut opacity = [0; 4096];
     opacity[1] = 15;
+    opacity[8] = 3;
 
-    for scenario in ["place_opaque", "remove_opaque", "place_transparent"] {
+    for scenario in [
+        "place_opaque",
+        "remove_opaque",
+        "place_transparent",
+        "place_water",
+    ] {
         for (after, stage) in [(false, "before"), (true, "after")] {
             let actual = rebuild_legacy_height_map(&reference_chunk(scenario, after), &opacity)
                 .expect("valid 1.5.2 chunk arrays");
@@ -107,6 +134,81 @@ fn uses_the_add_array_high_nibble_when_selecting_block_opacity() {
     let height_map = rebuild_legacy_height_map(&chunk, &opacity).unwrap();
     assert_eq!(height_map[2 * 16 + 1], 2 * 16 + 5 + 1);
     assert_eq!(height_map[0], 0);
+}
+
+#[test]
+fn rebuilds_column_skylight_from_original_1_5_2_samples() {
+    let mut opacity = [0; 4096];
+    opacity[1] = 15;
+    opacity[8] = 3;
+
+    for scenario in [
+        "place_opaque",
+        "remove_opaque",
+        "place_transparent",
+        "place_water",
+    ] {
+        for (after, stage) in [(false, "before"), (true, "after")] {
+            let blocks = reference_chunk(scenario, after);
+            let mut lighting = vec![blank_section_lighting(0), blank_section_lighting(1)];
+            let mut matched_samples = 0;
+            let block_light_before: Vec<Vec<u8>> = lighting
+                .iter()
+                .map(|section| section.block_light.clone())
+                .collect();
+
+            rebuild_legacy_column_skylight(&blocks, &mut lighting, &opacity)
+                .expect("valid block and light arrays");
+
+            for line in SKY_LIGHT_FIXTURE.lines() {
+                if line.starts_with('#') || line.trim().is_empty() {
+                    continue;
+                }
+                let mut fields = line.split_whitespace();
+                let fixture_scenario = fields.next().unwrap();
+                let fixture_stage = fields.next().unwrap();
+                if fixture_scenario != scenario || fixture_stage != stage {
+                    continue;
+                }
+                matched_samples += 1;
+                let local_x = fields.next().unwrap().parse::<usize>().unwrap();
+                let local_z = fields.next().unwrap().parse::<usize>().unwrap();
+                let y = fields.next().unwrap().parse::<usize>().unwrap();
+                let expected_sky = fields.next().unwrap().parse::<u8>().unwrap();
+                let expected_block = fields.next().unwrap().parse::<u8>().unwrap();
+                let index = block_index(y % 16, local_z, local_x);
+                assert_eq!(
+                    nibble(&lighting[y / 16].sky_light, index),
+                    expected_sky,
+                    "{scenario} {stage} at ({local_x}, {y}, {local_z})"
+                );
+                assert_eq!(expected_block, 0, "oracle fixture contains no block light");
+            }
+            assert_eq!(matched_samples, 96, "complete oracle sample set");
+            assert_eq!(
+                lighting
+                    .iter()
+                    .map(|section| section.block_light.clone())
+                    .collect::<Vec<_>>(),
+                block_light_before,
+                "direct skylight rebuild must preserve block light"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_light_arrays_without_mutating_them() {
+    let blocks = reference_chunk("place_opaque", false);
+    let mut lighting = vec![blank_section_lighting(0), blank_section_lighting(1)];
+    lighting[1].sky_light.pop();
+    let before = lighting.clone();
+
+    assert_eq!(
+        rebuild_legacy_column_skylight(&blocks, &mut lighting, &[0; 4096]),
+        Err(rustcraft_save_anvil::LegacyColumnSkylightError::InvalidLightingArrayLength(1))
+    );
+    assert_eq!(lighting, before);
 }
 
 #[test]

@@ -1,0 +1,12 @@
+# Derived from the original 1.5.2 chunk HeightMap before/after oracle fixture, including water.
+# Client SHA-256: dc0fa48951f61c12eafede5e46e248aa86ab86d1e4c28cd880c1d9c348ec44d6
+# Columns use local_z * 16 + local_x. Unlisted columns in these cases equal 1.
+# scenario stage target-column target-height
+place_opaque before 50 11
+place_opaque after 50 21
+remove_opaque before 50 21
+remove_opaque after 50 11
+place_transparent before 50 11
+place_transparent after 50 11
+place_water before 50 11
+place_water after 50 21
