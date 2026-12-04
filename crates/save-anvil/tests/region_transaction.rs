@@ -3,7 +3,10 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 use rustcraft_core::blocks::BlockState;
-use rustcraft_core::chunks::{BlockQuery, ChunkLifecycle, ChunkStore, ChunkStoreConfig};
+use rustcraft_core::chunks::{
+    BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
+};
+use rustcraft_core::streaming::ChunkWindow;
 use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
 use rustcraft_core::worldgen::LegacyWorldType;
 use rustcraft_core::worldgen::terrain::LegacyOverworldGenerator;
@@ -16,8 +19,9 @@ use rustcraft_save_anvil::{
     NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
     TransactionError, build_legacy_chunk_nbt, build_legacy_generated_chunk_nbt,
     commit_chunk_block_edit_from_storage, commit_region_write, compact_region, decode, decompress,
-    export_chunk_block_arrays, import_region_chunk, prepare_chunk_write,
-    read_region_snapshot_recovering, recover_region_compaction, recover_region_write,
+    export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
+    prepare_chunk_write, read_region_snapshot_recovering, recover_region_compaction,
+    recover_region_write,
 };
 
 const SECTOR_BYTES: usize = 4096;
@@ -737,6 +741,204 @@ fn seeded_base_terrain_anvil_records_roundtrip_with_computed_metadata() {
             "generated block arrays changed at {position:?}"
         );
     }
+}
+
+#[test]
+fn seeded_window_saves_dirty_chunks_before_reimport_across_signed_cardinal_edges() {
+    const CONFIG: ChunkStoreConfig = ChunkStoreConfig::new(12, 12 * 16, 12 * 16 * 8192, 0);
+    let initial_center = ChunkPos::new(-33, -1);
+    let window = ChunkWindow::new(1).unwrap();
+    let mut chunks = ChunkStore::new(CONFIG).unwrap();
+    let mut generator = LegacyOverworldGenerator::new(3, LegacyWorldType::Default).unwrap();
+    let mut residents = Vec::with_capacity(12);
+    for z in initial_center.z - 1..=initial_center.z + 1 {
+        for x in initial_center.x - 1..=initial_center.x + 1 {
+            let position = ChunkPos::new(x, z);
+            let handle = generate_ready_chunk(&mut chunks, &mut generator, position);
+            residents.push((position, handle));
+        }
+    }
+
+    let west_chunk = ChunkPos::new(-34, -1);
+    let south_chunk = ChunkPos::new(-33, -2);
+    let west_block = BlockPos::new(west_chunk.x * 16 + 5, 70, west_chunk.z * 16 + 5);
+    let south_block = BlockPos::new(south_chunk.x * 16 + 7, 71, south_chunk.z * 16 + 7);
+    chunks
+        .set_block(west_block, BlockState::from_raw(1))
+        .unwrap();
+    chunks
+        .set_block(south_block, BlockState::from_raw(3))
+        .unwrap();
+
+    let mut opacity_by_block_id = [0_u8; 4096];
+    for (block_id, opacity) in opacity_by_block_id.iter_mut().enumerate().skip(1) {
+        if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
+            *opacity = properties.light_opacity;
+        }
+    }
+    let mut storage = MemoryStorage::with_region(vec![0; SECTOR_BYTES * 2]);
+    let region_position = RegionPos::new(-2, -1);
+    let mut region_snapshot = storage.get(REGION_PATH).unwrap().to_vec();
+    let mut expected_saved = Vec::new();
+    let mut reimported = Vec::new();
+    let route = [
+        ChunkPos::new(-32, -1),
+        ChunkPos::new(-32, 0),
+        ChunkPos::new(-33, 0),
+        initial_center,
+    ];
+    let mut center = initial_center;
+
+    for requested_center in route {
+        let next_center = ChunkWindow::next_center(center, requested_center);
+        assert_eq!(next_center, requested_center);
+        let current: Vec<_> = residents.iter().map(|(position, _)| *position).collect();
+        let mut loads = [ChunkPos::new(0, 0); 3];
+        let mut evictions = [ChunkPos::new(0, 0); 3];
+        let delta = window
+            .plan(next_center, &current, &mut loads, &mut evictions)
+            .unwrap();
+        assert_eq!(delta.load_count, 3);
+        assert_eq!(delta.evict_count, 3);
+
+        for position in &evictions[..delta.evict_count] {
+            let (_, handle) = residents
+                .iter()
+                .find(|(resident, _)| resident == position)
+                .copied()
+                .unwrap();
+            if !chunks.is_dirty(handle).unwrap() {
+                continue;
+            }
+            let blocks = export_chunk_block_arrays(&chunks, handle).unwrap();
+            expected_saved.push((*position, blocks.clone()));
+            let data = LegacyGeneratedChunkData {
+                blocks,
+                biomes: generator
+                    .biome_ids_for_chunk(position.x, position.z)
+                    .unwrap(),
+            };
+            let mut documents = build_legacy_generated_chunk_nbt(
+                vec![data],
+                1_700_000_000,
+                &opacity_by_block_id,
+                NbtLimits::DEFAULT,
+            )
+            .unwrap();
+            let document = documents.pop().unwrap();
+            chunks
+                .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
+                .unwrap();
+            chunks
+                .advance_lifecycle(handle, ChunkLifecycle::Saving)
+                .unwrap();
+            let plan = prepare_chunk_write(
+                &region_snapshot,
+                region_position,
+                *position,
+                &document,
+                1_700_000_000,
+                RegionWriteLimits::DEFAULT,
+            )
+            .unwrap();
+            commit_region_write(
+                &mut storage,
+                REGION_PATH,
+                JOURNAL_PATH,
+                JOURNAL_TEMP_PATH,
+                &region_snapshot,
+                &plan,
+                RegionLimits::DEFAULT,
+            )
+            .unwrap();
+            region_snapshot = storage.get(REGION_PATH).unwrap().to_vec();
+            chunks.mark_saved_after_commit(handle).unwrap();
+        }
+
+        for position in &loads[..delta.load_count] {
+            let persisted = expected_saved.iter().any(|(saved, _)| saved == position);
+            let handle = if persisted {
+                let saved_region = storage.get(REGION_PATH).unwrap();
+                let report = import_region_chunk(saved_region, *position, &mut chunks).unwrap();
+                for lifecycle in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+                    chunks.advance_lifecycle(report.handle, lifecycle).unwrap();
+                }
+                reimported.push(*position);
+                report.handle
+            } else {
+                generate_ready_chunk(&mut chunks, &mut generator, *position)
+            };
+            residents.push((*position, handle));
+        }
+
+        for position in &evictions[..delta.evict_count] {
+            let index = residents
+                .iter()
+                .position(|(resident, _)| resident == position)
+                .unwrap();
+            let (_, handle) = residents.remove(index);
+            chunks.evict_clean(handle).unwrap();
+        }
+
+        center = next_center;
+        assert_eq!(residents.len(), 9);
+        for (position, handle) in &residents {
+            assert!(
+                window.contains(center, *position),
+                "outside window: {position:?}"
+            );
+            assert_eq!(
+                chunks.lifecycle(*handle),
+                Ok(ChunkLifecycle::Ready),
+                "not ready: {position:?}"
+            );
+        }
+    }
+
+    assert_eq!(center, initial_center);
+    assert_eq!(reimported, [west_chunk, south_chunk]);
+    assert_eq!(expected_saved.len(), 2);
+    for (position, expected) in expected_saved {
+        let (_, handle) = residents
+            .iter()
+            .find(|(resident, _)| *resident == position)
+            .copied()
+            .unwrap();
+        assert_eq!(
+            export_chunk_block_arrays(&chunks, handle).unwrap(),
+            expected,
+            "edited generated chunk did not survive rolling-window persistence at {position:?}"
+        );
+        assert!(!chunks.is_dirty(handle).unwrap());
+    }
+    assert_eq!(
+        chunks.block(west_block),
+        BlockQuery::Loaded(BlockState::from_raw(1))
+    );
+    assert_eq!(
+        chunks.block(south_block),
+        BlockQuery::Loaded(BlockState::from_raw(3))
+    );
+    assert!(storage.get(JOURNAL_PATH).is_none());
+}
+
+fn generate_ready_chunk(
+    chunks: &mut ChunkStore,
+    generator: &mut LegacyOverworldGenerator,
+    position: ChunkPos,
+) -> ChunkHandle {
+    let handle = chunks.request_chunk(position).unwrap();
+    generator
+        .populate_chunk_store(chunks, handle, position)
+        .unwrap();
+    for lifecycle in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, lifecycle).unwrap();
+    }
+    handle
 }
 
 #[test]
