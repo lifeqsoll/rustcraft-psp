@@ -15,6 +15,7 @@ pub mod block_interaction;
 pub mod blocks;
 pub mod chunk_mesh;
 pub mod chunks;
+pub mod creative_world_menu;
 pub mod debug_world;
 pub mod inventory;
 pub mod java_compat;

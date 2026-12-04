@@ -16,6 +16,7 @@ use rustcraft_core::{
         BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
         GenerationOutcome,
     },
+    creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     inventory::{
         CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
@@ -43,12 +44,12 @@ use rustcraft_platform_psp::{
     PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
 };
 use rustcraft_save_anvil::{
-    ChunkImportError, CompressionLimits, LegacyGeneratedChunkData, LegacyPlayerInventory,
-    LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths,
-    LegacyWorldData, LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits,
-    RegionWriteLimits, WorldDirectoryError, build_legacy_generated_chunk_nbt,
-    export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
-    read_region_snapshot_recovering,
+    ChunkImportError, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
+    CreativeWorldSlots, LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
+    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths, LegacyWorldData,
+    LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
+    WorldDirectoryError, build_legacy_generated_chunk_nbt, export_chunk_block_arrays,
+    import_region_chunk, legacy_152_block_light_properties, read_region_snapshot_recovering,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 1;
@@ -66,7 +67,6 @@ const LOG_MAX_BYTES: u64 = 256 * 1024;
 const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
 const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
 const REGION_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/";
-const GENERATED_WORLD_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/CREATIVE";
 const TEXTURE_ATLAS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
@@ -1346,8 +1346,7 @@ fn restore_creative_hotbar(inventory: LegacyPlayerInventory) -> PlatformResult<C
             return Err(invalid_error(Operation::Read));
         }
         slots[slot] = Some(
-            ItemStack::new(state, saved_stack.count)
-                .map_err(|_| invalid_error(Operation::Read))?,
+            ItemStack::new(state, saved_stack.count).map_err(|_| invalid_error(Operation::Read))?,
         );
     }
     CreativeHotbar::from_slots(slots, inventory.selected_slot)
@@ -1582,6 +1581,206 @@ pub fn run() -> PlatformResult<()> {
     log_close
 }
 
+fn select_creative_world(
+    storage: &mut PspStorage,
+    renderer: &mut HardwareRenderer,
+    input: &mut InputTracker<PspInput>,
+    lifecycle: &mut PspLifecycle,
+    clock: &mut MonotonicClock<PspClock>,
+    slots: CreativeWorldSlots,
+    log: &mut SessionLog,
+) -> PlatformResult<Option<(CreativeWorldSlot, i64, Buttons)>> {
+    let mut menu = CreativeWorldMenu::new(RUNTIME_WORLD_SEED);
+    let mut controller = ControllerMapper::default();
+    controller.switch_context(InputContext::MainMenu, Buttons::NONE);
+    let menu_player =
+        PlayerController::new_with_vertical_state(DVec3::new(0.5, 64.0, 0.5), 0.0, true)
+            .map_err(player_error)?;
+    let player_view = menu_player.view().map_err(player_error)?;
+    let camera = Camera::new(
+        62.0,
+        480.0 / 272.0,
+        0.1,
+        16.0,
+        player_view.eye,
+        player_view.target,
+        player_view.up,
+    )?;
+    let transform = hud_model(&player_view)?;
+    let mut hud = world_menu_hud(&menu, slots)?;
+    let mut hud_mesh = upload_hud(renderer, &hud)?;
+    let mut repeat_at = 0_u64;
+
+    let mut occupied = 0_u8;
+    for index in 0..CreativeWorldCatalog::SLOT_COUNT {
+        if let Some(slot) = CreativeWorldSlot::new(index)
+            && slots.contains(slot)
+        {
+            occupied |= 1 << index;
+        }
+    }
+    log.line(
+        storage,
+        format_args!("world_menu,opened=true,occupied_mask={occupied:02x}"),
+    );
+    log.flush(storage);
+    psp::dprintln!("RUSTCRAFT_WORLD_MENU_READY occupied={occupied:02x}");
+    loop {
+        let events = lifecycle.poll_events()?;
+        if events.contains(LifecycleEvents::EXIT_REQUESTED) {
+            renderer.release_mesh(hud_mesh)?;
+            return Ok(None);
+        }
+        if events.contains(LifecycleEvents::SUSPENDED) {
+            controller.reset_after_suspend();
+        }
+        if events.contains(LifecycleEvents::RESUMED) {
+            let _ = clock.now_micros()?;
+        }
+
+        let input_state = input.sample()?;
+        let now = clock.now_micros()?;
+        let mapped = controller.update(input_state, now);
+        let mut redraw = false;
+
+        if mapped.menu_navigation == 0 {
+            repeat_at = 0;
+        } else if now >= repeat_at {
+            menu.navigate(mapped.menu_navigation);
+            repeat_at = now.saturating_add(180_000);
+            redraw = true;
+        }
+
+        if menu.editing_seed() {
+            let left = input_state.pressed.contains(Buttons::LEFT);
+            let right = input_state.pressed.contains(Buttons::RIGHT);
+            if left != right {
+                menu.change_step(if right { 1 } else { -1 });
+                redraw = true;
+            }
+        }
+
+        if mapped.menu_confirm {
+            let slot = CreativeWorldSlot::new(menu.selected_slot())
+                .ok_or_else(|| invalid_error(Operation::Input))?;
+            let exists = slots.contains(slot);
+            if let Some(decision) = menu.confirm(exists) {
+                let (selected_slot, seed) = match decision {
+                    CreativeWorldDecision::Open { slot } => (
+                        CreativeWorldSlot::new(slot)
+                            .ok_or_else(|| invalid_error(Operation::Input))?,
+                        RUNTIME_WORLD_SEED,
+                    ),
+                    CreativeWorldDecision::Create { slot, seed } => (
+                        CreativeWorldSlot::new(slot)
+                            .ok_or_else(|| invalid_error(Operation::Input))?,
+                        seed,
+                    ),
+                };
+                log.line(
+                    storage,
+                    format_args!(
+                        "world_menu,action={},slot={},seed={}",
+                        if matches!(decision, CreativeWorldDecision::Open { .. }) {
+                            "open"
+                        } else {
+                            "create"
+                        },
+                        selected_slot.display_number(),
+                        seed
+                    ),
+                );
+                log.flush(storage);
+                renderer.release_mesh(hud_mesh)?;
+                return Ok(Some((selected_slot, seed, input_state.held)));
+            }
+            redraw = true;
+        }
+
+        if mapped.menu_back {
+            if menu.cancel_seed_edit() {
+                redraw = true;
+            } else {
+                renderer.release_mesh(hud_mesh)?;
+                return Ok(None);
+            }
+        }
+
+        if redraw {
+            hud = world_menu_hud(&menu, slots)?;
+            hud_mesh = replace_hud(renderer, hud_mesh, &hud)?;
+        }
+
+        renderer.begin_frame(&camera, rgba(20, 28, 44, 255))?;
+        renderer.draw_mesh(hud_mesh, &transform)?;
+        renderer.submit_frame()?;
+    }
+}
+
+fn world_menu_hud(menu: &CreativeWorldMenu, slots: CreativeWorldSlots) -> PlatformResult<HudText> {
+    let mut text = HudText::new();
+    text.push(format_args!("RUSTCRAFT PSP CREATIVE"))?;
+    for index in 0..CreativeWorldCatalog::SLOT_COUNT {
+        let slot = CreativeWorldSlot::new(index).ok_or_else(|| invalid_error(Operation::Input))?;
+        let marker = if menu.selected_slot() == index {
+            ">"
+        } else {
+            " "
+        };
+        let state = if slots.contains(slot) {
+            "SAVED"
+        } else {
+            "EMPTY"
+        };
+        text.push(format_args!(
+            "{marker} {} {} {state}",
+            index + 1,
+            creative_slot_name(index)
+        ))?;
+    }
+    text.push(format_args!(
+        "NEW SEED {} STEP {}",
+        menu.seed(),
+        menu.seed_step()
+    ))?;
+    if menu.editing_seed() {
+        text.push(format_args!("UP/DOWN SEED LEFT/RIGHT STEP CROSS CREATE"))?;
+    } else {
+        text.push(format_args!("UP/DOWN SLOT CROSS OPEN/CREATE CIRCLE EXIT"))?;
+    }
+    Ok(text)
+}
+
+fn creative_slot_name(slot: u8) -> &'static str {
+    match slot {
+        0 => "CREATIVE",
+        1 => "CREATIVE_02",
+        2 => "CREATIVE_03",
+        3 => "CREATIVE_04",
+        4 => "CREATIVE_05",
+        5 => "CREATIVE_06",
+        6 => "CREATIVE_07",
+        _ => "CREATIVE_08",
+    }
+}
+
+fn upload_hud(
+    renderer: &mut HardwareRenderer,
+    hud: &HudText,
+) -> PlatformResult<rustcraft_platform_api::MeshHandle> {
+    let vertices = build_hud_vertices_without_crosshair(hud)?;
+    renderer.upload_mesh(MeshData::new(&vertices, None, RenderPass::Cutout)?)
+}
+
+fn replace_hud(
+    renderer: &mut HardwareRenderer,
+    previous: rustcraft_platform_api::MeshHandle,
+    hud: &HudText,
+) -> PlatformResult<rustcraft_platform_api::MeshHandle> {
+    renderer.release_mesh(previous)?;
+    upload_hud(renderer, hud)
+}
+
 fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()> {
     let mut heap = HeapAccounting::new(32 * 1024 * 1024);
     let startup_memory = memory_snapshot(&heap)?;
@@ -1593,7 +1792,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             "session,build={},config={},profile=1.5.2-target,firmware=0x{:08x},model=not_exposed,started_us={},free_ram={},largest_block={},edram={}",
             BUILD_ID,
             if cfg!(feature = "generated-world") {
-                "interactive_generated_seed3_3x3"
+                "interactive_generated_world_menu_3x3"
             } else {
                 "interactive_saved_3x3"
             },
@@ -1613,14 +1812,55 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let initial_memory = initial_diagnostics.memory_snapshot()?;
     let mut stats = RuntimeStats::new(started, initial_memory);
     log.flush(storage);
+    log.line(storage, "startup,stage=renderer_begin");
+    log.flush(storage);
+    let mut renderer = Box::try_new(HardwareRenderer::new()?).map_err(|_| allocation_error())?;
+    log.line(storage, "startup,stage=renderer_ready");
+    log.flush(storage);
+    let mut input = InputTracker::new(PspInput::initialize()?);
+    let mut lifecycle = PspLifecycle::register()?;
+    let world_catalog = if cfg!(feature = "generated-world") {
+        Some(
+            CreativeWorldCatalog::new(LOG_DIRECTORY)
+                .map_err(|error| world_directory_error(error, Operation::Open))?,
+        )
+    } else {
+        None
+    };
+    let menu_selection = if let Some(catalog) = world_catalog.as_ref() {
+        let slots = catalog
+            .scan(storage)
+            .map_err(|error| world_directory_error(error, Operation::Read))?;
+        let selected = select_creative_world(
+            storage,
+            &mut renderer,
+            &mut input,
+            &mut lifecycle,
+            &mut clock,
+            slots,
+            log,
+        )?;
+        if selected.is_none() {
+            return Ok(());
+        }
+        selected
+    } else {
+        None
+    };
+    let menu_held = menu_selection.map_or(Buttons::NONE, |selection| selection.2);
     let generated_session = if cfg!(feature = "generated-world") {
+        let (slot, requested_seed, _) =
+            menu_selection.ok_or_else(|| invalid_error(Operation::Open))?;
         let now_millis = wall_clock_unix_millis()?;
-        let paths = LegacyWorldPaths::new(GENERATED_WORLD_PATH)
+        let paths = world_catalog
+            .as_ref()
+            .ok_or_else(|| invalid_error(Operation::Open))?
+            .world_paths(slot)
             .map_err(|error| world_directory_error(error, Operation::Open))?;
         let opened = paths
             .open_or_initialize_world(
                 storage,
-                generated_world_data(RUNTIME_WORLD_SEED, DVec3::new(0.5, 64.0, 0.5), now_millis)?,
+                generated_world_data(requested_seed, DVec3::new(0.5, 64.0, 0.5), now_millis)?,
                 NbtLimits::DEFAULT,
                 CompressionLimits::DEFAULT,
             )
@@ -1639,8 +1879,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         log.line(
             storage,
             format_args!(
-                "world_metadata,created={},seed={},path={GENERATED_WORLD_PATH}",
-                opened.created, opened.seed
+                "world_metadata,created={},seed={},path={}",
+                opened.created,
+                opened.seed,
+                paths.root()
             ),
         );
         Some(GeneratedWorldSession {
@@ -1683,11 +1925,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     }
     log.line(storage, "startup,stage=world_ready");
     log.flush(storage);
-    log.line(storage, "startup,stage=renderer_begin");
-    log.flush(storage);
-    let mut renderer = Box::try_new(HardwareRenderer::new()?).map_err(|_| allocation_error())?;
-    log.line(storage, "startup,stage=renderer_ready");
-    log.flush(storage);
     let mut texture_pixels = AlignedTexture([0; RENDERER_TEXTURE_BYTES]);
     read_original_atlas(storage, &mut texture_pixels.0)?;
     let texture = renderer.upload_texture(TextureData::new(
@@ -1709,12 +1946,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Cutout)?)?;
     sync_heap_usage(&world, renderer.memory_bytes() as u64, &mut heap)?;
     stats.observe_memory(memory_snapshot(&heap)?);
+    let simulation_started = clock.now_micros()?;
     let mut tick_clock = TickClock::new();
     tick_clock
-        .advance_to(started, 0)
+        .advance_to(simulation_started, 0)
         .map_err(tick_clock_error)?;
-    let mut input = InputTracker::new(PspInput::initialize()?);
-    let mut lifecycle = PspLifecycle::register()?;
     let mut player = if let Some(saved) = generated_session
         .as_ref()
         .and_then(|session| session.player)
@@ -1761,6 +1997,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut inventory_open = false;
     let mut inventory_repeat_at = 0_u64;
     let mut controller = ControllerMapper::default();
+    controller.switch_context(InputContext::Gameplay, menu_held);
     let mut action_stream = ActionStream::<GAME_INPUT_QUEUE_CAPACITY>::new();
     let mut button_state = TickButtonInput::<GAME_INPUT_QUEUE_CAPACITY>::new();
     let mut previous_gameplay_buttons = [false; 4];
@@ -1768,10 +2005,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut start_held_since = None;
     let mut exit_requested = false;
     let mut update_hud = true;
-    let mut last_hud_update = started;
+    let mut last_hud_update = simulation_started;
     let mut frame_metrics = FrameMetrics::default();
-    let mut last_frame_started = started;
-    let mut previous_held = Buttons::NONE;
+    let mut last_frame_started = simulation_started;
+    let mut previous_held = menu_held;
 
     psp::dprintln!(
         "RUSTCRAFT_INTERACTIVE_READY chunks={} sections={} vertices={} log={}",
@@ -1918,7 +2155,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if mapped.inventory_split_stack {
                 let result = creative_inventory.click_right(&mut hotbar);
                 update_hud = true;
-                log_inventory_action(storage, log, "split_or_deposit_one", result, &creative_inventory);
+                log_inventory_action(
+                    storage,
+                    log,
+                    "split_or_deposit_one",
+                    result,
+                    &creative_inventory,
+                );
             }
             if mapped.inventory_quick_transfer {
                 let result = creative_inventory.quick_transfer(&mut hotbar);
@@ -2512,21 +2755,44 @@ fn make_hud(
             let first = row * 3;
             text.push(format_args!(
                 "{}{} {}{} {}{}",
-                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first) { ">" } else { " " },
+                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first) {
+                    ">"
+                } else {
+                    " "
+                },
                 creative_block_name(CREATIVE_CATALOG[first as usize].legacy_id().raw()),
-                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first + 1) { ">" } else { " " },
+                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first + 1)
+                {
+                    ">"
+                } else {
+                    " "
+                },
                 creative_block_name(CREATIVE_CATALOG[first as usize + 1].legacy_id().raw()),
-                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first + 2) { ">" } else { " " },
+                if creative_inventory.selection() == CreativeInventorySelection::Catalog(first + 2)
+                {
+                    ">"
+                } else {
+                    " "
+                },
                 creative_block_name(CREATIVE_CATALOG[first as usize + 2].legacy_id().raw())
             ))?;
         }
         match creative_inventory.selection() {
             CreativeInventorySelection::Catalog(index) => {
-                text.push(format_args!("SOURCE {}: {} X64", index + 1, creative_block_name(CREATIVE_CATALOG[index as usize].legacy_id().raw())))?;
+                text.push(format_args!(
+                    "SOURCE {}: {} X64",
+                    index + 1,
+                    creative_block_name(CREATIVE_CATALOG[index as usize].legacy_id().raw())
+                ))?;
             }
             CreativeInventorySelection::Hotbar(index) => {
                 if let Some(stack) = hotbar.slots()[index as usize] {
-                    text.push(format_args!("TARGET {}: {} X{}", index + 1, creative_block_name(stack.block_state().legacy_id().raw()), stack.count()))?;
+                    text.push(format_args!(
+                        "TARGET {}: {} X{}",
+                        index + 1,
+                        creative_block_name(stack.block_state().legacy_id().raw()),
+                        stack.count()
+                    ))?;
                 } else {
                     text.push(format_args!("TARGET {}: EMPTY", index + 1))?;
                 }
@@ -2720,6 +2986,17 @@ impl fmt::Write for FixedWriter<'_> {
 }
 
 fn build_hud_vertices(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
+    build_hud_vertices_with_crosshair(text, true)
+}
+
+fn build_hud_vertices_without_crosshair(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
+    build_hud_vertices_with_crosshair(text, false)
+}
+
+fn build_hud_vertices_with_crosshair(
+    text: &HudText,
+    show_crosshair: bool,
+) -> PlatformResult<Vec<RenderVertex>> {
     let mut vertices = Vec::new();
     vertices
         .try_reserve_exact(8192)
@@ -2770,25 +3047,27 @@ fn build_hud_vertices(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
             }
         }
     }
-    // Center crosshair is screen-space and remains visible when no block is targeted.
-    append_rect(
-        &mut vertices,
-        238.0,
-        -137.0,
-        4.0,
-        2.0,
-        0.0,
-        rgba(255, 255, 255, 255),
-    );
-    append_rect(
-        &mut vertices,
-        239.0,
-        -136.0,
-        2.0,
-        4.0,
-        0.0,
-        rgba(255, 255, 255, 255),
-    );
+    if show_crosshair {
+        // Center crosshair remains visible when no block is targeted.
+        append_rect(
+            &mut vertices,
+            238.0,
+            -137.0,
+            4.0,
+            2.0,
+            0.0,
+            rgba(255, 255, 255, 255),
+        );
+        append_rect(
+            &mut vertices,
+            239.0,
+            -136.0,
+            2.0,
+            4.0,
+            0.0,
+            rgba(255, 255, 255, 255),
+        );
+    }
     if vertices.len() > RENDERER_VERTICES {
         return Err(PlatformError::new(
             Operation::Render,
@@ -2842,6 +3121,8 @@ fn glyph_rows(character: u8) -> [u8; 5] {
         b':' => [0, 2, 0, 2, 0],
         b'/' => [1, 1, 2, 4, 4],
         b'+' => [0, 2, 7, 2, 0],
+        b'<' => [1, 2, 4, 2, 1],
+        b'>' => [4, 2, 1, 2, 4],
         _ => [0; 5],
     }
 }

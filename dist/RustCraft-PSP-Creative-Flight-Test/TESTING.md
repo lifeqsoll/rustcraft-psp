@@ -1,12 +1,12 @@
 # Creative generated-world flight test
 
-This native Rust PSP EBOOT is built with the `generated-world` profile. On first run it initializes an isolated Creative world with seed 3; later runs read the saved seed before generating the 3×3 window and restore the saved player's position and view. It enables the currently verified Creative flight slice. It is a partial playable build, not complete Minecraft gameplay.
+This native Rust PSP EBOOT is built with the `generated-world` profile. It opens an on-device selector for eight isolated world slots before loading the 3×3 generated window. Existing slots keep their saved seed and player state. An empty slot opens a seed editor, initially set to `3`, and creates a world only after a second Cross confirmation. It enables the currently verified Creative flight slice. It is a partial playable build, not complete Minecraft gameplay.
 
 ## Install and launch
 
 1. Copy the complete `RustCraft-PSP-Creative-Flight-Test` folder to `ms0:/PSP/GAME/`.
 2. Prepare the 1.5.2 block atlas from your own verified local client JAR with `python3 tools/texture_atlas.py --jar PATH_TO_CLIENT_JAR`. The output is `.agent-private/staging/texture-atlas/atlas.rgba`; the tool requires the verified JAR hash.
-3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/` and copy the atlas to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`. The generated profile creates its own `level.dat`, `session.lock`, player record, and region files under `ms0:/PSP/SAVEDATA/RUSTCFT1/CREATIVE/`; the imported `WORLD/` folder remains separate and read-only.
+3. Create `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/` and copy the atlas to `ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba`. The generated profile keeps its worlds in `CREATIVE/` and `CREATIVE_02/` through `CREATIVE_08/`. The imported `WORLD/` folder remains separate and read-only.
 4. On the PSP, open **Game → Memory Stick** and launch the EBOOT. The atlas must be present and valid.
 
 ## Controls
@@ -29,6 +29,10 @@ This native Rust PSP EBOOT is built with the `generated-world` profile. On first
 | Triangle | Jump; while airborne, tap twice within seven simulation ticks to toggle flight; hold Triangle to rise |
 | Start | Open pause menu; hold for about one second to exit |
 | Select | Toggle diagnostics |
+
+### World selector
+
+Use D-pad Up/Down to choose one of the eight slots. Cross opens a saved slot. On an empty slot, Cross opens the seed editor; Up/Down changes the seed by the shown step, Left/Right changes the step from 1 through 10^18, and Cross creates and loads the world. Circle cancels seed editing or exits from the slot list. Existing saves are never replaced when selected. Slot names, deletion, rename, game mode, and world options are not part of this partial screen yet.
 
 The gameplay Cross/Circle swap applies only in the world. Menu button behavior remains unchanged. The default camera rates are 180°/s horizontally and 120°/s vertically.
 
