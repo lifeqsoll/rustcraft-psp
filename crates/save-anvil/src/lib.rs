@@ -8,10 +8,14 @@
 
 extern crate alloc;
 
+mod chunk_export;
 mod chunk_import;
 mod compression;
 mod region;
 
+pub use chunk_export::{
+    ChunkExportError, LegacyChunkBlockArrays, LegacySectionBlockArrays, export_chunk_block_arrays,
+};
 pub use chunk_import::{
     ChunkImportError, ChunkImportReport, ChunkSchemaError, SectionArrayField, import_region_chunk,
 };
