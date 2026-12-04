@@ -2,9 +2,9 @@ use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunks::{BlockQuery, ChunkLifecycle, ChunkStore, ChunkStoreConfig};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 use rustcraft_save_anvil::{
-    CompressionKind, CompressionLimits, LegacySectionLightArrays, NamedTag, NbtLimits, RegionFile,
-    RegionLimits, RegionWriteLimits, Tag, decode, decompress, export_chunk_block_arrays,
-    import_region_chunk, prepare_chunk_write, rewrite_legacy_chunk_blocks_preserving_fields,
+    CompressionKind, CompressionLimits, NamedTag, NbtLimits, RegionFile, RegionLimits,
+    RegionWriteLimits, Tag, decode, decompress, export_chunk_block_arrays, import_region_chunk,
+    prepare_legacy_chunk_edit_write,
 };
 
 fn tag_name(tag: &NamedTag) -> String {
@@ -353,10 +353,36 @@ fn rewrites_a_vanilla_chunk_in_memory_and_preserves_metadata_and_lighting() {
         .unwrap();
 
     let block_arrays = export_chunk_block_arrays(&chunks, imported.handle).unwrap();
-    let rewritten = rewrite_legacy_chunk_blocks_preserving_fields(
-        original_document.clone(),
+    let (region_position, local_position) = chunk_position.region_and_local();
+    let plan = prepare_legacy_chunk_edit_write(
+        &region_snapshot,
+        region_position,
+        chunk_position,
         block_arrays,
-        Vec::<LegacySectionLightArrays>::new(),
+        Vec::new(),
+        4242,
+        RegionWriteLimits::DEFAULT,
+    )
+    .unwrap();
+    let mut copied_region = region_snapshot.clone();
+    copied_region.extend_from_slice(plan.append_sectors());
+    let header_offset = local_position.region_index() * 4;
+    copied_region[header_offset..header_offset + 4].copy_from_slice(&plan.location_entry());
+    let timestamp_offset = 4096 + header_offset;
+    copied_region[timestamp_offset..timestamp_offset + 4].copy_from_slice(&plan.timestamp_entry());
+    let copied_region_view = RegionFile::parse(&copied_region, RegionLimits::DEFAULT).unwrap();
+    let record = copied_region_view
+        .chunk(local_position.x(), local_position.z())
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.timestamp, 4242);
+    let rewritten = decode(
+        &decompress(
+            record.compressed_data,
+            record.compression,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap(),
         NbtLimits::DEFAULT,
     )
     .unwrap();
@@ -405,31 +431,6 @@ fn rewrites_a_vanilla_chunk_in_memory_and_preserves_metadata_and_lighting() {
             .collect();
         assert_eq!(rewritten_preserved, original_preserved);
     }
-
-    let encoded = rustcraft_save_anvil::encode(&rewritten, NbtLimits::DEFAULT).unwrap();
-    let decoded = decode(&encoded, NbtLimits::DEFAULT).unwrap();
-    let (region_position, local_position) = chunk_position.region_and_local();
-    let plan = prepare_chunk_write(
-        &region_snapshot,
-        region_position,
-        chunk_position,
-        &decoded,
-        4242,
-        RegionWriteLimits::DEFAULT,
-    )
-    .unwrap();
-    let mut copied_region = region_snapshot.clone();
-    copied_region.extend_from_slice(plan.append_sectors());
-    let header_offset = local_position.region_index() * 4;
-    copied_region[header_offset..header_offset + 4].copy_from_slice(&plan.location_entry());
-    let timestamp_offset = 4096 + header_offset;
-    copied_region[timestamp_offset..timestamp_offset + 4].copy_from_slice(&plan.timestamp_entry());
-    let copied_region_view = RegionFile::parse(&copied_region, RegionLimits::DEFAULT).unwrap();
-    let record = copied_region_view
-        .chunk(local_position.x(), local_position.z())
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.timestamp, 4242);
 
     let mut reloaded = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
     let reloaded_chunk =

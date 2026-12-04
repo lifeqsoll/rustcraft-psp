@@ -4,11 +4,12 @@
 //! does not invent values for systems that do not yet produce them.
 
 use alloc::vec::Vec;
-use rustcraft_core::world::{BlockPos, ChunkPos};
+use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
 
 use crate::{
-    LegacyChunkBlockArrays, LegacySectionBlockArrays, NamedTag, NbtError, NbtLimits, NbtString,
-    Tag, TagType,
+    CompressionError, LegacyChunkBlockArrays, LegacySectionBlockArrays, NamedTag, NbtError,
+    NbtLimits, NbtString, RegionError, RegionFile, RegionWriteError, RegionWriteLimits,
+    RegionWritePlan, Tag, TagType, decode, decompress, prepare_chunk_write,
 };
 
 const SECTION_COUNT: usize = 16;
@@ -90,6 +91,48 @@ pub enum ChunkNbtRewriteError {
     MissingSectionLighting(u8),
     UnexpectedSectionLighting(u8),
     AllocationFailed,
+}
+
+/// Errors while preparing a copy-on-write Anvil plan for an edited chunk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChunkEditWriteError {
+    ChunkOutsideRegion,
+    Region(RegionError),
+    MissingChunk,
+    Compression(CompressionError),
+    Nbt(NbtError),
+    Rewrite(ChunkNbtRewriteError),
+    Write(RegionWriteError),
+}
+
+impl From<RegionError> for ChunkEditWriteError {
+    fn from(error: RegionError) -> Self {
+        Self::Region(error)
+    }
+}
+
+impl From<CompressionError> for ChunkEditWriteError {
+    fn from(error: CompressionError) -> Self {
+        Self::Compression(error)
+    }
+}
+
+impl From<NbtError> for ChunkEditWriteError {
+    fn from(error: NbtError) -> Self {
+        Self::Nbt(error)
+    }
+}
+
+impl From<ChunkNbtRewriteError> for ChunkEditWriteError {
+    fn from(error: ChunkNbtRewriteError) -> Self {
+        Self::Rewrite(error)
+    }
+}
+
+impl From<RegionWriteError> for ChunkEditWriteError {
+    fn from(error: RegionWriteError) -> Self {
+        Self::Write(error)
+    }
 }
 
 /// Build a complete `Level` chunk record from explicit block and world arrays.
@@ -475,6 +518,50 @@ pub fn rewrite_legacy_chunk_blocks_preserving_fields(
     *section_values = output_sections;
     *element_type = TagType::Compound;
     Ok(document)
+}
+
+/// Prepare a journal-ready replacement plan from a region snapshot and edited
+/// block arrays while retaining every other field from the existing chunk.
+///
+/// The input snapshot is not modified. `timestamp` is supplied by the caller
+/// because this codec layer has no world clock or platform clock source.
+pub fn prepare_legacy_chunk_edit_write(
+    region_snapshot: &[u8],
+    region_position: RegionPos,
+    chunk_position: ChunkPos,
+    block_arrays: LegacyChunkBlockArrays,
+    new_section_lighting: Vec<LegacySectionLightArrays>,
+    timestamp: u32,
+    limits: RegionWriteLimits,
+) -> Result<RegionWritePlan, ChunkEditWriteError> {
+    let (actual_region, local_position) = chunk_position.region_and_local();
+    if actual_region != region_position {
+        return Err(ChunkEditWriteError::ChunkOutsideRegion);
+    }
+    let region = RegionFile::parse(region_snapshot, limits.region)?;
+    let record = region
+        .chunk(local_position.x(), local_position.z())?
+        .ok_or(ChunkEditWriteError::MissingChunk)?;
+    let decoded_bytes = decompress(
+        record.compressed_data,
+        record.compression,
+        limits.compression,
+    )?;
+    let document = decode(&decoded_bytes, limits.nbt)?;
+    let rewritten = rewrite_legacy_chunk_blocks_preserving_fields(
+        document,
+        block_arrays,
+        new_section_lighting,
+        limits.nbt,
+    )?;
+    Ok(prepare_chunk_write(
+        region_snapshot,
+        region_position,
+        chunk_position,
+        &rewritten,
+        timestamp,
+        limits,
+    )?)
 }
 
 fn validate_existing_section(fields: &[NamedTag], y: u8) -> Result<(), ChunkNbtRewriteError> {
