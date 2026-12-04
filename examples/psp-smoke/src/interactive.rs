@@ -1919,6 +1919,7 @@ impl RuntimeStats {
 pub fn run() -> PlatformResult<()> {
     let mut storage = PspStorage;
     let mut log = SessionLog::open(&mut storage);
+    log.startup_stage(&mut storage, "run_enter");
     let result = run_loop(&mut storage, &mut log);
     match result {
         Ok(()) => log.line(&mut storage, "shutdown,clean=true,reason=user_exit"),
@@ -2149,9 +2150,13 @@ fn replace_hud(
 
 fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()> {
     let mut heap = HeapAccounting::new(32 * 1024 * 1024);
+    log.startup_stage(storage, "memory_snapshot_begin");
     let startup_memory = memory_snapshot(&heap)?;
+    log.startup_stage(storage, "memory_snapshot_ready");
     let mut clock = MonotonicClock::new(PspClock);
+    log.startup_stage(storage, "clock_begin");
     let started = clock.now_micros()?;
+    log.startup_stage(storage, "clock_ready");
     log.line(
         storage,
         format_args!(
@@ -2174,29 +2179,36 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         "controls,nub=move,L_R=horizontal_look,dpad_up_down=vertical_look,dpad_left_right=hotbar,cross=use_place,circle=attack_mine,square=sneak,triangle=jump,L_R_chord=inventory_toggle_and_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
     );
 
+    log.startup_stage(storage, "diagnostics_begin");
     let mut initial_diagnostics = PspDiagnostics::new(&heap);
     let initial_memory = initial_diagnostics.memory_snapshot()?;
+    log.startup_stage(storage, "diagnostics_ready");
     let mut stats = RuntimeStats::new(started, initial_memory);
-    log.flush(storage);
-    log.line(storage, "startup,stage=renderer_begin");
-    log.flush(storage);
+    log.startup_stage(storage, "renderer_begin");
     let mut renderer = Box::try_new(HardwareRenderer::new()?).map_err(|_| allocation_error())?;
-    log.line(storage, "startup,stage=renderer_ready");
-    log.flush(storage);
+    log.startup_stage(storage, "renderer_ready");
+    log.startup_stage(storage, "input_begin");
     let mut input = InputTracker::new(PspInput::initialize()?);
+    log.startup_stage(storage, "input_ready");
+    log.startup_stage(storage, "lifecycle_begin");
     let mut lifecycle = PspLifecycle::register()?;
+    log.startup_stage(storage, "lifecycle_ready");
     let world_catalog = if cfg!(feature = "generated-world") {
-        Some(
-            CreativeWorldCatalog::new(LOG_DIRECTORY)
-                .map_err(|error| world_directory_error(error, Operation::Open))?,
-        )
+        log.startup_stage(storage, "world_catalog_begin");
+        let catalog = CreativeWorldCatalog::new(LOG_DIRECTORY)
+            .map_err(|error| world_directory_error(error, Operation::Open))?;
+        log.startup_stage(storage, "world_catalog_ready");
+        Some(catalog)
     } else {
         None
     };
     let menu_selection = if let Some(catalog) = world_catalog.as_ref() {
+        log.startup_stage(storage, "world_scan_begin");
         let slots = catalog
             .scan(storage)
             .map_err(|error| world_directory_error(error, Operation::Read))?;
+        log.startup_stage(storage, "world_scan_ready");
+        log.startup_stage(storage, "world_menu_begin");
         let selected = select_creative_world(
             storage,
             &mut renderer,
@@ -2206,6 +2218,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             slots,
             log,
         )?;
+        log.startup_stage(storage, "world_menu_returned");
         if selected.is_none() {
             return Ok(());
         }
@@ -2223,6 +2236,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             .ok_or_else(|| invalid_error(Operation::Open))?
             .world_paths(slot)
             .map_err(|error| world_directory_error(error, Operation::Open))?;
+        log.startup_stage(storage, "world_open_begin");
         let opened = paths
             .open_or_initialize_world(
                 storage,
@@ -2231,6 +2245,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 CompressionLimits::DEFAULT,
             )
             .map_err(|error| world_directory_error(error, Operation::Open))?;
+        log.startup_stage(storage, "world_metadata_opened");
         paths
             .write_session_lock(storage, now_millis)
             .map_err(|error| world_directory_error(error, Operation::Write))?;
@@ -2242,6 +2257,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 CompressionLimits::DEFAULT,
             )
             .map_err(|error| world_directory_error(error, Operation::Read))?;
+        log.startup_stage(storage, "world_player_loaded");
         log.line(
             storage,
             format_args!(
@@ -2264,6 +2280,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         .as_ref()
         .map_or(RUNTIME_WORLD_SEED, |session| session.seed);
     let (mut world, spawn) = if cfg!(feature = "generated-world") {
+        log.startup_stage(storage, "world_build_begin");
         log.line(
             storage,
             format_args!("session,world_mode=generated,seed={generated_seed}"),
@@ -2289,8 +2306,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         let now_millis = wall_clock_unix_millis()?;
         save_generated_world_metadata(storage, session, spawn, now_millis)?;
     }
-    log.line(storage, "startup,stage=world_ready");
-    log.flush(storage);
+    log.startup_stage(storage, "world_ready");
+    log.startup_stage(storage, "texture_upload_begin");
     let mut texture_pixels = AlignedTexture([0; RENDERER_TEXTURE_BYTES]);
     read_original_atlas(storage, &mut texture_pixels.0)?;
     let texture = renderer.upload_texture(TextureData::new(
@@ -2344,7 +2361,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         RenderPass::Translucent,
     )?)?;
     drop(inventory_dim_vertices);
+    log.startup_stage(storage, "texture_upload_ready");
+    log.startup_stage(storage, "world_mesh_upload_begin");
     world.upload_meshes(&mut renderer, texture)?;
+    log.startup_stage(storage, "world_mesh_upload_ready");
     let selection_vertices = selection_mesh_vertices()?;
     let selection_mesh = renderer.upload_mesh(MeshData::new(
         &selection_vertices,
@@ -2486,6 +2506,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         None,
         RenderPass::Translucent,
     )?)?);
+    log.startup_stage(storage, "gameplay_ui_ready");
     let mut inventory_open = cfg!(feature = "inventory-preview");
     let mut inventory_widgets_dirty = false;
     let mut inventory_repeat_at = 0_u64;
@@ -2513,6 +2534,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut last_frame_started = simulation_started;
     let mut previous_held = menu_held;
 
+    log.startup_stage(storage, "interactive_ready");
     psp::dprintln!(
         "RUSTCRAFT_INTERACTIVE_READY chunks={} sections={} vertices={} log={}",
         world.chunks.resident_chunk_count(),
@@ -4638,6 +4660,13 @@ impl SessionLog {
             Err(error) => log.last_error = Some(error),
         }
         log
+    }
+
+    fn startup_stage(&mut self, storage: &mut PspStorage, stage: &str) {
+        self.line(storage, format_args!("startup,stage={stage}"));
+        if !self.flush(storage) {
+            psp::dprintln!("RUSTCRAFT_BOOT_LOG_FLUSH_FAILED stage={stage}");
+        }
     }
 
     fn line(&mut self, storage: &mut PspStorage, arguments: impl IntoLogArguments) {

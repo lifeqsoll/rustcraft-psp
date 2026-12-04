@@ -75,7 +75,11 @@ fn psp_main() {
 
     #[cfg(all(feature = "interactive", not(feature = "render-diagnostic")))]
     {
-        psp::dprintln!("RustCraft PSP interactive hardware test start");
+        if cfg!(feature = "generated-world") {
+            psp::dprintln!("RustCraft PSP Creative Sandbox start");
+        } else {
+            psp::dprintln!("RustCraft PSP interactive hardware test start");
+        }
         if let Err(error) = interactive::run() {
             psp::dprintln!(
                 "RUSTCRAFT_INTERACTIVE_ERROR operation={:?} kind={:?} code={:#x}",
