@@ -19,6 +19,7 @@ mod compression;
 mod height_map;
 mod legacy_152_light_properties;
 mod region;
+mod sky_light;
 mod transaction;
 
 pub use block_light::{LegacyBlockLightError, rebuild_legacy_block_light};
@@ -49,6 +50,7 @@ pub use region::{
     RegionChunk, RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits,
     RegionWritePlan, prepare_chunk_write,
 };
+pub use sky_light::{LegacySkylightError, rebuild_legacy_skylight};
 pub use transaction::{
     TransactionError, commit_region_write, read_region_snapshot_recovering, recover_region_write,
 };
