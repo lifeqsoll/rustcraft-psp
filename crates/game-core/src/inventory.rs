@@ -30,6 +30,14 @@ pub struct ItemStack {
 }
 
 impl ItemStack {
+    /// Construct a stack that fits the current Creative hotbar's block limit.
+    pub const fn new(block_state: BlockState, count: u8) -> Result<Self, HotbarError> {
+        if count == 0 || count > DEFAULT_CREATIVE_STACK_COUNT {
+            return Err(HotbarError::InvalidStackCount);
+        }
+        Ok(Self { block_state, count })
+    }
+
     pub const fn block_state(self) -> BlockState {
         self.block_state
     }
@@ -49,6 +57,7 @@ impl ItemStack {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HotbarError {
     InvalidSlot,
+    InvalidStackCount,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +72,20 @@ impl CreativeHotbar {
             slots: [None; HOTBAR_SLOT_COUNT],
             selected_slot: 0,
         }
+    }
+
+    /// Restore the nine persisted stack slots and selected hotbar index.
+    pub const fn from_slots(
+        slots: [Option<ItemStack>; HOTBAR_SLOT_COUNT],
+        selected_slot: u8,
+    ) -> Result<Self, HotbarError> {
+        if selected_slot as usize >= HOTBAR_SLOT_COUNT {
+            return Err(HotbarError::InvalidSlot);
+        }
+        Ok(Self {
+            slots,
+            selected_slot,
+        })
     }
 
     pub const fn selected_slot(self) -> u8 {

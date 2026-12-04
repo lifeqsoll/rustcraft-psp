@@ -10,7 +10,7 @@ use rustcraft_core::{
         PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH, break_chunk_block,
         place_chunk_block, player_interaction_tick,
     },
-    blocks::BlockState,
+    blocks::{BlockState, LegacyBlockId},
     chunk_mesh::{ChunkMesh, ChunkMeshError},
     chunks::{
         BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
@@ -19,7 +19,7 @@ use rustcraft_core::{
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     inventory::{
         CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
-        CreativeInventorySelection,
+        CreativeInventorySelection, HOTBAR_SLOT_COUNT, ItemStack,
     },
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
@@ -43,9 +43,10 @@ use rustcraft_platform_psp::{
     PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
 };
 use rustcraft_save_anvil::{
-    ChunkImportError, CompressionLimits, LegacyGeneratedChunkData, LegacyPlayerMotionState,
-    LegacyRegionPaths, LegacyWorldData, LegacyWorldPaths, NbtLimits, NbtString, RegionFile,
-    RegionLimits, RegionWriteLimits, WorldDirectoryError, build_legacy_generated_chunk_nbt,
+    ChunkImportError, CompressionLimits, LegacyGeneratedChunkData, LegacyPlayerInventory,
+    LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths,
+    LegacyWorldData, LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits,
+    RegionWriteLimits, WorldDirectoryError, build_legacy_generated_chunk_nbt,
     export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
     read_region_snapshot_recovering,
 };
@@ -106,7 +107,7 @@ struct GeneratedWorldSession {
     paths: LegacyWorldPaths,
     seed: i64,
     created: bool,
-    player: Option<LegacyPlayerMotionState>,
+    player: Option<LegacyPlayerSaveState>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1299,6 +1300,49 @@ fn legacy_player_motion_state(player: &PlayerController) -> LegacyPlayerMotionSt
     }
 }
 
+fn legacy_player_inventory(hotbar: &CreativeHotbar) -> LegacyPlayerInventory {
+    let mut slots = [None; HOTBAR_SLOT_COUNT];
+    for (slot, stack) in hotbar.slots().iter().enumerate() {
+        let Some(stack) = stack else {
+            continue;
+        };
+        let state = stack.block_state();
+        slots[slot] = Some(LegacyPlayerItemStack {
+            item_id: state.legacy_id().raw(),
+            count: stack.count(),
+            damage: u16::from(state.metadata()),
+        });
+    }
+    LegacyPlayerInventory {
+        slots,
+        selected_slot: hotbar.selected_slot(),
+    }
+}
+
+fn restore_creative_hotbar(inventory: LegacyPlayerInventory) -> PlatformResult<CreativeHotbar> {
+    let mut slots = [None; HOTBAR_SLOT_COUNT];
+    for (slot, saved_stack) in inventory.slots.into_iter().enumerate() {
+        let Some(saved_stack) = saved_stack else {
+            continue;
+        };
+        let legacy_id =
+            LegacyBlockId::new(saved_stack.item_id).map_err(|_| invalid_error(Operation::Read))?;
+        let metadata =
+            u8::try_from(saved_stack.damage).map_err(|_| invalid_error(Operation::Read))?;
+        let state =
+            BlockState::new(legacy_id, metadata).map_err(|_| invalid_error(Operation::Read))?;
+        if !CREATIVE_CATALOG.contains(&state) {
+            return Err(invalid_error(Operation::Read));
+        }
+        slots[slot] = Some(
+            ItemStack::new(state, saved_stack.count)
+                .map_err(|_| invalid_error(Operation::Read))?,
+        );
+    }
+    CreativeHotbar::from_slots(slots, inventory.selected_slot)
+        .map_err(|_| invalid_error(Operation::Read))
+}
+
 fn save_generated_world_metadata(
     storage: &mut PspStorage,
     session: &GeneratedWorldSession,
@@ -1574,7 +1618,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             .write_session_lock(storage, now_millis)
             .map_err(|error| world_directory_error(error, Operation::Write))?;
         let player = paths
-            .load_player_motion_state(
+            .load_player_state(
                 storage,
                 RUNTIME_PLAYER_NAME,
                 NbtLimits::DEFAULT,
@@ -1665,13 +1709,21 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         .and_then(|session| session.player)
     {
         let mut restored = PlayerController::new_with_state(
-            DVec3::new(saved.position[0], saved.position[1], saved.position[2]),
-            DVec3::new(saved.motion[0], saved.motion[1], saved.motion[2]),
-            saved.on_ground,
+            DVec3::new(
+                saved.motion.position[0],
+                saved.motion.position[1],
+                saved.motion.position[2],
+            ),
+            DVec3::new(
+                saved.motion.motion[0],
+                saved.motion.motion[1],
+                saved.motion.motion[2],
+            ),
+            saved.motion.on_ground,
         )
         .map_err(player_error)?;
         restored
-            .set_view_angles_degrees(saved.rotation[0], saved.rotation[1])
+            .set_view_angles_degrees(saved.motion.rotation[0], saved.motion.rotation[1])
             .map_err(player_error)?;
         restored
     } else {
@@ -1685,7 +1737,15 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut show_diagnostics = true;
     let mut quick_actions_open = false;
     let mut pause_open = false;
-    let mut hotbar = CreativeHotbar::default();
+    let mut hotbar = if let Some(inventory) = generated_session
+        .as_ref()
+        .and_then(|session| session.player)
+        .and_then(|saved| saved.inventory)
+    {
+        restore_creative_hotbar(inventory)?
+    } else {
+        CreativeHotbar::default()
+    };
     let mut creative_inventory = CreativeInventory::default();
     let mut inventory_open = false;
     let mut inventory_repeat_at = 0_u64;
@@ -2318,10 +2378,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         let now_millis = wall_clock_unix_millis()?;
         session
             .paths
-            .save_player_motion_state(
+            .save_player_state(
                 storage,
                 RUNTIME_PLAYER_NAME,
-                legacy_player_motion_state(&player),
+                LegacyPlayerSaveState {
+                    motion: legacy_player_motion_state(&player),
+                    inventory: Some(legacy_player_inventory(&hotbar)),
+                },
                 NbtLimits::DEFAULT,
                 CompressionLimits::DEFAULT,
             )

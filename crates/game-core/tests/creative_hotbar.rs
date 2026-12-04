@@ -2,6 +2,7 @@ use rustcraft_core::{
     blocks::BlockState,
     inventory::{
         CreativeHotbar, CreativeInventory, CreativeInventoryAction, CreativeInventorySelection,
+        ItemStack,
     },
 };
 
@@ -55,6 +56,33 @@ fn creative_hotbar_retains_stack_count_when_the_selected_state_is_used() {
     assert_eq!(selected.block_state(), BlockState::from_raw(1));
     assert_eq!(selected.count(), 64);
     assert_eq!(hotbar.selected_stack().unwrap().count(), 64);
+}
+
+#[test]
+fn creative_hotbar_restores_saved_stack_slots_and_selection() {
+    let stacks = [
+        Some(ItemStack::new(BlockState::from_raw(1), 12).unwrap()),
+        None,
+        Some(ItemStack::new(BlockState::from_raw(12), 3).unwrap()),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(ItemStack::new(BlockState::from_raw(16), 1).unwrap()),
+    ];
+    let hotbar = CreativeHotbar::from_slots(stacks, 8).unwrap();
+
+    assert_eq!(hotbar.slots(), &stacks);
+    assert_eq!(hotbar.selected_slot(), 8);
+    assert_eq!(
+        hotbar.selected_stack().unwrap().block_state(),
+        BlockState::from_raw(16)
+    );
+    assert_eq!(hotbar.selected_stack().unwrap().count(), 1);
+    assert!(CreativeHotbar::from_slots(stacks, 9).is_err());
+    assert!(ItemStack::new(BlockState::from_raw(1), 0).is_err());
+    assert!(ItemStack::new(BlockState::from_raw(1), 65).is_err());
 }
 
 #[test]

@@ -11,11 +11,12 @@ use rustcraft_platform_api::{
 
 use crate::{
     CompactionError, CompressionError, CompressionKind, CompressionLimits, LegacyPlayerMotionError,
-    LegacyPlayerMotionState, LegacyWorldData, NamedTag, NbtError, NbtLimits, RegionError,
-    RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits, Tag, TransactionError,
-    WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
-    build_legacy_player_state_dat, commit_region_write, compact_region, decode, decompress,
-    legacy_session_lock_bytes, parse_legacy_player_motion_state, prepare_chunk_write,
+    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldData, NamedTag, NbtError, NbtLimits,
+    RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits, Tag,
+    TransactionError, WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
+    build_legacy_player_save_dat, build_legacy_player_state_dat, commit_region_write,
+    compact_region, decode, decompress, legacy_session_lock_bytes,
+    parse_legacy_player_motion_state, parse_legacy_player_save_state, prepare_chunk_write,
     read_region_snapshot_recovering, recover_region_compaction,
 };
 
@@ -554,6 +555,43 @@ impl LegacyWorldPaths {
         parse_legacy_player_motion_state(&document)
             .map(Some)
             .map_err(WorldDirectoryError::PlayerMotion)
+    }
+
+    /// Load the modeled movement and hotbar fields from `players/<name>.dat`,
+    /// recovering from its `_old` backup. Returns `None` when both files are
+    /// absent.
+    pub fn load_player_state<S: Storage>(
+        &self,
+        storage: &mut S,
+        player_name: &str,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<Option<LegacyPlayerSaveState>, WorldDirectoryError> {
+        let (primary, _, backup) = self.player_paths(player_name)?;
+        if !path_exists(storage, &primary)? && !path_exists(storage, &backup)? {
+            return Ok(None);
+        }
+        let document =
+            self.load_player_data(storage, player_name, nbt_limits, compression_limits)?;
+        parse_legacy_player_save_state(&document)
+            .map(Some)
+            .map_err(WorldDirectoryError::PlayerMotion)
+    }
+
+    /// Stage a bounded `players/<name>.dat` containing the movement and
+    /// hotbar fields modeled by the generated Creative profile.
+    pub fn save_player_state<S: Storage>(
+        &self,
+        storage: &mut S,
+        player_name: &str,
+        state: LegacyPlayerSaveState,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<(), WorldDirectoryError> {
+        let (path, temp, backup) = self.player_paths(player_name)?;
+        let bytes = build_legacy_player_save_dat(state, nbt_limits, compression_limits)
+            .map_err(WorldDirectoryError::PlayerMotion)?;
+        replace_with_backup(storage, &temp, &path, &backup, &bytes)
     }
 
     /// Stage a bounded `players/<name>.dat` record containing the movement and

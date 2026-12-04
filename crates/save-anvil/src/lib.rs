@@ -54,8 +54,10 @@ pub use legacy_152_light_properties::{
     LEGACY_152_BLOCK_ID_COUNT, Legacy152BlockLightProperties, legacy_152_block_light_properties,
 };
 pub use player_state::{
-    LegacyPlayerMotionError, LegacyPlayerMotionState, build_legacy_player_state_dat,
-    parse_legacy_player_motion_state,
+    LegacyPlayerInventory, LegacyPlayerItemStack, LegacyPlayerMotionError, LegacyPlayerMotionState,
+    LegacyPlayerSaveState, build_legacy_player_save_dat, build_legacy_player_state_dat,
+    parse_legacy_player_inventory, parse_legacy_player_motion_state,
+    parse_legacy_player_save_state,
 };
 pub use region::{
     REGION_HEADER_BYTES, REGION_SECTOR_BYTES, RegionChunk, RegionError, RegionFile, RegionLimits,
