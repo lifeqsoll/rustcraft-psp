@@ -77,6 +77,156 @@ const RUNTIME_PLAYER_NAME: &str = "RustCraft";
 
 type HardwareRenderer = PspRenderer<RENDERER_MESHES, RENDERER_VERTICES, 1, RENDERER_TEXTURE_BYTES>;
 
+/// Temporary renderer-only scene used to inspect PSP matrices, culling, depth,
+/// viewport orientation, and chunk-relative translations in PPSSPP.
+pub fn run_render_diagnostic() -> PlatformResult<()> {
+    let mut renderer = Box::try_new(HardwareRenderer::new()?).map_err(|_| allocation_error())?;
+    let mut plane_meshes = Vec::new();
+    plane_meshes
+        .try_reserve_exact(9)
+        .map_err(|_| allocation_error())?;
+
+    for chunk_z in 0..3 {
+        for chunk_x in 0..3 {
+            let color = if (chunk_x + chunk_z) % 2 == 0 {
+                rgba(84, 143, 58, 255)
+            } else {
+                rgba(69, 124, 49, 255)
+            };
+            let vertices = diagnostic_chunk_plane(color);
+            let mesh = renderer.upload_mesh(MeshData::new(
+                &vertices,
+                None,
+                RenderPass::Opaque,
+            )?)?;
+            let transform = Matrix4::translation(
+                (chunk_x * 16) as f32,
+                0.0,
+                (chunk_z * 16) as f32,
+            )?;
+            plane_meshes.push((mesh, transform));
+        }
+    }
+
+    let mut axis_vertices = Vec::new();
+    axis_vertices
+        .try_reserve_exact(3 * 36)
+        .map_err(|_| allocation_error())?;
+    append_diagnostic_cuboid(
+        &mut axis_vertices,
+        [24.0, 0.05, 24.0],
+        [42.0, 0.22, 24.45],
+        rgba(231, 65, 58, 255),
+    );
+    append_diagnostic_cuboid(
+        &mut axis_vertices,
+        [23.78, 0.05, 24.0],
+        [24.22, 0.22, 45.0],
+        rgba(61, 129, 240, 255),
+    );
+    append_diagnostic_cuboid(
+        &mut axis_vertices,
+        [23.78, 0.05, 23.78],
+        [24.22, 10.0, 24.22],
+        rgba(66, 216, 111, 255),
+    );
+    let axes = renderer.upload_mesh(MeshData::new(
+        &axis_vertices,
+        None,
+        RenderPass::Opaque,
+    )?)?;
+
+    let mut cube_vertices = Vec::new();
+    cube_vertices
+        .try_reserve_exact(3 * 36)
+        .map_err(|_| allocation_error())?;
+    append_diagnostic_cuboid(
+        &mut cube_vertices,
+        [17.0, 0.0, 34.0],
+        [21.0, 5.0, 38.0],
+        rgba(220, 175, 70, 255),
+    );
+    append_diagnostic_cuboid(
+        &mut cube_vertices,
+        [27.0, 0.0, 35.0],
+        [31.0, 8.0, 39.0],
+        rgba(178, 96, 65, 255),
+    );
+    append_diagnostic_cuboid(
+        &mut cube_vertices,
+        [21.0, 0.0, 42.0],
+        [26.0, 3.0, 47.0],
+        rgba(112, 145, 197, 255),
+    );
+    let cubes = renderer.upload_mesh(MeshData::new(
+        &cube_vertices,
+        None,
+        RenderPass::Opaque,
+    )?)?;
+
+    let camera = Camera::new(
+        62.0,
+        480.0 / 272.0,
+        0.1,
+        128.0,
+        [24.0, 16.0, 24.0],
+        [24.0, 0.0, 41.0],
+        [0.0, 1.0, 0.0],
+    )?;
+    let mut clock = PspClock;
+    let started = clock.now_micros()?;
+    psp::dprintln!("RUSTCRAFT_RENDER_DIAGNOSTIC_READY plane_chunks=9 cubes=3 axes=x_red_y_green_z_blue");
+    loop {
+        renderer.begin_frame(&camera, rgba(119, 171, 221, 255))?;
+        for (mesh, transform) in &plane_meshes {
+            renderer.draw_mesh(*mesh, transform)?;
+        }
+        renderer.draw_mesh(axes, &Matrix4::identity())?;
+        renderer.draw_mesh(cubes, &Matrix4::identity())?;
+        renderer.submit_frame()?;
+        if clock.now_micros()?.saturating_sub(started) >= 8_000_000 {
+            break;
+        }
+    }
+    psp::dprintln!("RUSTCRAFT_RENDER_DIAGNOSTIC_DONE");
+    Ok(())
+}
+
+fn diagnostic_chunk_plane(color: u32) -> [RenderVertex; 6] {
+    let vertex = |position| RenderVertex::new([0.0, 0.0], color, position);
+    [
+        vertex([0.0, 0.0, 0.0]),
+        vertex([0.0, 0.0, 16.0]),
+        vertex([16.0, 0.0, 16.0]),
+        vertex([0.0, 0.0, 0.0]),
+        vertex([16.0, 0.0, 16.0]),
+        vertex([16.0, 0.0, 0.0]),
+    ]
+}
+
+fn append_diagnostic_cuboid(
+    vertices: &mut Vec<RenderVertex>,
+    min: [f32; 3],
+    max: [f32; 3],
+    color: u32,
+) {
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+    let faces = [
+        [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+        [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+        [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
+        [[x0, y0, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1]],
+        [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+        [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+    ];
+    for [a, b, c, d] in faces {
+        for position in [a, b, c, a, c, d] {
+            vertices.push(RenderVertex::new([0.0, 0.0], color, position));
+        }
+    }
+}
+
 struct WorldMesh {
     handle: rustcraft_platform_api::MeshHandle,
     chunk: ChunkHandle,
@@ -1262,7 +1412,7 @@ fn generated_world_data(
 }
 
 fn legacy_player_motion_state(player: &PlayerController) -> LegacyPlayerMotionState {
-    let position = player.position();
+    let position = player.feet_position();
     let motion = player.velocity();
     LegacyPlayerMotionState {
         position: [position.x, position.y, position.z],
@@ -2046,7 +2196,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         .as_ref()
         .and_then(|session| session.player)
     {
-        let mut restored = PlayerController::new_with_state(
+        let mut restored = PlayerController::new_from_feet_with_state(
             DVec3::new(
                 saved.motion.position[0],
                 saved.motion.position[1],
@@ -2065,7 +2215,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             .map_err(player_error)?;
         restored
     } else {
-        PlayerController::new_with_vertical_state(spawn, 0.0, true).map_err(player_error)?
+        PlayerController::new_from_feet_with_vertical_state(spawn, 0.0, true)
+            .map_err(player_error)?
     };
     if cfg!(feature = "generated-world") {
         player.set_flight_allowed(true);

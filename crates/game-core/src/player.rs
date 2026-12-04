@@ -19,7 +19,7 @@ const FULL_TURN_UNITS: i64 = 360 * 256;
 const RADIANS_PER_ANGLE_UNIT: f64 = core::f64::consts::PI / (180.0 * ANGLE_UNITS_PER_DEGREE as f64);
 const PLAYER_WIDTH: f64 = 0.6000000238418579;
 const PLAYER_HEIGHT: f64 = 1.7999999523162842;
-const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
+pub const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
 const PLAYER_STEP_HEIGHT: f64 = 0.5_f32 as f64;
 const WALK_SPEED: f32 = 0.1;
 const AIR_SPEED: f32 = 0.02;
@@ -217,6 +217,31 @@ impl PlayerController {
         })
     }
 
+    /// Creates a controller from Minecraft-style feet coordinates.
+    ///
+    /// The controller's current internal position is the camera eye point;
+    /// Anvil player `Pos` and safe world spawns are feet coordinates. Keep the
+    /// conversion at that boundary so rendering, raycasts, and collision bounds
+    /// use one consistent eye-relative position.
+    pub fn new_from_feet_with_vertical_state(
+        feet_position: DVec3,
+        vertical_velocity: f64,
+        on_ground: bool,
+    ) -> Result<Self, PlayerError> {
+        let eye_position = eye_position_from_feet(feet_position)?;
+        Self::new_with_vertical_state(eye_position, vertical_velocity, on_ground)
+    }
+
+    /// Creates a controller from Minecraft-style feet coordinates and velocity.
+    pub fn new_from_feet_with_state(
+        feet_position: DVec3,
+        velocity: DVec3,
+        on_ground: bool,
+    ) -> Result<Self, PlayerError> {
+        let eye_position = eye_position_from_feet(feet_position)?;
+        Self::new_with_state(eye_position, velocity, on_ground)
+    }
+
     /// Applies one fixed diagnostic step without a world collision query.
     pub fn tick(&mut self, input: PlayerInput) -> Result<(), PlayerError> {
         self.tick_with_collisions(input, &[]).map(|_| ())
@@ -359,6 +384,15 @@ impl PlayerController {
 
     pub const fn position(&self) -> DVec3 {
         self.position
+    }
+
+    /// Returns the player feet position used by Java Anvil player records.
+    pub fn feet_position(&self) -> DVec3 {
+        DVec3::new(
+            self.position.x,
+            self.position.y - PLAYER_EYE_HEIGHT,
+            self.position.z,
+        )
     }
 
     /// Current modeled velocity; horizontal parity is scoped to normal flat walking.
@@ -668,6 +702,17 @@ fn horizontal_displacement(input: PlayerInput, yaw_units: i32) -> DVec3 {
 
 fn finite_vec(position: DVec3) -> bool {
     position.x.is_finite() && position.y.is_finite() && position.z.is_finite()
+}
+
+fn eye_position_from_feet(feet: DVec3) -> Result<DVec3, PlayerError> {
+    if !finite_vec(feet) {
+        return Err(PlayerError::NonFinitePosition);
+    }
+    let eye = DVec3::new(feet.x, feet.y + PLAYER_EYE_HEIGHT, feet.z);
+    if !finite_vec(eye) {
+        return Err(PlayerError::PositionOverflow);
+    }
+    Ok(eye)
 }
 
 fn player_bounds(position: DVec3) -> Result<Aabb, PlayerError> {

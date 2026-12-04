@@ -60,7 +60,20 @@ const AUDIO_TEST_FRAMES: usize = 2048;
 const AUDIO_TEST_BLOCKS: usize = 11;
 
 fn psp_main() {
-    #[cfg(feature = "interactive")]
+    #[cfg(all(feature = "interactive", feature = "render-diagnostic"))]
+    {
+        psp::dprintln!("RustCraft PSP renderer diagnostic start");
+        if let Err(error) = interactive::run_render_diagnostic() {
+            psp::dprintln!(
+                "RUSTCRAFT_RENDER_DIAGNOSTIC_ERROR operation={:?} kind={:?} code={:#x}",
+                error.operation,
+                error.kind,
+                error.code as u32
+            );
+        }
+    }
+
+    #[cfg(all(feature = "interactive", not(feature = "render-diagnostic")))]
     {
         psp::dprintln!("RustCraft PSP interactive hardware test start");
         if let Err(error) = interactive::run() {
