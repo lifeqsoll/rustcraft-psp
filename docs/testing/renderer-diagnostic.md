@@ -15,6 +15,6 @@ CARGO_TARGET_DIR="../../.agent-private/build/render-diagnostic" \
 
 The EBOOT appears under
 `.agent-private/build/render-diagnostic/mipsel-sony-psp/release/EBOOT.PBP`.
-Keep it separate from `dist/RustCraft-PSP-Creative-Flight-Test/`; that folder
+Keep it separate from `dist/RustCraft-PSP-Creative-Sandbox/`; that folder
 must contain the normal generated-world game build. The December 4, 2026
 PPSSPP capture and validation record are kept in `.agent-private/runs/`.

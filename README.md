@@ -67,7 +67,7 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 | Generated-world rendering | Seed-3 view visually checked in PPSSPP |
 | Creative flight and hotbar | Partial playable slice |
 | Block placement and mining | Partial playable slice |
-| Creative item drops and pickup | Source implementation; EBOOT verification pending |
+| Creative item drops and pickup | Packaged; PPSSPP gameplay check pending |
 | NBT and Anvil support | Implemented foundations |
 | Lighting algorithms | Partial |
 | Complete world persistence | In progress |
@@ -195,7 +195,7 @@ Current experimental controller layout:
 | L + R + TRIANGLE | Drop one item from the selected slot |
 | L + R + SQUARE | Drop the selected stack |
 
-The drop actions are implemented in the current source profile; their final packaged EBOOT and in-game behavior still require verification.
+The drop actions are included in the clean packaged EBOOT; their in-game behavior still requires PPSSPP and PSP-3000 verification.
 
 ## Building
 
