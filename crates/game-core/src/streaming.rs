@@ -40,6 +40,29 @@ impl ChunkWindow {
         self.radius
     }
 
+    /// Returns whether a signed chunk coordinate is inside a centered window.
+    pub fn contains(self, center: ChunkPos, position: ChunkPos) -> bool {
+        within(center, self.radius, position)
+    }
+
+    /// Advances at most one chunk along one axis toward a requested center.
+    ///
+    /// Stepping one axis at a time bounds a radius-one shift to three staged
+    /// chunks, even when the player crosses a corner diagonally.
+    pub const fn next_center(current: ChunkPos, requested: ChunkPos) -> ChunkPos {
+        if current.x < requested.x {
+            ChunkPos::new(current.x + 1, current.z)
+        } else if current.x > requested.x {
+            ChunkPos::new(current.x - 1, current.z)
+        } else if current.z < requested.z {
+            ChunkPos::new(current.x, current.z + 1)
+        } else if current.z > requested.z {
+            ChunkPos::new(current.x, current.z - 1)
+        } else {
+            current
+        }
+    }
+
     /// Fills `loads` and `evictions` in deterministic Z-major order.
     /// On any error, neither output slice is changed.
     pub fn plan(

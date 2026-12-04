@@ -76,6 +76,28 @@ fn one_chunk_step_reuses_six_and_loads_and_evicts_three() {
 }
 
 #[test]
+fn diagonal_player_travel_stages_one_chunk_edge_at_a_time() {
+    let active = ChunkPos::new(-24, -21);
+    let requested = ChunkPos::new(-23, -20);
+
+    let first = ChunkWindow::next_center(active, requested);
+    assert_eq!(first, ChunkPos::new(-23, -21));
+    assert_eq!(ChunkWindow::next_center(first, requested), requested);
+    assert_eq!(ChunkWindow::next_center(requested, requested), requested);
+}
+
+#[test]
+fn window_membership_uses_signed_chunk_coordinates() {
+    let window = ChunkWindow::new(1).unwrap();
+    let center = ChunkPos::new(-24, -21);
+
+    assert!(window.contains(center, ChunkPos::new(-25, -20)));
+    assert!(window.contains(center, ChunkPos::new(-23, -22)));
+    assert!(!window.contains(center, ChunkPos::new(-22, -21)));
+    assert!(!window.contains(center, ChunkPos::new(-24, -23)));
+}
+
+#[test]
 fn player_block_coordinates_use_euclidean_chunk_boundaries() {
     assert_eq!(
         BlockPos::new(-369, 0, -337).chunk(),

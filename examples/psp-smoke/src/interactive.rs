@@ -1,7 +1,7 @@
 //! Interactive, synthetic PSP hardware-test world. This deliberately reuses the
 //! shared ChunkStore, chunk mesh, player, collision, and interaction systems.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{fmt, fmt::Write, mem::size_of};
 
 use rustcraft_core::{
@@ -20,10 +20,9 @@ use rustcraft_core::{
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
-    texture_atlas::{
-        TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH,
-    },
-    world::{BlockPos, ChunkPos},
+    streaming::ChunkWindow,
+    texture_atlas::{TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH},
+    world::{BlockPos, ChunkPos, RegionPos},
 };
 use rustcraft_platform_api::{
     Buttons, Camera, Clock, Diagnostics, FrameMetrics, HeapAccounting, InputState, InputTracker,
@@ -36,9 +35,11 @@ use rustcraft_platform_api::{
 use rustcraft_platform_psp::{
     PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
 };
-use rustcraft_save_anvil::{RegionLimits, import_region_chunk};
+use rustcraft_save_anvil::{ChunkImportError, RegionLimits, import_region_chunk};
 
-const CHUNK_COUNT: usize = 9;
+const CHUNK_WINDOW_RADIUS: u8 = 1;
+const CHUNK_WINDOW_CHUNKS: usize = 9;
+const RESIDENT_CHUNKS: usize = 12;
 const SAVED_WORLD_MESHES: usize = 48;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 2;
@@ -50,7 +51,7 @@ const LOG_INTERVAL_MICROS: u64 = 5_000_000;
 const LOG_MAX_BYTES: u64 = 256 * 1024;
 const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
 const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
-const SAVED_REGION_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/r.-1.-1.mca";
+const REGION_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/";
 const TEXTURE_ATLAS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba";
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
@@ -70,45 +71,105 @@ struct InteractiveWorld {
     chunks: ChunkStore,
     chunk_handles: Vec<ChunkHandle>,
     meshes: Vec<WorldMesh>,
+    window: ChunkWindow,
+    window_center: ChunkPos,
+    transition_center: Option<ChunkPos>,
+    region_cache: Option<CachedRegion>,
+    blocked_position: Option<ChunkPos>,
+}
+
+struct CachedRegion {
+    position: RegionPos,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StreamFailure {
+    RegionFile(PlatformError),
+    Import(ChunkImportError),
+    ProtectedChunk(ChunkError),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StreamEvent {
+    Loaded(ChunkPos),
+    Committed(ChunkPos),
+    Failed(ChunkPos, StreamFailure),
+}
+
+struct StreamProgress {
+    transitioning: bool,
+    event: Option<StreamEvent>,
 }
 
 impl InteractiveWorld {
-    fn build_saved(storage: &mut PspStorage) -> PlatformResult<(Self, DVec3)> {
-        let region_bytes = read_saved_region(storage)?;
-        let positions = [
-            ChunkPos::new(-25, -22),
-            ChunkPos::new(-24, -22),
-            ChunkPos::new(-23, -22),
-            ChunkPos::new(-25, -21),
-            ChunkPos::new(-24, -21),
-            ChunkPos::new(-23, -21),
-            ChunkPos::new(-25, -20),
-            ChunkPos::new(-24, -20),
-            ChunkPos::new(-23, -20),
-        ];
+    fn build_saved(
+        storage: &mut PspStorage,
+        heap: &mut HeapAccounting,
+        log: &mut SessionLog,
+    ) -> PlatformResult<(Self, DVec3)> {
+        let center = ChunkPos::new(-24, -21);
+        let window =
+            ChunkWindow::new(CHUNK_WINDOW_RADIUS).map_err(|_| invalid_error(Operation::Memory))?;
+        let region_position = center.region_and_local().0;
+        let region_bytes = read_region_file(storage, region_position, heap)?;
+        log.line(
+            storage,
+            format_args!(
+                "startup,stage=region_loaded,x={},z={},bytes={}",
+                region_position.x,
+                region_position.z,
+                region_bytes.len()
+            ),
+        );
+        log.flush(storage);
         let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
-            CHUNK_COUNT,
-            CHUNK_COUNT * 16,
-            CHUNK_COUNT * 16 * 8192,
-            CHUNK_COUNT,
+            RESIDENT_CHUNKS,
+            RESIDENT_CHUNKS * 16,
+            RESIDENT_CHUNKS * 16 * 8192,
+            RESIDENT_CHUNKS,
         ))
         .map_err(chunk_error)?;
         let mut chunk_handles = Vec::new();
         chunk_handles
-            .try_reserve_exact(CHUNK_COUNT)
+            .try_reserve_exact(RESIDENT_CHUNKS)
             .map_err(|_| allocation_error())?;
-        for position in positions {
-            let report = import_region_chunk(&region_bytes, position, &mut chunks)
-                .map_err(|_| invalid_error(Operation::Read))?;
-            chunks
-                .advance_lifecycle(report.handle, ChunkLifecycle::MeshPending)
-                .map_err(chunk_error)?;
-            chunks
-                .advance_lifecycle(report.handle, ChunkLifecycle::Ready)
-                .map_err(chunk_error)?;
-            chunk_handles.push(report.handle);
+        log.line(storage, "startup,stage=chunk_store_ready");
+        log.flush(storage);
+        for z_offset in -1..=1 {
+            for x_offset in -1..=1 {
+                let position = ChunkPos::new(center.x + x_offset, center.z + z_offset);
+                log.line(
+                    storage,
+                    format_args!(
+                        "startup,stage=chunk_import_begin,x={},z={}",
+                        position.x, position.z
+                    ),
+                );
+                log.flush(storage);
+                let report = import_region_chunk(&region_bytes, position, &mut chunks)
+                    .map_err(|_| invalid_error(Operation::Read))?;
+                chunks
+                    .advance_lifecycle(report.handle, ChunkLifecycle::MeshPending)
+                    .map_err(chunk_error)?;
+                chunks
+                    .advance_lifecycle(report.handle, ChunkLifecycle::Ready)
+                    .map_err(chunk_error)?;
+                chunk_handles.push(report.handle);
+                log.line(
+                    storage,
+                    format_args!(
+                        "startup,stage=chunk_ready,x={},z={},sections={}",
+                        position.x, position.z, report.section_count
+                    ),
+                );
+                log.flush(storage);
+            }
         }
+        let region_cache_bytes =
+            u64::try_from(region_bytes.len()).map_err(|_| invalid_error(Operation::Heap))?;
         drop(region_bytes);
+        heap.release(region_cache_bytes)?;
 
         let spawn = find_saved_world_spawn(&chunks)?;
         let mut meshes = Vec::new();
@@ -120,6 +181,11 @@ impl InteractiveWorld {
                 chunks,
                 chunk_handles,
                 meshes,
+                window,
+                window_center: center,
+                transition_center: None,
+                region_cache: None,
+                blocked_position: None,
             },
             spawn,
         ))
@@ -127,15 +193,15 @@ impl InteractiveWorld {
 
     fn build_synthetic() -> PlatformResult<Self> {
         let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
-            CHUNK_COUNT,
-            CHUNK_COUNT,
+            RESIDENT_CHUNKS,
+            RESIDENT_CHUNKS * 16,
             2 * 1024 * 1024,
-            CHUNK_COUNT,
+            RESIDENT_CHUNKS,
         ))
         .map_err(chunk_error)?;
         let mut chunk_handles = Vec::new();
         chunk_handles
-            .try_reserve_exact(CHUNK_COUNT)
+            .try_reserve_exact(RESIDENT_CHUNKS)
             .map_err(|_| allocation_error())?;
         for position in [
             ChunkPos::new(-1, -1),
@@ -215,7 +281,7 @@ impl InteractiveWorld {
         for &handle in &chunk_handles {
             chunks.enqueue_generation(handle).map_err(chunk_error)?;
         }
-        for _ in 0..CHUNK_COUNT {
+        for _ in 0..4 {
             let job = chunks
                 .take_generation_job()
                 .ok_or_else(|| invalid_error(Operation::Memory))?;
@@ -238,6 +304,12 @@ impl InteractiveWorld {
             chunks,
             chunk_handles,
             meshes: Vec::new(),
+            window: ChunkWindow::new(CHUNK_WINDOW_RADIUS)
+                .map_err(|_| invalid_error(Operation::Memory))?,
+            window_center: ChunkPos::new(0, 0),
+            transition_center: None,
+            region_cache: None,
+            blocked_position: None,
         })
     }
 
@@ -251,7 +323,20 @@ impl InteractiveWorld {
         }
         self.meshes.clear();
 
+        self.upload_window_meshes(renderer, texture, self.window_center)
+    }
+
+    fn upload_window_meshes(
+        &mut self,
+        renderer: &mut HardwareRenderer,
+        texture: rustcraft_platform_api::TextureHandle,
+        center: ChunkPos,
+    ) -> PlatformResult<()> {
         for &chunk in &self.chunk_handles {
+            let position = self.chunks.position(chunk).map_err(chunk_error)?;
+            if !self.window.contains(center, position) {
+                continue;
+            }
             for section_y in 0..16 {
                 if self
                     .chunks
@@ -301,13 +386,183 @@ impl InteractiveWorld {
         Ok(())
     }
 
+    fn advance_streaming(
+        &mut self,
+        storage: &mut PspStorage,
+        heap: &mut HeapAccounting,
+        renderer: &mut HardwareRenderer,
+        texture: rustcraft_platform_api::TextureHandle,
+        player_position: DVec3,
+    ) -> PlatformResult<StreamProgress> {
+        let player_chunk = player_chunk(player_position)?;
+        if self.transition_center.is_none()
+            && !self.window.contains(self.window_center, player_chunk)
+        {
+            self.transition_center =
+                Some(ChunkWindow::next_center(self.window_center, player_chunk));
+            self.blocked_position = None;
+        }
+        let Some(center) = self.transition_center else {
+            return Ok(StreamProgress {
+                transitioning: false,
+                event: None,
+            });
+        };
+        if self.blocked_position.is_some() {
+            return Ok(StreamProgress {
+                transitioning: true,
+                event: None,
+            });
+        }
+
+        let mut current = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
+        for (output, &handle) in current.iter_mut().zip(&self.chunk_handles) {
+            *output = self.chunks.position(handle).map_err(chunk_error)?;
+        }
+        let mut loads = [ChunkPos::new(0, 0); 3];
+        let mut evictions = [ChunkPos::new(0, 0); 3];
+        let delta = self
+            .window
+            .plan(
+                center,
+                &current[..self.chunk_handles.len()],
+                &mut loads,
+                &mut evictions,
+            )
+            .map_err(|_| invalid_error(Operation::Memory))?;
+
+        let mut outgoing_handles = [None; 3];
+        for (index, position) in evictions[..delta.evict_count].iter().enumerate() {
+            let Some(&handle) = self
+                .chunk_handles
+                .iter()
+                .find(|&&handle| self.chunks.position(handle).ok() == Some(*position))
+            else {
+                return Err(invalid_error(Operation::Memory));
+            };
+            let failure = if self.chunks.is_dirty(handle).map_err(chunk_error)? {
+                Some(ChunkError::DirtyChunk)
+            } else if self.chunks.pin_count(handle).map_err(chunk_error)? != 0 {
+                Some(ChunkError::ChunkPinned)
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                self.blocked_position = Some(*position);
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: Some(StreamEvent::Failed(
+                        *position,
+                        StreamFailure::ProtectedChunk(failure),
+                    )),
+                });
+            }
+            outgoing_handles[index] = Some(handle);
+        }
+
+        if delta.load_count != 0 {
+            let position = loads[0];
+            let region = position.region_and_local().0;
+            if let Err(error) = ensure_region_cached(storage, heap, &mut self.region_cache, region)
+            {
+                self.blocked_position = Some(position);
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: Some(StreamEvent::Failed(
+                        position,
+                        StreamFailure::RegionFile(error),
+                    )),
+                });
+            }
+            let region_bytes = self
+                .region_cache
+                .as_ref()
+                .ok_or_else(|| invalid_error(Operation::Read))?
+                .bytes
+                .as_slice();
+            match import_region_chunk(region_bytes, position, &mut self.chunks) {
+                Ok(report) => {
+                    self.chunks
+                        .advance_lifecycle(report.handle, ChunkLifecycle::MeshPending)
+                        .map_err(chunk_error)?;
+                    self.chunks
+                        .advance_lifecycle(report.handle, ChunkLifecycle::Ready)
+                        .map_err(chunk_error)?;
+                    self.chunk_handles.push(report.handle);
+                    return Ok(StreamProgress {
+                        transitioning: true,
+                        event: Some(StreamEvent::Loaded(position)),
+                    });
+                }
+                Err(error) => {
+                    if let Ok(handle) = self.chunks.request_chunk(position) {
+                        let _ = self.chunks.evict_clean(handle);
+                    }
+                    self.blocked_position = Some(position);
+                    return Ok(StreamProgress {
+                        transitioning: true,
+                        event: Some(StreamEvent::Failed(position, StreamFailure::Import(error))),
+                    });
+                }
+            }
+        }
+
+        preflight_window_meshes(self, center)?;
+        self.clear_meshes(renderer)?;
+        for handle in outgoing_handles[..delta.evict_count]
+            .iter()
+            .flatten()
+            .copied()
+        {
+            self.chunks.evict_clean(handle).map_err(chunk_error)?;
+        }
+        let evictions = &evictions[..delta.evict_count];
+        self.chunk_handles.retain(|&handle| {
+            self.chunks
+                .position(handle)
+                .is_ok_and(|position| !evictions.contains(&position))
+        });
+        if let Err(error) = self.upload_window_meshes(renderer, texture, center) {
+            self.clear_meshes(renderer)?;
+            return Err(error);
+        }
+        self.window_center = center;
+        self.transition_center = None;
+        self.blocked_position = None;
+        Ok(StreamProgress {
+            transitioning: false,
+            event: Some(StreamEvent::Committed(center)),
+        })
+    }
+
+    fn clear_meshes(&mut self, renderer: &mut HardwareRenderer) -> PlatformResult<()> {
+        for mesh in &self.meshes {
+            renderer.release_mesh(mesh.handle)?;
+        }
+        self.meshes.clear();
+        Ok(())
+    }
+
     fn vertex_count(&self) -> usize {
         self.meshes.iter().map(|mesh| mesh.vertices).sum()
     }
 }
 
-fn read_saved_region(storage: &mut PspStorage) -> PlatformResult<Vec<u8>> {
-    let file = storage.open(SAVED_REGION_PATH, OpenOptions::READ)?;
+fn read_region_file(
+    storage: &mut PspStorage,
+    position: RegionPos,
+    heap: &mut HeapAccounting,
+) -> PlatformResult<Vec<u8>> {
+    let mut path = String::new();
+    path.try_reserve_exact(48).map_err(|_| allocation_error())?;
+    write!(
+        path,
+        "{REGION_DIRECTORY}r.{}.{}.mca",
+        position.x, position.z
+    )
+    .map_err(|_| allocation_error())?;
+    let file = storage.open(&path, OpenOptions::READ)?;
+    let mut accounted_bytes = 0_u64;
     let result = (|| {
         let length = storage.seek(file, 0, SeekFrom::End)?;
         if length < 8192 || length > RegionLimits::DEFAULT.max_file_bytes as u64 {
@@ -315,10 +570,13 @@ fn read_saved_region(storage: &mut PspStorage) -> PlatformResult<Vec<u8>> {
         }
         storage.seek(file, 0, SeekFrom::Start)?;
         let length = usize::try_from(length).map_err(|_| invalid_error(Operation::Read))?;
+        let accounted = u64::try_from(length).map_err(|_| invalid_error(Operation::Heap))?;
+        heap.reserve(accounted)?;
+        accounted_bytes = accounted;
         let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| allocation_error())?;
+        if bytes.try_reserve_exact(length).is_err() {
+            return Err(allocation_error());
+        }
         bytes.resize(length, 0);
         read_exact(storage, file, &mut bytes)?;
         Ok(bytes)
@@ -326,9 +584,103 @@ fn read_saved_region(storage: &mut PspStorage) -> PlatformResult<Vec<u8>> {
     let close = storage.close(file);
     match (result, close) {
         (Ok(bytes), Ok(())) => Ok(bytes),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
+        (Err(error), _) => {
+            if accounted_bytes != 0 {
+                heap.release(accounted_bytes)?;
+            }
+            Err(error)
+        }
+        (Ok(_), Err(error)) => {
+            if accounted_bytes != 0 {
+                heap.release(accounted_bytes)?;
+            }
+            Err(error)
+        }
     }
+}
+
+fn ensure_region_cached(
+    storage: &mut PspStorage,
+    heap: &mut HeapAccounting,
+    cache: &mut Option<CachedRegion>,
+    position: RegionPos,
+) -> PlatformResult<()> {
+    if cache
+        .as_ref()
+        .is_some_and(|cached| cached.position == position)
+    {
+        return Ok(());
+    }
+    if let Some(previous) = cache.take() {
+        let bytes =
+            u64::try_from(previous.bytes.len()).map_err(|_| invalid_error(Operation::Heap))?;
+        drop(previous);
+        heap.release(bytes)?;
+    }
+    let bytes = read_region_file(storage, position, heap)?;
+    *cache = Some(CachedRegion { position, bytes });
+    Ok(())
+}
+
+fn sync_heap_usage(
+    world: &InteractiveWorld,
+    renderer_bytes: u64,
+    heap: &mut HeapAccounting,
+) -> PlatformResult<()> {
+    let region_bytes = world
+        .region_cache
+        .as_ref()
+        .map_or(0, |cache| cache.bytes.len() as u64);
+    let expected = renderer_bytes
+        .checked_add(world.chunks.section_bytes() as u64)
+        .and_then(|bytes| bytes.checked_add(region_bytes))
+        .ok_or_else(|| invalid_error(Operation::Heap))?;
+    let accounted = heap.current_bytes();
+    if expected > accounted {
+        heap.reserve(expected - accounted)?;
+    } else if expected < accounted {
+        heap.release(accounted - expected)?;
+    }
+    Ok(())
+}
+
+fn player_chunk(position: DVec3) -> PlatformResult<ChunkPos> {
+    fn block(value: f64) -> PlatformResult<i32> {
+        let floored = libm::floor(value);
+        if !floored.is_finite() || floored < f64::from(i32::MIN) || floored > f64::from(i32::MAX) {
+            return Err(invalid_error(Operation::Memory));
+        }
+        Ok(floored as i32)
+    }
+    Ok(BlockPos::new(block(position.x)?, 0, block(position.z)?).chunk())
+}
+
+fn preflight_window_meshes(world: &InteractiveWorld, center: ChunkPos) -> PlatformResult<()> {
+    let mut mesh_count = 0_usize;
+    for &chunk in &world.chunk_handles {
+        let position = world.chunks.position(chunk).map_err(chunk_error)?;
+        if !world.window.contains(center, position) {
+            continue;
+        }
+        for section_y in 0..16 {
+            if world
+                .chunks
+                .section_storage_kind(chunk, section_y)
+                .map_err(chunk_error)?
+                .is_none()
+            {
+                continue;
+            }
+            let mesh = ChunkMesh::build(&world.chunks, chunk, section_y, CHUNK_MESH_VERTEX_BUDGET)
+                .map_err(mesh_error)?;
+            mesh_count += usize::from(!mesh.vertices().is_empty());
+            mesh_count += usize::from(!mesh.cutout_vertices().is_empty());
+            if mesh_count > SAVED_WORLD_MESHES {
+                return Err(allocation_error());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn find_saved_world_spawn(chunks: &ChunkStore) -> PlatformResult<DVec3> {
@@ -463,7 +815,7 @@ pub fn run() -> PlatformResult<()> {
 }
 
 fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()> {
-    let mut heap = HeapAccounting::new(12 * 1024 * 1024);
+    let mut heap = HeapAccounting::new(32 * 1024 * 1024);
     let startup_memory = memory_snapshot(&heap)?;
     let mut clock = MonotonicClock::new(PspClock);
     let started = clock.now_micros()?;
@@ -487,8 +839,15 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut initial_diagnostics = PspDiagnostics::new(&heap);
     let initial_memory = initial_diagnostics.memory_snapshot()?;
     let mut stats = RuntimeStats::new(started, initial_memory);
-    let (mut world, saved_spawn) = InteractiveWorld::build_saved(storage)?;
+    log.flush(storage);
+    let (mut world, saved_spawn) = InteractiveWorld::build_saved(storage, &mut heap, log)?;
+    log.line(storage, "startup,stage=world_ready");
+    log.flush(storage);
+    log.line(storage, "startup,stage=renderer_begin");
+    log.flush(storage);
     let mut renderer = Box::try_new(HardwareRenderer::new()?).map_err(|_| allocation_error())?;
+    log.line(storage, "startup,stage=renderer_ready");
+    log.flush(storage);
     let renderer_bytes = size_of::<HardwareRenderer>() as u64;
     let mut texture_pixels = AlignedTexture([0; RENDERER_TEXTURE_BYTES]);
     read_original_atlas(storage, &mut texture_pixels.0)?;
@@ -509,11 +868,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let hud_vertices = build_hud_vertices(&default_hud()?)?;
     let mut hud_mesh =
         renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Cutout)?)?;
-    heap.reserve(
-        renderer_bytes
-            .checked_add(world.chunks.section_bytes() as u64)
-            .ok_or_else(|| invalid_error(Operation::Heap))?,
-    )?;
+    sync_heap_usage(&world, renderer_bytes, &mut heap)?;
     stats.observe_memory(memory_snapshot(&heap)?);
     let mut tick_clock = TickClock::new();
     tick_clock
@@ -625,6 +980,42 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             update_hud = true;
         }
 
+        let mut streaming = world.advance_streaming(
+            storage,
+            &mut heap,
+            &mut renderer,
+            texture,
+            player.position(),
+        )?;
+        if let Some(event) = streaming.event {
+            match event {
+                StreamEvent::Loaded(position) => log.line(
+                    storage,
+                    format_args!("stream,loaded=true,x={},z={}", position.x, position.z),
+                ),
+                StreamEvent::Committed(center) => {
+                    update_hud = true;
+                    log.line(
+                        storage,
+                        format_args!(
+                            "stream,committed=true,center_x={},center_z={}",
+                            center.x, center.z
+                        ),
+                    );
+                }
+                StreamEvent::Failed(position, failure) => {
+                    update_hud = true;
+                    log.line(
+                        storage,
+                        format_args!(
+                            "stream,blocked=true,x={},z={},reason={failure:?}",
+                            position.x, position.z
+                        ),
+                    );
+                }
+            }
+        }
+
         if pause_open || quick_actions_open {
             action_stream.clear();
             button_state.reset();
@@ -705,8 +1096,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     .map_err(button_input_error)?;
             }
             let player_input = PlayerInput::new(
-                mapped.move_forward,
-                mapped.move_strafe,
+                if streaming.transitioning {
+                    0
+                } else {
+                    mapped.move_forward
+                },
+                if streaming.transitioning {
+                    0
+                } else {
+                    mapped.move_strafe
+                },
                 mapped.look_yaw_per_tick,
                 mapped.look_pitch_per_tick,
             )
@@ -724,12 +1123,36 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             let query = player
                 .swept_movement_collision_bounds(player_input)
                 .map_err(player_error)?;
-            let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(
+            let count = match ChunkBackedDebugScene::collision_shapes_in_chunk_store(
                 &world.chunks,
                 query,
                 &mut collision_buffer,
-            )
-            .map_err(collision_error)?;
+            ) {
+                Ok(count) => count,
+                Err(CollisionQueryError::Unloaded) => {
+                    let player_chunk = player_chunk(player.position())?;
+                    if world.transition_center.is_none() {
+                        let center = if world.window.contains(world.window_center, player_chunk) {
+                            player_chunk
+                        } else {
+                            ChunkWindow::next_center(world.window_center, player_chunk)
+                        };
+                        world.transition_center = Some(center);
+                        world.blocked_position = None;
+                    }
+                    streaming.transitioning = true;
+                    update_hud = true;
+                    log.line(
+                        storage,
+                        format_args!(
+                            "stream,preload=true,player_x={},player_z={}",
+                            player_chunk.x, player_chunk.z
+                        ),
+                    );
+                    continue;
+                }
+                Err(error) => return Err(collision_error(error)),
+            };
             player
                 .tick_with_movement_physics(player_input, &collision_buffer[..count])
                 .map_err(player_error)?;
@@ -842,13 +1265,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             }
         }
 
-        let new_total = renderer_bytes + world.chunks.section_bytes() as u64;
-        let accounted = heap.current_bytes();
-        if new_total > accounted {
-            heap.reserve(new_total - accounted)?;
-            stats.observe_memory(memory_snapshot(&heap)?);
-        } else if new_total < accounted {
-            heap.release(accounted - new_total)?;
+        let accounted_before_sync = heap.current_bytes();
+        sync_heap_usage(&world, renderer_bytes, &mut heap)?;
+        if heap.current_bytes() != accounted_before_sync {
             stats.observe_memory(memory_snapshot(&heap)?);
         }
         if world_dirty {
