@@ -13,10 +13,11 @@ use rustcraft_platform_api::{
     DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage, write_all,
 };
 use rustcraft_save_anvil::{
-    CompressionLimits, LegacyGeneratedChunkData, LegacyWorldPaths, NbtLimits, NbtString,
-    RegionFile, RegionLimits, RegionWriteLimits, Tag, build_legacy_generated_chunk_nbt,
-    commit_region_write, export_chunk_block_arrays, import_region_chunk,
-    legacy_152_block_light_properties, prepare_chunk_write, read_region_snapshot_recovering,
+    CompressionKind, CompressionLimits, LegacyGeneratedChunkData, LegacyWorldPaths, NamedTag,
+    NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
+    build_legacy_generated_chunk_nbt, commit_region_write, compress, encode,
+    export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
+    prepare_chunk_write, read_region_snapshot_recovering,
 };
 
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
@@ -276,6 +277,12 @@ fn generated_world_files_and_anvil_chunk_reload_from_a_host_directory() {
             CompressionLimits::DEFAULT,
         )
         .unwrap();
+    assert_eq!(
+        paths
+            .load_world_seed(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+            .unwrap(),
+        3
+    );
     paths
         .save_player_data(
             &mut storage,
@@ -382,6 +389,70 @@ fn generated_world_files_and_anvil_chunk_reload_from_a_host_directory() {
     assert_eq!(
         export_chunk_block_arrays(&reloaded_chunks, imported.handle).unwrap(),
         expected_saved_blocks.expect("saved chunk generated")
+    );
+}
+
+#[test]
+fn world_seed_load_recovers_from_a_corrupt_primary_metadata_file() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("WORLD").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+
+    paths
+        .save_world_data(
+            &mut storage,
+            world_data(Vec::new()),
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    let mut newer_world = world_data(Vec::new());
+    newer_world.seed = 99;
+    paths
+        .save_world_data(
+            &mut storage,
+            newer_world,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+
+    let corrupt_file = storage
+        .open(
+            paths.level_dat(),
+            OpenOptions {
+                read: false,
+                write: true,
+                create: false,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    let malformed_seed = NamedTag::new(
+        NbtString::default(),
+        Tag::Compound(vec![named(
+            "Data",
+            Tag::Compound(vec![named("RandomSeed", Tag::Int(99))]),
+        )]),
+    );
+    let malformed_nbt = encode(&malformed_seed, NbtLimits::DEFAULT).unwrap();
+    let malformed_level = compress(
+        &malformed_nbt,
+        CompressionKind::Gzip,
+        CompressionLimits::DEFAULT,
+    )
+    .unwrap();
+    write_all(&mut storage, corrupt_file, &malformed_level).unwrap();
+    storage.flush(corrupt_file).unwrap();
+    storage.close(corrupt_file).unwrap();
+
+    assert_eq!(
+        paths
+            .load_world_seed(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+            .unwrap(),
+        3
     );
 }
 

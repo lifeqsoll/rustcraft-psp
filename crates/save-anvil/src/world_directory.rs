@@ -70,6 +70,9 @@ pub enum WorldFileReadError {
     MissingData,
     DuplicateData,
     DataNotCompound,
+    MissingSeed,
+    DuplicateSeed,
+    SeedNotLong,
 }
 
 impl LegacyWorldPaths {
@@ -169,6 +172,29 @@ impl LegacyWorldPaths {
         let primary_error = primary.expect_err("primary result was checked");
         match read_level_file(storage, &self.level_dat_old, nbt_limits, compression_limits) {
             Ok(document) => Ok(document),
+            Err(backup) => Err(WorldDirectoryError::PrimaryAndBackupInvalid {
+                primary: primary_error,
+                backup,
+            }),
+        }
+    }
+
+    /// Read the 1.5.2 `Data.RandomSeed` value, retrying `level.dat_old` when
+    /// the primary file is unreadable or its seed field is malformed.
+    pub fn load_world_seed<S: Storage>(
+        &self,
+        storage: &mut S,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<i64, WorldDirectoryError> {
+        let primary =
+            read_level_seed_file(storage, &self.level_dat, nbt_limits, compression_limits);
+        if let Ok(seed) = primary {
+            return Ok(seed);
+        }
+        let primary_error = primary.expect_err("primary result was checked");
+        match read_level_seed_file(storage, &self.level_dat_old, nbt_limits, compression_limits) {
+            Ok(seed) => Ok(seed),
             Err(backup) => Err(WorldDirectoryError::PrimaryAndBackupInvalid {
                 primary: primary_error,
                 backup,
@@ -296,6 +322,48 @@ fn read_level_file<S: Storage>(
         Some(Tag::Compound(_)) => Ok(document),
         Some(_) => Err(WorldFileReadError::DataNotCompound),
     }
+}
+
+fn read_level_seed_file<S: Storage>(
+    storage: &mut S,
+    path: &str,
+    nbt_limits: NbtLimits,
+    compression_limits: CompressionLimits,
+) -> Result<i64, WorldFileReadError> {
+    let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
+    let Tag::Compound(root_fields) = document.payload else {
+        return Err(WorldFileReadError::InvalidRoot);
+    };
+    let data = root_fields
+        .iter()
+        .find(|field| nbt_name_is(&field.name, "Data"))
+        .ok_or(WorldFileReadError::MissingData)?;
+    let Tag::Compound(data_fields) = &data.payload else {
+        return Err(WorldFileReadError::DataNotCompound);
+    };
+    let mut seed = None;
+    for field in data_fields {
+        if !nbt_name_is(&field.name, "RandomSeed") {
+            continue;
+        }
+        if seed.is_some() {
+            return Err(WorldFileReadError::DuplicateSeed);
+        }
+        let Tag::Long(value) = &field.payload else {
+            return Err(WorldFileReadError::SeedNotLong);
+        };
+        seed = Some(*value);
+    }
+    seed.ok_or(WorldFileReadError::MissingSeed)
+}
+
+fn nbt_name_is(name: &crate::NbtString, expected: &str) -> bool {
+    name.as_utf16().len() == expected.len()
+        && name
+            .as_utf16()
+            .iter()
+            .zip(expected.bytes())
+            .all(|(actual, expected)| *actual == u16::from(expected))
 }
 
 fn read_compound_file<S: Storage>(
