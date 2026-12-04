@@ -94,6 +94,43 @@ fn grass_and_sandstone_faces_select_their_face_specific_tiles() {
 }
 
 #[test]
+fn grass_side_top_of_texture_maps_to_top_of_block() {
+    let (chunks, handle) = ready_chunk_with(BlockState::from_raw(2));
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+    let side_vertices: Vec<_> = mesh
+        .vertices()
+        .iter()
+        .filter(|vertex| vertex.texture == TextureTile::GrassSide)
+        .collect();
+    let top_y = side_vertices
+        .iter()
+        .map(|vertex| vertex.position[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let bottom_y = side_vertices
+        .iter()
+        .map(|vertex| vertex.position[1])
+        .fold(f32::INFINITY, f32::min);
+
+    assert_eq!(side_vertices.len(), 24);
+    for vertex in side_vertices {
+        let atlas_v = vertex.texture.atlas_uv(vertex.uv)[1];
+        if vertex.position[1] == top_y {
+            assert_eq!(
+                atlas_v,
+                0.5 / 128.0,
+                "upper block edge must sample the top texels"
+            );
+        } else if vertex.position[1] == bottom_y {
+            assert_eq!(
+                atlas_v,
+                15.5 / 128.0,
+                "lower block edge must sample the bottom texels"
+            );
+        }
+    }
+}
+
+#[test]
 fn block_states_without_a_verified_texture_do_not_fall_back_silently() {
     let bad_double_slab = BlockState::from_raw((8 << 12) | 43);
     let (chunks, handle) = ready_chunk_with(bad_double_slab);

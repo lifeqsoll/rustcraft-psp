@@ -842,11 +842,15 @@ fn append_face_rect(
     ];
     let u_extent = u1 - u0;
     let v_extent = v1 - v0;
+    // Chunk-face positions use v=0 at the block's lower edge, while the
+    // atlas is uploaded in top-to-bottom image row order (GU v=0 samples its
+    // first row). Reverse V here so a block's upper edge samples the texture's
+    // top row. Cutout meshes define their own top-down UV order separately.
     let uvs = [
-        [0.0, 0.0],
-        [u_extent, 0.0],
-        [u_extent, v_extent],
         [0.0, v_extent],
+        [u_extent, v_extent],
+        [u_extent, 0.0],
+        [0.0, 0.0],
     ];
     for corner_index in [0, 1, 2, 0, 2, 3] {
         let corner = corners[corner_index];
