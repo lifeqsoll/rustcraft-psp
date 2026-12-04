@@ -23,7 +23,7 @@ use rustcraft_core::{
     },
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
-    streaming::ChunkWindow,
+    streaming::{ChunkWindow, StreamingRetryGate},
     texture_atlas::{TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH},
     world::{BlockPos, ChunkPos, RegionPos},
     worldgen::{
@@ -93,6 +93,7 @@ struct InteractiveWorld {
     transition_center: Option<ChunkPos>,
     region_cache: Option<CachedRegion>,
     blocked_position: Option<ChunkPos>,
+    stream_retry_gate: StreamingRetryGate,
     generator: Option<LegacyOverworldGenerator>,
     generated_seed: Option<i64>,
     generated_paths: Option<LegacyWorldPaths>,
@@ -215,6 +216,7 @@ impl InteractiveWorld {
                 transition_center: None,
                 region_cache: None,
                 blocked_position: None,
+                stream_retry_gate: StreamingRetryGate::default(),
                 generator: None,
                 generated_seed: None,
                 generated_paths: None,
@@ -356,6 +358,7 @@ impl InteractiveWorld {
                 transition_center: None,
                 region_cache,
                 blocked_position: None,
+                stream_retry_gate: StreamingRetryGate::default(),
                 generator: Some(generator),
                 generated_seed: Some(seed),
                 generated_paths: Some(paths),
@@ -667,6 +670,7 @@ impl InteractiveWorld {
             transition_center: None,
             region_cache: None,
             blocked_position: None,
+            stream_retry_gate: StreamingRetryGate::default(),
             generator: None,
             generated_seed: None,
             generated_paths: None,
@@ -753,6 +757,7 @@ impl InteractiveWorld {
         renderer: &mut HardwareRenderer,
         texture: rustcraft_platform_api::TextureHandle,
         player_position: DVec3,
+        current_tick: u64,
     ) -> PlatformResult<StreamProgress> {
         let player_chunk = player_chunk(player_position)?;
         if self.transition_center.is_none()
@@ -761,6 +766,7 @@ impl InteractiveWorld {
             self.transition_center =
                 Some(ChunkWindow::next_center(self.window_center, player_chunk));
             self.blocked_position = None;
+            self.stream_retry_gate.reset();
         }
         let Some(center) = self.transition_center else {
             return Ok(StreamProgress {
@@ -769,10 +775,13 @@ impl InteractiveWorld {
             });
         };
         if self.blocked_position.is_some() {
-            return Ok(StreamProgress {
-                transitioning: true,
-                event: None,
-            });
+            if self.stream_retry_gate.should_wait(current_tick) {
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: None,
+                });
+            }
+            self.blocked_position = None;
         }
 
         let mut current = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
@@ -803,7 +812,7 @@ impl InteractiveWorld {
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
                 if self.generator.is_some() {
                     if let Err(error) = self.save_generated_chunks(storage, heap, Some(handle)) {
-                        self.blocked_position = Some(*position);
+                        self.block_streaming(*position, current_tick);
                         return Ok(StreamProgress {
                             transitioning: true,
                             event: Some(StreamEvent::Failed(
@@ -813,7 +822,7 @@ impl InteractiveWorld {
                         });
                     }
                 } else {
-                    self.blocked_position = Some(*position);
+                    self.block_streaming(*position, current_tick);
                     return Ok(StreamProgress {
                         transitioning: true,
                         event: Some(StreamEvent::Failed(
@@ -824,7 +833,7 @@ impl InteractiveWorld {
                 }
             }
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
-                self.blocked_position = Some(*position);
+                self.block_streaming(*position, current_tick);
                 return Ok(StreamProgress {
                     transitioning: true,
                     event: Some(StreamEvent::Failed(
@@ -834,7 +843,7 @@ impl InteractiveWorld {
                 });
             }
             if self.chunks.pin_count(handle).map_err(chunk_error)? != 0 {
-                self.blocked_position = Some(*position);
+                self.block_streaming(*position, current_tick);
                 return Ok(StreamProgress {
                     transitioning: true,
                     event: Some(StreamEvent::Failed(
@@ -893,7 +902,7 @@ impl InteractiveWorld {
                     .populate_chunk_store(&mut self.chunks, handle, position);
                 if let Err(error) = generated {
                     let _ = self.chunks.evict_clean(handle);
-                    self.blocked_position = Some(position);
+                    self.block_streaming(position, current_tick);
                     return Ok(StreamProgress {
                         transitioning: true,
                         event: Some(StreamEvent::Failed(
@@ -921,7 +930,7 @@ impl InteractiveWorld {
             let region = position.region_and_local().0;
             if let Err(error) = ensure_region_cached(storage, heap, &mut self.region_cache, region)
             {
-                self.blocked_position = Some(position);
+                self.block_streaming(position, current_tick);
                 return Ok(StreamProgress {
                     transitioning: true,
                     event: Some(StreamEvent::Failed(
@@ -954,7 +963,7 @@ impl InteractiveWorld {
                     if let Ok(handle) = self.chunks.request_chunk(position) {
                         let _ = self.chunks.evict_clean(handle);
                     }
-                    self.blocked_position = Some(position);
+                    self.block_streaming(position, current_tick);
                     return Ok(StreamProgress {
                         transitioning: true,
                         event: Some(StreamEvent::Failed(position, StreamFailure::Import(error))),
@@ -985,10 +994,16 @@ impl InteractiveWorld {
         self.window_center = center;
         self.transition_center = None;
         self.blocked_position = None;
+        self.stream_retry_gate.reset();
         Ok(StreamProgress {
             transitioning: false,
             event: Some(StreamEvent::Committed(center)),
         })
+    }
+
+    fn block_streaming(&mut self, position: ChunkPos, current_tick: u64) {
+        self.blocked_position = Some(position);
+        self.stream_retry_gate.schedule(current_tick);
     }
 
     fn clear_meshes(&mut self, renderer: &mut HardwareRenderer) -> PlatformResult<()> {
@@ -1922,6 +1937,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             &mut renderer,
             texture,
             player.position(),
+            tick_clock.tick_index(),
         )?;
         if let Some(event) = streaming.event {
             match event {
@@ -2097,6 +2113,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                         };
                         world.transition_center = Some(center);
                         world.blocked_position = None;
+                        world.stream_retry_gate.reset();
                     }
                     streaming.transitioning = true;
                     update_hud = true;

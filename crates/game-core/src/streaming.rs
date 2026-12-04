@@ -5,6 +5,42 @@ use crate::world::ChunkPos;
 /// Maximum supported half-width. Radius four is an 81-chunk square window.
 pub const MAX_CHUNK_WINDOW_RADIUS: u8 = 4;
 
+const STREAMING_RETRY_DELAY_TICKS: u64 = 20;
+
+/// Delays a failed streaming transition by one second at the historical 20 TPS.
+///
+/// The runtime calls [`should_wait`](Self::should_wait) on each frame. Once the
+/// deadline is reached, the gate opens exactly once and the caller can retry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StreamingRetryGate {
+    retry_after_tick: Option<u64>,
+}
+
+impl StreamingRetryGate {
+    /// Schedules another attempt one simulation second after `current_tick`.
+    pub fn schedule(&mut self, current_tick: u64) {
+        self.retry_after_tick = Some(current_tick.saturating_add(STREAMING_RETRY_DELAY_TICKS));
+    }
+
+    /// Returns whether the caller must keep waiting for the retry deadline.
+    pub fn should_wait(&mut self, current_tick: u64) -> bool {
+        let Some(retry_after_tick) = self.retry_after_tick else {
+            return false;
+        };
+        if current_tick < retry_after_tick {
+            true
+        } else {
+            self.retry_after_tick = None;
+            false
+        }
+    }
+
+    /// Cancels a scheduled retry, such as when a transition is replaced.
+    pub fn reset(&mut self) {
+        self.retry_after_tick = None;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChunkWindowError {
     RadiusOutOfRange,

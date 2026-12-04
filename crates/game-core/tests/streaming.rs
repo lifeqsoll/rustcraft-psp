@@ -1,4 +1,4 @@
-use rustcraft_core::streaming::{ChunkWindow, ChunkWindowError};
+use rustcraft_core::streaming::{ChunkWindow, ChunkWindowError, StreamingRetryGate};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
 #[test]
@@ -168,4 +168,30 @@ fn duplicate_residents_are_rejected_before_planning() {
         window.plan(ChunkPos::new(1, 2), &duplicate, &mut loads, &mut evictions),
         Err(ChunkWindowError::DuplicateCurrentPosition)
     );
+}
+
+#[test]
+fn failed_transition_retries_after_twenty_ticks_and_can_be_reset() {
+    let mut retry = StreamingRetryGate::default();
+
+    assert!(!retry.should_wait(100));
+    retry.schedule(100);
+    assert!(retry.should_wait(100));
+    assert!(retry.should_wait(119));
+    assert!(!retry.should_wait(120));
+    assert!(!retry.should_wait(120));
+
+    retry.schedule(140);
+    assert!(retry.should_wait(159));
+    retry.reset();
+    assert!(!retry.should_wait(159));
+}
+
+#[test]
+fn failed_transition_retry_deadline_saturates_at_the_tick_limit() {
+    let mut retry = StreamingRetryGate::default();
+
+    retry.schedule(u64::MAX - 5);
+    assert!(retry.should_wait(u64::MAX - 1));
+    assert!(!retry.should_wait(u64::MAX));
 }
