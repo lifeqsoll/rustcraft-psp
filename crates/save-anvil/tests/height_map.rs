@@ -2,7 +2,8 @@ use rustcraft_core::chunks::SECTION_BLOCK_COUNT;
 use rustcraft_core::world::ChunkPos;
 use rustcraft_save_anvil::{
     LegacyChunkBlockArrays, LegacyHeightMapError, LegacySectionBlockArrays,
-    LegacySectionLightArrays, rebuild_legacy_column_skylight, rebuild_legacy_height_map,
+    LegacySectionLightArrays, legacy_152_block_light_properties, rebuild_legacy_column_skylight,
+    rebuild_legacy_height_map,
 };
 
 const ORACLE_FIXTURE: &str = include_str!("fixtures/mc152-heightmap-edits-v2.tsv");
@@ -29,6 +30,13 @@ fn nibble(bytes: &[u8], index: usize) -> u8 {
     } else {
         packed >> 4
     }
+}
+
+fn vanilla_152_opacity_table() -> [u8; 4096] {
+    core::array::from_fn(|id| {
+        legacy_152_block_light_properties(id as u16)
+            .map_or(0, |properties| properties.light_opacity)
+    })
 }
 
 fn reference_chunk(scenario: &str, after: bool) -> LegacyChunkBlockArrays {
@@ -90,9 +98,7 @@ fn oracle_height_map(scenario: &str, stage: &str) -> [i32; COLUMN_COUNT] {
 
 #[test]
 fn rebuilds_1_5_2_height_map_for_opaque_and_transparent_block_edits() {
-    let mut opacity = [0; 4096];
-    opacity[1] = 15;
-    opacity[8] = 3;
+    let opacity = vanilla_152_opacity_table();
 
     for scenario in [
         "place_opaque",
@@ -138,9 +144,7 @@ fn uses_the_add_array_high_nibble_when_selecting_block_opacity() {
 
 #[test]
 fn rebuilds_column_skylight_from_original_1_5_2_samples() {
-    let mut opacity = [0; 4096];
-    opacity[1] = 15;
-    opacity[8] = 3;
+    let opacity = vanilla_152_opacity_table();
 
     for scenario in [
         "place_opaque",

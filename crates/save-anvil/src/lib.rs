@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod block_light;
 mod chunk_export;
 mod chunk_import;
 mod chunk_nbt;
@@ -16,9 +17,11 @@ mod chunk_save;
 mod compaction;
 mod compression;
 mod height_map;
+mod legacy_152_light_properties;
 mod region;
 mod transaction;
 
+pub use block_light::{LegacyBlockLightError, rebuild_legacy_block_light};
 pub use chunk_export::{
     ChunkExportError, LegacyChunkBlockArrays, LegacySectionBlockArrays, export_chunk_block_arrays,
 };
@@ -38,6 +41,9 @@ pub use compression::{CompressionError, CompressionKind, CompressionLimits, comp
 pub use height_map::{
     LegacyColumnSkylightError, LegacyHeightMapError, rebuild_legacy_column_skylight,
     rebuild_legacy_height_map,
+};
+pub use legacy_152_light_properties::{
+    LEGACY_152_BLOCK_ID_COUNT, Legacy152BlockLightProperties, legacy_152_block_light_properties,
 };
 pub use region::{
     RegionChunk, RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits,
