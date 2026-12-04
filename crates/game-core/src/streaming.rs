@@ -175,6 +175,31 @@ impl StreamingTransition {
         }
     }
 
+    /// Records one result from saving/protecting outgoing chunks before
+    /// eviction. Failures cancel commit readiness and use the same retry gate
+    /// as a failed incoming chunk load.
+    pub fn finish_precommit<E>(
+        &mut self,
+        center: ChunkPos,
+        blocked_position: ChunkPos,
+        current_tick: u64,
+        result: Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.target_center != Some(center)
+            || self.commit_candidate != Some(center)
+            || self.blocked_position.is_some()
+        {
+            return Ok(false);
+        }
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.fail(blocked_position, current_tick);
+                Err(error)
+            }
+        }
+    }
+
     /// Runs target-window mesh preflight for the latest ready plan. A failure
     /// clears commit readiness, so callers cannot proceed to eviction or
     /// center commit. The same gate is used by the runtime and host fixtures.

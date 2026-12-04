@@ -814,61 +814,6 @@ impl InteractiveWorld {
             } => (center, evict_count, None),
         };
 
-        let mut outgoing_handles = [None; 3];
-        for (index, position) in evictions[..evict_count].iter().enumerate() {
-            let Some(&handle) = self
-                .chunk_handles
-                .iter()
-                .find(|&&handle| self.chunks.position(handle).ok() == Some(*position))
-            else {
-                return Err(invalid_error(Operation::Memory));
-            };
-            if self.chunks.is_dirty(handle).map_err(chunk_error)? {
-                if self.generator.is_some() {
-                    if let Err(error) = self.save_generated_chunks(storage, heap, Some(handle)) {
-                        self.block_streaming(*position, current_tick);
-                        return Ok(StreamProgress {
-                            transitioning: true,
-                            event: Some(StreamEvent::Failed(
-                                *position,
-                                StreamFailure::ChunkSave(error),
-                            )),
-                        });
-                    }
-                } else {
-                    self.block_streaming(*position, current_tick);
-                    return Ok(StreamProgress {
-                        transitioning: true,
-                        event: Some(StreamEvent::Failed(
-                            *position,
-                            StreamFailure::ProtectedChunk(ChunkError::DirtyChunk),
-                        )),
-                    });
-                }
-            }
-            if self.chunks.is_dirty(handle).map_err(chunk_error)? {
-                self.block_streaming(*position, current_tick);
-                return Ok(StreamProgress {
-                    transitioning: true,
-                    event: Some(StreamEvent::Failed(
-                        *position,
-                        StreamFailure::ProtectedChunk(ChunkError::DirtyChunk),
-                    )),
-                });
-            }
-            if self.chunks.pin_count(handle).map_err(chunk_error)? != 0 {
-                self.block_streaming(*position, current_tick);
-                return Ok(StreamProgress {
-                    transitioning: true,
-                    event: Some(StreamEvent::Failed(
-                        *position,
-                        StreamFailure::ProtectedChunk(ChunkError::ChunkPinned),
-                    )),
-                });
-            }
-            outgoing_handles[index] = Some(handle);
-        }
-
         if let Some(position) = load_position {
             let load = {
                 let transition = &mut self.streaming_transition;
@@ -905,6 +850,65 @@ impl InteractiveWorld {
                     });
                 }
             }
+        }
+
+        let mut outgoing_handles = [None; 3];
+        for (index, position) in evictions[..evict_count].iter().enumerate() {
+            let Some(&handle) = self
+                .chunk_handles
+                .iter()
+                .find(|&&handle| self.chunks.position(handle).ok() == Some(*position))
+            else {
+                return Err(invalid_error(Operation::Memory));
+            };
+            if self.chunks.is_dirty(handle).map_err(chunk_error)? {
+                let result = if self.generator.is_some() {
+                    self.save_generated_chunks(storage, heap, Some(handle))
+                        .map_err(StreamFailure::ChunkSave)
+                } else {
+                    Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk))
+                };
+                if let Err(error) = self.finish_stream_precommit(
+                    center,
+                    *position,
+                    current_tick,
+                    result,
+                )? {
+                    return Ok(StreamProgress {
+                        transitioning: true,
+                        event: Some(StreamEvent::Failed(*position, error)),
+                    });
+                }
+            }
+            if self.chunks.is_dirty(handle).map_err(chunk_error)? {
+                let result = Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk));
+                if let Err(error) = self.finish_stream_precommit(
+                    center,
+                    *position,
+                    current_tick,
+                    result,
+                )? {
+                    return Ok(StreamProgress {
+                        transitioning: true,
+                        event: Some(StreamEvent::Failed(*position, error)),
+                    });
+                }
+            }
+            if self.chunks.pin_count(handle).map_err(chunk_error)? != 0 {
+                let result = Err(StreamFailure::ProtectedChunk(ChunkError::ChunkPinned));
+                if let Err(error) = self.finish_stream_precommit(
+                    center,
+                    *position,
+                    current_tick,
+                    result,
+                )? {
+                    return Ok(StreamProgress {
+                        transitioning: true,
+                        event: Some(StreamEvent::Failed(*position, error)),
+                    });
+                }
+            }
+            outgoing_handles[index] = Some(handle);
         }
 
         let preflight = {
@@ -947,8 +951,21 @@ impl InteractiveWorld {
         })
     }
 
-    fn block_streaming(&mut self, position: ChunkPos, current_tick: u64) {
-        self.streaming_transition.fail(position, current_tick);
+    fn finish_stream_precommit(
+        &mut self,
+        center: ChunkPos,
+        position: ChunkPos,
+        current_tick: u64,
+        result: Result<(), StreamFailure>,
+    ) -> PlatformResult<Result<(), StreamFailure>> {
+        match self
+            .streaming_transition
+            .finish_precommit(center, position, current_tick, result)
+        {
+            Ok(true) => Ok(Ok(())),
+            Ok(false) => Err(invalid_error(Operation::Memory)),
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     fn clear_meshes(&mut self, renderer: &mut HardwareRenderer) -> PlatformResult<()> {

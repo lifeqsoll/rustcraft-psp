@@ -257,6 +257,56 @@ fn failed_stream_load_uses_shared_executor_and_preserves_committed_center() {
 }
 
 #[test]
+fn failed_precommit_save_uses_shared_retry_gate() {
+    let outgoing = ChunkPos::new(-1, 0);
+    let target = ChunkPos::new(0, 0);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut transition = StreamingTransition::new(outgoing);
+    transition.begin(target);
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(88, 88); 1];
+    assert_eq!(
+        transition
+            .plan_step(window, &[outgoing, target], &mut loads, &mut evictions, 200,)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(evictions, [outgoing]);
+
+    assert_eq!(
+        transition.finish_precommit(target, outgoing, 200, Err("dirty save failed")),
+        Err("dirty save failed")
+    );
+    assert_eq!(transition.committed_center(), outgoing);
+    assert_eq!(transition.blocked_position(), Some(outgoing));
+    assert!(!transition.commit(target));
+    assert_eq!(
+        transition
+            .plan_step(window, &[outgoing, target], &mut loads, &mut evictions, 219,)
+            .unwrap(),
+        StreamingStep::Waiting {
+            center: target,
+            blocked_position: outgoing,
+        }
+    );
+    assert!(matches!(
+        transition
+            .plan_step(
+                window,
+                &[outgoing, target],
+                &mut loads,
+                &mut evictions,
+                220,
+            )
+            .unwrap(),
+        StreamingStep::ReadyToCommit { center, .. } if center == target
+    ));
+}
+
+#[test]
 fn failed_transition_retry_deadline_saturates_at_the_tick_limit() {
     let mut retry = StreamingRetryGate::default();
 
@@ -446,14 +496,10 @@ fn ready_empty_chunk(
 
 #[test]
 fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
-    let center = ChunkPos::new(0, 0);
-    let target = ChunkPos::new(1, 0);
     let outgoing = ChunkPos::new(-1, 0);
+    let target = ChunkPos::new(0, 0);
     let block = BlockPos::new(-1, 1, 1);
-    let mut transition = StreamingTransition::new(center);
-    transition.begin(target);
-
-    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(2, 2, 2 * 8192, 2)).unwrap();
     let handle = chunks.request_chunk(outgoing).unwrap();
     chunks.enqueue_generation(handle).unwrap();
     let job = chunks.take_generation_job().unwrap();
@@ -468,6 +514,22 @@ fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
         chunks.advance_lifecycle(handle, state).unwrap();
     }
     chunks.set_block(block, BlockState::from_raw(4)).unwrap();
+    let target_handle = ready_empty_chunk(&mut chunks, target);
+    let mut transition = StreamingTransition::new(outgoing);
+    transition.begin(target);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(88, 88); 1];
+    assert_eq!(
+        transition
+            .plan_step(window, &[outgoing, target], &mut loads, &mut evictions, 100,)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(evictions, [outgoing]);
 
     chunks
         .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
@@ -476,16 +538,35 @@ fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
         .advance_lifecycle(handle, ChunkLifecycle::Saving)
         .unwrap();
     chunks.finish_save_failure(handle).unwrap();
-    transition.fail(outgoing, 100);
+    assert_eq!(
+        transition.finish_precommit(target, outgoing, 100, Err(ChunkError::DirtyChunk)),
+        Err(ChunkError::DirtyChunk)
+    );
 
-    assert!(transition.wait_for_retry(119));
+    assert_eq!(
+        transition
+            .plan_step(window, &[outgoing, target], &mut loads, &mut evictions, 119,)
+            .unwrap(),
+        StreamingStep::Waiting {
+            center: target,
+            blocked_position: outgoing,
+        }
+    );
     assert!(!transition.commit(target));
-    assert_eq!(transition.committed_center(), center);
+    assert_eq!(transition.committed_center(), outgoing);
     assert_eq!(chunks.position(handle), Ok(outgoing));
     assert!(chunks.is_dirty(handle).unwrap());
     assert_eq!(chunks.evict_clean(handle), Err(ChunkError::DirtyChunk));
 
-    assert!(!transition.wait_for_retry(120));
+    assert_eq!(
+        transition
+            .plan_step(window, &[outgoing, target], &mut loads, &mut evictions, 120,)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 1,
+        }
+    );
     chunks
         .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
         .unwrap();
@@ -493,20 +574,11 @@ fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
         .advance_lifecycle(handle, ChunkLifecycle::Saving)
         .unwrap();
     chunks.mark_saved_after_commit(handle).unwrap();
-    chunks.evict_clean(handle).unwrap();
-    let target_handle = ready_empty_chunk(&mut chunks, target);
-    let window = ChunkWindow::new(0).unwrap();
-    let mut loads = [ChunkPos::new(99, 99); 1];
-    let mut evictions = [ChunkPos::new(88, 88); 1];
     assert_eq!(
-        transition
-            .plan_step(window, &[target], &mut loads, &mut evictions, 120)
-            .unwrap(),
-        StreamingStep::ReadyToCommit {
-            center: target,
-            evict_count: 0,
-        }
+        transition.finish_precommit(target, outgoing, 120, Ok::<(), ChunkError>(())),
+        Ok(true)
     );
+    chunks.evict_clean(handle).unwrap();
     assert_eq!(
         transition.preflight_meshes(target, || Ok::<_, ()>(())),
         Ok(true)
