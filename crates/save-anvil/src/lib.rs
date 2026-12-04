@@ -15,6 +15,7 @@ mod chunk_nbt;
 mod chunk_save;
 mod compaction;
 mod compression;
+mod height_map;
 mod region;
 mod transaction;
 
@@ -34,6 +35,7 @@ pub use chunk_save::{
 };
 pub use compaction::{CompactionError, compact_region, recover_region_compaction};
 pub use compression::{CompressionError, CompressionKind, CompressionLimits, compress, decompress};
+pub use height_map::{LegacyHeightMapError, rebuild_legacy_height_map};
 pub use region::{
     RegionChunk, RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits,
     RegionWritePlan, prepare_chunk_write,
