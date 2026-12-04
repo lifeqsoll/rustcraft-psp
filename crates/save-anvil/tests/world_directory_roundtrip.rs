@@ -584,6 +584,106 @@ fn streaming_loads_saved_neighbor_across_signed_region_boundary() {
 }
 
 #[test]
+fn missing_saved_neighbor_record_retries_without_evicting_old_window() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("MISSING_NEIGHBOR").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+
+    let old_position = ChunkPos::new(-1, 0);
+    let target_position = ChunkPos::new(0, 0);
+    let mut chunks = ChunkStore::new(WORLD_CONFIG).unwrap();
+    let mut generator = LegacyOverworldGenerator::new(3, LegacyWorldType::Default).unwrap();
+    let old_handle = chunks.request_chunk(old_position).unwrap();
+    generator
+        .populate_chunk_store(&mut chunks, old_handle, old_position)
+        .unwrap();
+    for next in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(old_handle, next).unwrap();
+    }
+
+    let missing_region = paths.region_paths(RegionPos::new(0, 0)).unwrap();
+    let file = storage
+        .open(
+            missing_region.file(),
+            OpenOptions {
+                read: false,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    write_all(&mut storage, file, &[0; 8192]).unwrap();
+    storage.flush(file).unwrap();
+    storage.close(file).unwrap();
+
+    let window = ChunkWindow::new(0).unwrap();
+    let mut transition = StreamingTransition::new(old_position);
+    transition.begin(target_position);
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(88, 88); 1];
+    assert_eq!(
+        transition
+            .plan_step(window, &[old_position], &mut loads, &mut evictions, 40)
+            .unwrap(),
+        StreamingStep::LoadChunk {
+            center: target_position,
+            position: target_position,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(evictions, [old_position]);
+
+    assert_eq!(
+        transition.execute_load(target_position, target_position, 40, || {
+            let mut region_bytes = vec![0; 8192];
+            let length = read_region_snapshot_recovering(
+                &mut storage,
+                missing_region.file(),
+                missing_region.journal(),
+                &mut region_bytes,
+                RegionLimits::DEFAULT,
+            )
+            .map_err(|_| "cannot read target region")?;
+            import_region_chunk(&region_bytes[..length], target_position, &mut chunks)
+                .map_err(|_| "target record is missing")?;
+            Ok::<_, &str>(())
+        }),
+        Err("target record is missing")
+    );
+    assert_eq!(transition.committed_center(), old_position);
+    assert_eq!(transition.blocked_position(), Some(target_position));
+    assert_eq!(chunks.position(old_handle), Ok(old_position));
+    assert!(!transition.commit(target_position));
+    assert_eq!(
+        transition
+            .plan_step(window, &[old_position], &mut loads, &mut evictions, 59)
+            .unwrap(),
+        StreamingStep::Waiting {
+            center: target_position,
+            blocked_position: target_position,
+        }
+    );
+    assert_eq!(
+        transition
+            .plan_step(window, &[old_position], &mut loads, &mut evictions, 60)
+            .unwrap(),
+        StreamingStep::LoadChunk {
+            center: target_position,
+            position: target_position,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(chunks.position(old_handle), Ok(old_position));
+}
+
+#[test]
 fn world_seed_load_recovers_from_a_corrupt_primary_metadata_file() {
     let temp = TempWorld::create();
     let mut storage = HostStorage::new(&temp.0);
