@@ -1,7 +1,7 @@
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::ChunkMesh;
 use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig};
-use rustcraft_core::streaming::ChunkWindow;
+use rustcraft_core::streaming::{ChunkWindow, StreamingTransition};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 use rustcraft_core::worldgen::LegacyWorldType;
 use rustcraft_core::worldgen::terrain::LegacyOverworldGenerator;
@@ -81,6 +81,10 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
     }));
 
     let window = ChunkWindow::new(1).unwrap();
+    let start_center = ChunkPos::new(0, 0);
+    let target_center = ChunkPos::new(1, 0);
+    let mut streaming = StreamingTransition::new(start_center);
+    streaming.begin(target_center);
     let mut resident_positions = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
     for (output, &handle) in resident_positions.iter_mut().zip(&handles) {
         *output = chunks.position(handle).unwrap();
@@ -89,7 +93,7 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
     let mut evictions = [ChunkPos::new(0, 0); 3];
     let transition = window
         .plan(
-            ChunkPos::new(1, 0),
+            target_center,
             &resident_positions[..handles.len()],
             &mut loads,
             &mut evictions,
@@ -97,6 +101,8 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
         .unwrap();
     assert_eq!(transition.load_count, 3);
     assert_eq!(transition.evict_count, 3);
+    assert_eq!(streaming.committed_center(), start_center);
+    assert_eq!(streaming.target_center(), Some(target_center));
 
     for position in &loads[..transition.load_count] {
         let handle = chunks.request_chunk(*position).unwrap();
@@ -121,7 +127,7 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
     }
     let commit = window
         .plan(
-            ChunkPos::new(1, 0),
+            target_center,
             &resident_positions[..handles.len()],
             &mut loads,
             &mut evictions,
@@ -129,6 +135,9 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
         .unwrap();
     assert_eq!(commit.load_count, 0);
     assert_eq!(commit.evict_count, 3);
+
+    let preflight_mesh_count = mesh_count_for_window(&chunks, &handles, window, target_center);
+    assert!(preflight_mesh_count <= RUNTIME_MESH_CAPACITY);
 
     let mut committed_handles = Vec::with_capacity(9);
     for handle in handles {
@@ -141,27 +150,44 @@ fn seed_three_radius_one_world_fits_runtime_and_has_safe_spawn() {
     }
     assert_eq!(committed_handles.len(), 9);
     assert!(committed_handles.iter().all(|&handle| {
-        window.contains(ChunkPos::new(1, 0), chunks.position(handle).unwrap())
+        window.contains(target_center, chunks.position(handle).unwrap())
             && chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready)
     }));
 
-    let mut committed_mesh_count = 0;
-    for &handle in &committed_handles {
+    let committed_mesh_count =
+        mesh_count_for_window(&chunks, &committed_handles, window, target_center);
+    assert!(committed_mesh_count <= RUNTIME_MESH_CAPACITY);
+    assert!(streaming.commit(target_center));
+    assert_eq!(streaming.committed_center(), target_center);
+    assert_eq!(streaming.target_center(), None);
+    println!("streamed_center=1,0 chunks=9 meshes={committed_mesh_count}");
+}
+
+fn mesh_count_for_window(
+    chunks: &ChunkStore,
+    handles: &[rustcraft_core::chunks::ChunkHandle],
+    window: ChunkWindow,
+    center: ChunkPos,
+) -> usize {
+    let mut count = 0;
+    for &handle in handles {
+        if !window.contains(center, chunks.position(handle).unwrap()) {
+            continue;
+        }
         for section_y in 0..16 {
             if chunks
                 .section_storage_kind(handle, section_y)
                 .unwrap()
-                .is_some()
+                .is_none()
             {
-                let mesh =
-                    ChunkMesh::build(&chunks, handle, section_y, MESH_VERTEX_BUDGET).unwrap();
-                committed_mesh_count += usize::from(!mesh.vertices().is_empty());
-                committed_mesh_count += usize::from(!mesh.cutout_vertices().is_empty());
+                continue;
             }
+            let mesh = ChunkMesh::build(chunks, handle, section_y, MESH_VERTEX_BUDGET).unwrap();
+            count += usize::from(!mesh.vertices().is_empty());
+            count += usize::from(!mesh.cutout_vertices().is_empty());
         }
     }
-    assert!(committed_mesh_count <= RUNTIME_MESH_CAPACITY);
-    println!("streamed_center=1,0 chunks=9 meshes={committed_mesh_count}");
+    count
 }
 
 fn find_safe_spawn(
