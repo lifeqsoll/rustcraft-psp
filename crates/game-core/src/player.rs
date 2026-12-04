@@ -1,10 +1,11 @@
 //! Fixed-tick first-person movement and camera foundation for the playable slice.
 //!
 //! The step distance and free-motion default are diagnostic, not Minecraft 1.5.2
-//! physics. The bounded collision path has reference-checked flat walking, vertical
-//! falling/landing, a one-tick grounded jump over full cubes, and one straight-stair
-//! step-height trace. Sprint, sneak, fluids, other step shapes, and full vanilla
-//! movement parity remain unimplemented.
+//! physics. The bounded collision path has reference-checked flat walking,
+//! vertical falling/landing, grounded jumping, one straight-stair step-height
+//! trace, and Creative flight input, momentum, and forward acceleration.
+//! Sneak-height transitions, sprint, fluids, ladders, ice, other step shapes,
+//! and full vanilla movement parity remain unimplemented.
 
 use crate::math::{Aabb, AabbMotion, DVec3, Ray, RayError, clip_aabb_movement};
 use crate::world::BlockPos;
@@ -29,6 +30,10 @@ const GROUND_ACCELERATION_FACTOR: f32 = 0.16277136;
 const GRAVITY_PER_TICK: f64 = 0.08_f32 as f64;
 const AIR_DRAG_PER_TICK: f64 = 0.98_f32 as f64;
 const JUMP_VELOCITY: f64 = 0.42_f32 as f64;
+const FLIGHT_SPEED: f32 = 0.05;
+const FLIGHT_VERTICAL_INPUT: f64 = 0.15_f32 as f64;
+const FLIGHT_VERTICAL_DRAG: f64 = 0.6;
+const DOUBLE_TAP_JUMP_TICKS: u8 = 7;
 const MOTION_EPSILON: f64 = 0.005;
 
 /// Device-independent movement and look intent applied for one fixed tick.
@@ -39,8 +44,10 @@ const MOTION_EPSILON: f64 = 0.005;
 pub struct PlayerInput {
     pub forward: i8,
     pub strafe: i8,
-    /// Jump held for this simulation tick. Only launches while grounded.
+    /// Jump held for this simulation tick. Also rises during Creative flight.
     pub jump: bool,
+    /// Sneak held for this simulation tick. Descends during Creative flight.
+    pub sneak: bool,
     /// One-tick sprint intent; movement physics does not yet apply sprint rules.
     pub sprint_requested: bool,
     /// Positive values turn left.
@@ -55,6 +62,7 @@ impl PlayerInput {
             forward,
             strafe,
             jump: false,
+            sneak: false,
             sprint_requested: false,
             yaw_delta,
             pitch_delta,
@@ -63,6 +71,11 @@ impl PlayerInput {
 
     pub const fn with_jump(mut self, jump: bool) -> Self {
         self.jump = jump;
+        self
+    }
+
+    pub const fn with_sneak(mut self, sneak: bool) -> Self {
+        self.sneak = sneak;
         self
     }
 
@@ -157,6 +170,10 @@ pub struct PlayerController {
     yaw_units: i32,
     pitch_units: i32,
     tick_index: u64,
+    flight_allowed: bool,
+    flying: bool,
+    previous_jump_held: bool,
+    double_tap_jump_timer: u8,
 }
 
 impl PlayerController {
@@ -192,6 +209,10 @@ impl PlayerController {
             yaw_units: 0,
             pitch_units: 0,
             tick_index: 0,
+            flight_allowed: false,
+            flying: false,
+            previous_jump_held: false,
+            double_tap_jump_timer: 0,
         })
     }
 
@@ -238,12 +259,13 @@ impl PlayerController {
         Ok(collision)
     }
 
-    /// Applies forward/strafe movement and bounded 1.5.2 collision and vertical cases.
+    /// Applies forward/strafe movement, bounded collision, and Creative flight.
     ///
-    /// Captured traces cover flat stone movement, falling/landing, one-tick grounded jump,
-    /// one straight stair orientation with 0.5-block step height, and rejection of a
-    /// two-block wall. Other stair states, block slipperiness, yaw parity, sprinting,
-    /// sneaking, fluids, ladders, and held-jump timing remain unmodeled.
+    /// Captured traces cover flat stone movement, falling/landing, one-tick grounded
+    /// jumping, one straight stair orientation with 0.5-block step height, rejection
+    /// of a two-block wall, and Creative double-tap flight with forward/up movement.
+    /// Sneak eye-height transitions, other stair states, block slipperiness, yaw parity,
+    /// sprinting, fluids, ladders, and complete held-jump parity remain unmodeled.
     pub fn tick_with_movement_physics(
         &mut self,
         input: PlayerInput,
@@ -257,8 +279,9 @@ impl PlayerController {
             .rem_euclid(FULL_TURN_UNITS) as i32;
         let pitch_units = (self.pitch_units + i32::from(input.pitch_delta))
             .clamp(-PLAYER_PITCH_LIMIT_UNITS, PLAYER_PITCH_LIMIT_UNITS);
+        let (flying, double_tap_jump_timer) = self.next_flight_state(input);
         let (acceleration_x, acceleration_z, horizontal_friction) =
-            self.horizontal_acceleration(input, yaw_units);
+            self.horizontal_acceleration(input, yaw_units, flying);
         // 1.5.2 MobEntity.mobTick clears each motion component below this threshold
         // before the entity applies its next movement step.
         let velocity = DVec3::new(
@@ -266,7 +289,11 @@ impl PlayerController {
             clear_small_motion(self.velocity.y),
             clear_small_motion(self.velocity.z),
         );
-        let requested_y = if input.jump && self.on_ground {
+        let requested_y = if flying {
+            velocity.y
+                + FLIGHT_VERTICAL_INPUT
+                    * (f64::from(u8::from(input.jump)) - f64::from(u8::from(input.sneak)))
+        } else if input.jump && self.on_ground {
             JUMP_VELOCITY
         } else {
             velocity.y
@@ -302,12 +329,16 @@ impl PlayerController {
             } else {
                 requested.x
             } * f64::from(horizontal_friction),
-            (if collision.collided_y {
-                0.0
+            if flying {
+                requested_y * FLIGHT_VERTICAL_DRAG
             } else {
-                requested.y
-            } - GRAVITY_PER_TICK)
-                * AIR_DRAG_PER_TICK,
+                (if collision.collided_y {
+                    0.0
+                } else {
+                    requested.y
+                } - GRAVITY_PER_TICK)
+                    * AIR_DRAG_PER_TICK
+            },
             if collision.collided_z {
                 0.0
             } else {
@@ -315,6 +346,9 @@ impl PlayerController {
             } * f64::from(horizontal_friction),
         );
         self.on_ground = collision.on_ground;
+        self.flying = flying && !collision.on_ground;
+        self.double_tap_jump_timer = double_tap_jump_timer;
+        self.previous_jump_held = input.jump;
         self.position = position;
         self.yaw_units = yaw_units;
         self.pitch_units = pitch_units;
@@ -347,6 +381,19 @@ impl PlayerController {
         self.tick_index
     }
 
+    /// Enables the 1.5.2 Creative flight ability for this controller.
+    pub fn set_flight_allowed(&mut self, allowed: bool) {
+        self.flight_allowed = allowed;
+        if !allowed {
+            self.flying = false;
+            self.double_tap_jump_timer = 0;
+        }
+    }
+
+    pub const fn is_flying(&self) -> bool {
+        self.flying
+    }
+
     /// Returns the swept player bounds for the next diagnostic horizontal step.
     ///
     /// A world broadphase can use this to collect every collision shape that might
@@ -363,7 +410,9 @@ impl PlayerController {
     pub fn swept_movement_collision_bounds(&self, input: PlayerInput) -> Result<Aabb, PlayerError> {
         let yaw_units = (i64::from(self.yaw_units) + i64::from(input.yaw_delta))
             .rem_euclid(FULL_TURN_UNITS) as i32;
-        let (acceleration_x, acceleration_z, _) = self.horizontal_acceleration(input, yaw_units);
+        let (flying, _) = self.next_flight_state(input);
+        let (acceleration_x, acceleration_z, _) =
+            self.horizontal_acceleration(input, yaw_units, flying);
         let velocity = DVec3::new(
             clear_small_motion(self.velocity.x),
             clear_small_motion(self.velocity.y),
@@ -371,7 +420,11 @@ impl PlayerController {
         );
         let displacement = DVec3::new(
             velocity.x + acceleration_x,
-            if input.jump && self.on_ground {
+            if flying {
+                velocity.y
+                    + FLIGHT_VERTICAL_INPUT
+                        * (f64::from(u8::from(input.jump)) - f64::from(u8::from(input.sneak)))
+            } else if input.jump && self.on_ground {
                 JUMP_VELOCITY
             } else {
                 velocity.y
@@ -382,7 +435,7 @@ impl PlayerController {
         let normal_sweep = bounds
             .swept(displacement)
             .map_err(|_| PlayerError::PositionOverflow)?;
-        if self.on_ground || displacement.y < 0.0 {
+        if (self.on_ground && !flying) || displacement.y < 0.0 {
             let step_sweep = bounds
                 .swept(DVec3::new(
                     displacement.x,
@@ -398,7 +451,27 @@ impl PlayerController {
         }
     }
 
-    fn horizontal_acceleration(&self, input: PlayerInput, yaw_units: i32) -> (f64, f64, f32) {
+    fn next_flight_state(&self, input: PlayerInput) -> (bool, u8) {
+        let mut flying = self.flying && self.flight_allowed;
+        let mut jump_timer = self.double_tap_jump_timer;
+        if self.flight_allowed && input.jump && !self.previous_jump_held {
+            if jump_timer == 0 {
+                jump_timer = DOUBLE_TAP_JUMP_TICKS;
+            } else {
+                flying = !flying;
+                jump_timer = 0;
+            }
+        }
+        jump_timer = jump_timer.saturating_sub(1);
+        (flying, jump_timer)
+    }
+
+    fn horizontal_acceleration(
+        &self,
+        input: PlayerInput,
+        yaw_units: i32,
+        flying: bool,
+    ) -> (f64, f64, f32) {
         let horizontal_friction = if self.on_ground {
             STONE_SLIPPERINESS * AIR_FRICTION
         } else {
@@ -408,6 +481,8 @@ impl PlayerController {
             let friction_squared = horizontal_friction * horizontal_friction;
             let friction_cubed = friction_squared * horizontal_friction;
             WALK_SPEED * (GROUND_ACCELERATION_FACTOR / friction_cubed)
+        } else if flying {
+            FLIGHT_SPEED
         } else {
             AIR_SPEED
         };

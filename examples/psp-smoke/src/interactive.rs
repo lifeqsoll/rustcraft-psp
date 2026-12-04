@@ -1029,6 +1029,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut lifecycle = PspLifecycle::register()?;
     let mut player =
         PlayerController::new_with_vertical_state(spawn, 0.0, true).map_err(player_error)?;
+    if cfg!(feature = "generated-world") {
+        player.set_flight_allowed(true);
+    }
     let mut collision_buffer = [Aabb::EMPTY; COLLISION_SHAPES];
     let mut target = None;
     let mut show_diagnostics = true;
@@ -1276,6 +1279,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 mapped.look_pitch_per_tick,
             )
             .with_jump(button_state.jump_requested())
+            .with_sneak(button_state.sneak_held())
             .with_sprint_request(button_state.sprint_requested());
             if player_input.sprint_requested {
                 log.line(
@@ -1319,9 +1323,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 }
                 Err(error) => return Err(collision_error(error)),
             };
+            let was_flying = player.is_flying();
             player
                 .tick_with_movement_physics(player_input, &collision_buffer[..count])
                 .map_err(player_error)?;
+            if player.is_flying() != was_flying {
+                log.line(
+                    storage,
+                    format_args!("player_flight,tick={tick},enabled={}", player.is_flying()),
+                );
+            }
 
             let interaction_edge_count = button_state.interaction_edge_count();
             let mut attack_edges = 0;

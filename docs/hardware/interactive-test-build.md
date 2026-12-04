@@ -23,8 +23,8 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | D-pad Left / Right | Select previous / next hotbar slot, wrapping across nine slots; the diagnostics line shows the selected slot |
 | Cross (×) | Use/place a stone block on the selected face (gameplay right-click) |
 | Circle (○) | Attack the selected block (gameplay left-click; one action per press in this test build) |
-| Square | Sneak input; sneak movement physics are not implemented in this test build |
-| Triangle | Jump |
+| Square | Sneak input; descends while Creative flight is enabled in the generated-world profile |
+| Triangle | Jump; while airborne in the generated-world profile, tap twice within seven simulation ticks to toggle Creative flight; hold to rise |
 | Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
 | L + R | Request inventory open/close; no inventory is available in this test build |
 | L + R + Triangle | Request dropping one item; no item stack is available in this test build |
@@ -72,6 +72,7 @@ Please record what actually happens; emulator results do not count as PSP result
 - Check the blocks, sky, crosshair, selection outline and diagnostics for corruption or missing parts.
 - Move with both the analog nub and D-pad; turn and look up/down with the listed buttons.
 - Check that Square + Cross still sneaks while placing/using, and Triangle + Circle still jumps while attacking.
+- In the generated-world flight build, jump once, tap Triangle again within seven simulation ticks, then confirm Triangle rises and Square descends. Tap twice again to turn flight off.
 - Walk, jump, land, and approach the walls and raised obstacles from more than one direction.
 - Cross the visible chunk seams in both the X and Z directions; look for gaps, disappearing faces or collision discontinuities.
 - Read available RAM, largest free block, eDRAM and TPS values from the overlay.
@@ -82,7 +83,7 @@ Please record what actually happens; emulator results do not count as PSP result
 
 ## Known limits and issue reports
 
-Only the four preloaded saved chunks are present; this build does not dynamically stream regions or load the saved player record. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Sneak physics, sprint acceleration/cancellation, terrain generation/streaming, persistence, remaining vanilla block shapes and materials, lighting, fluids, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. Stair/slab collision fixtures are host-only; the saved view may contain only the currently verified cube shapes. Grass tint is not biome-compatible, and the slab/stair tile assignments have not yet been compared against the complete mapped Java icon oracle. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
+Only the four preloaded saved chunks are present in the default build; it does not dynamically stream regions or load the saved player record. The separate generated-world profile creates a seed-3 3×3 region and enables reference-checked Creative flight. Hotbar slot changes are recorded, but there are no hotbar items. L+R and drop chords are recognized safely and recorded, but this test contains no inventory or item stacks. Quick Actions exposes only the working debug-overlay toggle; the pause overlay exposes only resume and safe exit. The sprint gesture is deterministic and covered on the host, but its timing remains provisional and the interactive build logs requests without changing movement speed. Ground sneak movement, sprint acceleration/cancellation, exact sneak-height transition, terrain generation/streaming, persistence, remaining vanilla block shapes and materials, lighting, fluids, survival rules, entities, redstone, dimensions, sound and full Minecraft menus are not implemented by this build. Stair/slab collision fixtures are host-only; the saved view may contain only the currently verified cube shapes. Grass tint is not biome-compatible, and the slab/stair tile assignments have not yet been compared against the complete mapped Java icon oracle. The player movement path is still a bounded compatibility slice. Physical button behavior, long-run stability, suspend/resume and visual quality have not been verified on the owner's PSP-3000.
 
 If it crashes or the picture is corrupt, report the PSP-3000 firmware, the step immediately before the problem, the button/input used, whether it reproduces, and whether the issue happened at a chunk boundary. Include the CSV if it was written and the EBOOT hash. Do not overwrite or delete any Minecraft save data; this test creates no Minecraft world saves.
 

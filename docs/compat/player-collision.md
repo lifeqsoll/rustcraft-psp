@@ -6,6 +6,8 @@ The private Feather Gen2 mapping record resolves the original client entity move
 
 The headless Java harness initializes the player at entity position `(0.5, 2.62, 0.5)`, with a player-sized box above a full-cube floor. Its wall scenario adds two vertically adjacent full-cube blocks covering X `[0,1]`, Y `[1,3]`, and Z `[3,4]`. The stair-step scenario uses original block ID 67, metadata 2, at `[0,1,2]`; its collision callback comes from the verified original client. It holds forward for 30 ticks, including two half-block rises through the stair and landing back on the floor. The fall scenario starts at feet Y=5 with no input. The flat-walk scenario starts on the floor and holds forward for 20 ticks. The jump scenario starts grounded, holds the mapped jump input for exactly tick 1, then releases it for 19 ticks. Sanitized CSV fixtures under `crates/game-core/tests/fixtures/` record position, velocity, AABB, input and contact flags. Rust matches every sample in the walk, fall, jump and stair-step traces within `1e-6`; the two-block wall trace also matches every sample and confirms that the step candidate is rejected. The source traces and exact JAR/mapping hashes remain in `.agent-private/` for reproducible regeneration.
 
+The Creative flight harness uses the verified `ClientPlayerEntity` (`bfj`), `EntityPlayer` (`sq`), and `PlayerAbilities` (`sn`) mappings. Its bytecode trace confirms the seven-tick double-tap window, `mayfly`/`flying` capability fields, default fly speed `0.05f`, and vertical momentum damping `0.6`. Sanitized per-tick fixtures cover takeoff, double-tap activation, sustained ascent, and forward flight. Rust matches all fixture positions and velocities within `1e-6`. A separate host test confirms Square-style sneak input descends while flight stays active. The first and last sneak ticks include a vanilla eye-height transition that is not yet modeled exactly; ordinary ground sneaking remains incomplete. No original implementation code is included in RustCraft.
+
 Rust's `player_collision` and `chunk_scene` integration tests check that:
 
 - downward motion into the captured floor is clipped to zero and reports ground contact;
@@ -14,6 +16,7 @@ Rust's `player_collision` and `chunk_scene` integration tests check that:
 - the collision-aware player step returns a wall-collision result;
 - vertical position, vertical velocity, AABB, vertical-collision, and grounded state match every captured falling tick;
 - grounded jump launch, low-motion apex handling, landing, position, velocity, AABB, and contact state match every captured one-shot jump tick;
+- Creative double-tap activation, forward acceleration, rising input, and retained flight velocity match every captured reference tick;
 - the player step height is `0.5f`; a straight stone stair ascent/second rise/landing matches every captured movement tick, and the two-block wall does not become climbable;
 - normal forward movement on a flat stone floor, including its air-to-ground transition, matches position, velocity, AABB, and collision state on every captured tick; and
 - the synthetic chunk query returns the raised block, rejects unloaded/unsupported/query-too-large cases, and drives the player into the raised block without passing through it.
