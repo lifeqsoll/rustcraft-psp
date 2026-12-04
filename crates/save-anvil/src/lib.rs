@@ -71,7 +71,8 @@ pub use transaction::{
     TransactionError, commit_region_write, read_region_snapshot_recovering, recover_region_write,
 };
 pub use world_directory::{
-    LegacyRegionPaths, LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError,
+    CreativeWorldCatalog, CreativeWorldSlot, CreativeWorldSlots, LegacyRegionPaths,
+    LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError,
 };
 pub use world_metadata::{
     LegacyWorldData, WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,

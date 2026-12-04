@@ -28,6 +28,16 @@ const REGION_DIR: &str = "region";
 const PLAYERS_DIR: &str = "players";
 const DATA_DIR: &str = "data";
 const MAX_PLAYER_NAME_BYTES: usize = 16;
+const CREATIVE_WORLD_SLOT_DIRECTORIES: [&str; 8] = [
+    "CREATIVE",
+    "CREATIVE_02",
+    "CREATIVE_03",
+    "CREATIVE_04",
+    "CREATIVE_05",
+    "CREATIVE_06",
+    "CREATIVE_07",
+    "CREATIVE_08",
+];
 
 /// Minecraft save paths for one world. The parent directory of `root` must
 /// already exist; [`create_layout`](Self::create_layout) creates the world and
@@ -98,6 +108,125 @@ impl LegacyRegionPaths {
 pub struct LegacyWorldOpen {
     pub seed: i64,
     pub created: bool,
+}
+
+/// Bounded world-list slot. Slot zero maps to the original `CREATIVE` save.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CreativeWorldSlot(u8);
+
+impl CreativeWorldSlot {
+    pub const fn new(index: u8) -> Option<Self> {
+        if index < CreativeWorldCatalog::SLOT_COUNT {
+            Some(Self(index))
+        } else {
+            None
+        }
+    }
+
+    pub const fn index(self) -> u8 {
+        self.0
+    }
+
+    pub const fn display_number(self) -> u8 {
+        self.0 + 1
+    }
+
+    const fn directory_name(self) -> &'static str {
+        CREATIVE_WORLD_SLOT_DIRECTORIES[self.0 as usize]
+    }
+}
+
+/// Fixed-capacity existence snapshot for the Creative world list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CreativeWorldSlots {
+    existing: [bool; CreativeWorldCatalog::SLOT_COUNT as usize],
+}
+
+impl CreativeWorldSlots {
+    pub const fn contains(self, slot: CreativeWorldSlot) -> bool {
+        self.existing[slot.0 as usize]
+    }
+
+    pub fn first_free(self) -> Option<CreativeWorldSlot> {
+        self.existing
+            .iter()
+            .position(|&exists| !exists)
+            .and_then(|index| CreativeWorldSlot::new(index as u8))
+    }
+}
+
+/// Safe bounded directory catalog for the generated Creative profile.
+///
+/// The first slot retains the pre-catalog `CREATIVE` path so existing saves
+/// remain loadable. Other slots use distinct sibling directories and are
+/// never created or replaced by scanning.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreativeWorldCatalog {
+    parent: String,
+}
+
+impl CreativeWorldCatalog {
+    pub const SLOT_COUNT: u8 = 8;
+
+    pub fn new(parent: &str) -> Result<Self, WorldDirectoryError> {
+        if parent.is_empty()
+            || parent.contains('\0')
+            || parent.contains('\\')
+            || parent.split('/').any(|part| part == "." || part == "..")
+        {
+            return Err(WorldDirectoryError::InvalidWorldPath);
+        }
+        let parent = trim_trailing_slashes(parent);
+        if parent.is_empty() || parent == "/" || parent.ends_with(':') {
+            return Err(WorldDirectoryError::InvalidWorldPath);
+        }
+        let probe = child_path(parent, CREATIVE_WORLD_SLOT_DIRECTORIES[0])?;
+        LegacyWorldPaths::new(&probe)?;
+        Ok(Self {
+            parent: copy_string(parent)?,
+        })
+    }
+
+    pub fn world_paths(
+        &self,
+        slot: CreativeWorldSlot,
+    ) -> Result<LegacyWorldPaths, WorldDirectoryError> {
+        LegacyWorldPaths::new(&child_path(&self.parent, slot.directory_name())?)
+    }
+
+    /// Lists only known slot directories. Existing files with a slot name are
+    /// not treated as worlds, and scanning never creates or deletes paths.
+    pub fn scan<S: Storage>(
+        &self,
+        storage: &mut S,
+    ) -> Result<CreativeWorldSlots, WorldDirectoryError> {
+        let directory = storage.open_dir(&self.parent)?;
+        let result = (|| {
+            let mut existing = [false; Self::SLOT_COUNT as usize];
+            let mut entry = DirectoryEntry::new();
+            loop {
+                if !storage.read_dir(directory, &mut entry)? {
+                    break;
+                }
+                if !entry.is_directory {
+                    continue;
+                }
+                for (index, name) in CREATIVE_WORLD_SLOT_DIRECTORIES.iter().enumerate() {
+                    if entry.name() == name.as_bytes() {
+                        existing[index] = true;
+                        break;
+                    }
+                }
+            }
+            Ok(CreativeWorldSlots { existing })
+        })();
+        let close = storage.close_dir(directory);
+        match (result, close) {
+            (Err(error), _) => Err(WorldDirectoryError::Storage(error)),
+            (Ok(_), Err(error)) => Err(WorldDirectoryError::Storage(error)),
+            (Ok(slots), Ok(())) => Ok(slots),
+        }
+    }
 }
 
 /// Invalid world paths, storage failures, or invalid world/player NBT.

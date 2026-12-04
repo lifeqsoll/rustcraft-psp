@@ -14,12 +14,12 @@ use rustcraft_platform_api::{
     DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage, write_all,
 };
 use rustcraft_save_anvil::{
-    CompressionKind, CompressionLimits, LegacyGeneratedChunkData, LegacyPlayerInventory,
-    LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldPaths,
-    NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
-    build_legacy_generated_chunk_nbt, commit_region_write, compress, encode,
-    export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
-    prepare_chunk_write, read_region_snapshot_recovering,
+    CompressionKind, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
+    LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
+    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldPaths, NamedTag, NbtLimits,
+    NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag, build_legacy_generated_chunk_nbt,
+    commit_region_write, compress, encode, export_chunk_block_arrays, import_region_chunk,
+    legacy_152_block_light_properties, prepare_chunk_write, read_region_snapshot_recovering,
 };
 
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
@@ -648,6 +648,47 @@ fn world_directory_initializes_once_and_reuses_its_saved_seed() {
         .unwrap();
     assert_eq!(second.seed, 3);
     assert!(!second.created);
+}
+
+#[test]
+fn creative_world_catalog_preserves_legacy_path_and_discovers_only_slot_directories() {
+    let temp = TempWorld::create();
+    fs::create_dir(temp.0.join("RustCraft")).unwrap();
+    fs::create_dir(temp.0.join("RustCraft/CREATIVE")).unwrap();
+    fs::create_dir(temp.0.join("RustCraft/CREATIVE_03")).unwrap();
+    fs::write(
+        temp.0.join("RustCraft/CREATIVE_02"),
+        b"not a world directory",
+    )
+    .unwrap();
+    fs::create_dir(temp.0.join("RustCraft/OTHER")).unwrap();
+
+    let mut storage = HostStorage::new(&temp.0);
+    let catalog = CreativeWorldCatalog::new("RustCraft").unwrap();
+    let worlds = catalog.scan(&mut storage).unwrap();
+
+    let legacy = CreativeWorldSlot::new(0).unwrap();
+    let second = CreativeWorldSlot::new(1).unwrap();
+    let third = CreativeWorldSlot::new(2).unwrap();
+    assert_eq!(
+        catalog.world_paths(legacy).unwrap().root(),
+        "RustCraft/CREATIVE"
+    );
+    assert_eq!(
+        catalog.world_paths(second).unwrap().root(),
+        "RustCraft/CREATIVE_02"
+    );
+    assert!(worlds.contains(legacy));
+    assert!(!worlds.contains(second));
+    assert!(worlds.contains(third));
+    assert_eq!(worlds.first_free(), Some(second));
+}
+
+#[test]
+fn creative_world_catalog_rejects_invalid_slot_and_parent_paths() {
+    assert!(CreativeWorldSlot::new(CreativeWorldCatalog::SLOT_COUNT).is_none());
+    assert!(CreativeWorldCatalog::new("").is_err());
+    assert!(CreativeWorldCatalog::new("RustCraft/../outside").is_err());
 }
 
 #[test]
