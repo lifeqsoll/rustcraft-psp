@@ -15,11 +15,12 @@ use rustcraft_platform_api::{
 };
 use rustcraft_save_anvil::{
     CompressionKind, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
-    LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
-    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldPaths, NamedTag, NbtLimits,
-    NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag, build_legacy_generated_chunk_nbt,
-    commit_region_write, compress, encode, export_chunk_block_arrays, import_region_chunk,
-    legacy_152_block_light_properties, prepare_chunk_write, read_region_snapshot_recovering,
+    LegacyChunkBlockArrays, LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
+    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacySectionBlockArrays, LegacyWorldPaths,
+    NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
+    build_legacy_generated_chunk_nbt, commit_region_write, compress, encode,
+    export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
+    prepare_chunk_write, read_region_snapshot_recovering,
 };
 
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
@@ -755,7 +756,24 @@ fn creative_catalog_creates_selected_slot_and_reopens_it_without_touching_legacy
             on_ground: false,
             fall_distance: 1.0,
         },
-        inventory: None,
+        inventory: Some(LegacyPlayerInventory {
+            slots: [
+                Some(LegacyPlayerItemStack {
+                    item_id: 1,
+                    count: 32,
+                    damage: 0,
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            selected_slot: 0,
+        }),
     };
     selected_paths
         .save_player_state(
@@ -764,6 +782,44 @@ fn creative_catalog_creates_selected_slot_and_reopens_it_without_touching_legacy
             selected_player,
             NbtLimits::DEFAULT,
             CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+
+    let saved_chunk_position = ChunkPos::new(-1, -1);
+    let expected_chunk = LegacyChunkBlockArrays {
+        position: saved_chunk_position,
+        sections: vec![LegacySectionBlockArrays {
+            y: 4,
+            blocks: vec![1; 4096],
+            data: vec![0; 2048],
+            add: None,
+        }],
+    };
+    let mut opacity_by_block_id = [0; 4096];
+    for (block_id, opacity) in opacity_by_block_id.iter_mut().enumerate().skip(1) {
+        if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
+            *opacity = properties.light_opacity;
+        }
+    }
+    let generated_document = build_legacy_generated_chunk_nbt(
+        vec![LegacyGeneratedChunkData {
+            blocks: expected_chunk.clone(),
+            biomes: vec![1; 256],
+        }],
+        19,
+        &opacity_by_block_id,
+        NbtLimits::DEFAULT,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    selected_paths
+        .save_chunk_document(
+            &mut storage,
+            saved_chunk_position,
+            &generated_document,
+            19,
+            RegionWriteLimits::DEFAULT,
         )
         .unwrap();
     drop(storage);
@@ -796,6 +852,26 @@ fn creative_catalog_creates_selected_slot_and_reopens_it_without_touching_legacy
             )
             .unwrap(),
         Some(selected_player)
+    );
+    let saved_region = reopened_selected
+        .load_region(
+            &mut reopened_storage,
+            RegionPos::new(-1, -1),
+            RegionLimits::DEFAULT,
+        )
+        .unwrap()
+        .unwrap();
+    let mut reopened_chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let imported =
+        import_region_chunk(&saved_region, saved_chunk_position, &mut reopened_chunks).unwrap();
+    for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+        reopened_chunks
+            .advance_lifecycle(imported.handle, next)
+            .unwrap();
+    }
+    assert_eq!(
+        export_chunk_block_arrays(&reopened_chunks, imported.handle).unwrap(),
+        expected_chunk
     );
 
     let reopened_legacy = reopened_catalog.world_paths(legacy_slot).unwrap();
