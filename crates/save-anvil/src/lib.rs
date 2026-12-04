@@ -1,8 +1,9 @@
 //! Bounded legacy Anvil/NBT primitives for offline world persistence.
 //!
 //! This codec slice implements bounded 1.5.2 NBT and compression, region
-//! validation, chunk import, and append-only record planning. File-level commit
-//! and recovery remain incomplete D02 work.
+//! validation, chunk import/export, append-only record planning, a journaled
+//! record transaction, and bounded region-compaction prototype. These storage
+//! operations are not yet connected to gameplay or full D02 save acceptance.
 
 #![no_std]
 
@@ -10,6 +11,7 @@ extern crate alloc;
 
 mod chunk_export;
 mod chunk_import;
+mod compaction;
 mod compression;
 mod region;
 mod transaction;
@@ -20,6 +22,7 @@ pub use chunk_export::{
 pub use chunk_import::{
     ChunkImportError, ChunkImportReport, ChunkSchemaError, SectionArrayField, import_region_chunk,
 };
+pub use compaction::{CompactionError, compact_region, recover_region_compaction};
 pub use compression::{CompressionError, CompressionKind, CompressionLimits, compress, decompress};
 pub use region::{
     RegionChunk, RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits,

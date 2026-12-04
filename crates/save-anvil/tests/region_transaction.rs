@@ -7,14 +7,17 @@ use rustcraft_platform_api::{
     DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage,
 };
 use rustcraft_save_anvil::{
-    CompressionKind, NamedTag, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
-    TransactionError, commit_region_write, prepare_chunk_write, recover_region_write,
+    CompactionError, CompressionKind, NamedTag, NbtString, RegionFile, RegionLimits,
+    RegionWriteLimits, Tag, TransactionError, commit_region_write, compact_region,
+    prepare_chunk_write, recover_region_compaction, recover_region_write,
 };
 
 const SECTOR_BYTES: usize = 4096;
 const REGION_PATH: &str = "WORLD/region/r.-2.-1.mca";
 const JOURNAL_PATH: &str = "WORLD/region/r.-2.-1.mca.journal";
 const JOURNAL_TEMP_PATH: &str = "WORLD/region/r.-2.-1.mca.journal.tmp";
+const COMPACT_TEMP_PATH: &str = "WORLD/region/r.-2.-1.mca.compact.tmp";
+const COMPACT_BACKUP_PATH: &str = "WORLD/region/r.-2.-1.mca.compact.bak";
 const TARGET: ChunkPos = ChunkPos::new(-33, -1);
 const NEIGHBOR: ChunkPos = ChunkPos::new(-34, -1);
 const JAVA_ZLIB: &[u8] = &[0x78, 0x9c, 0xe3, 0x62, 0x60, 0x60, 0, 0, 0, 0x2c, 0, 0x0b];
@@ -25,7 +28,9 @@ enum Failure {
     Write(usize),
     Flush(usize),
     Rename,
+    RenameAt(usize),
     Remove,
+    RemoveAt(usize),
 }
 
 struct MemoryFile {
@@ -51,6 +56,8 @@ struct MemoryStorage {
     max_io: usize,
     writes: usize,
     flushes: usize,
+    renames: usize,
+    removals: usize,
 }
 
 impl MemoryStorage {
@@ -66,6 +73,8 @@ impl MemoryStorage {
             max_io: usize::MAX,
             writes: 0,
             flushes: 0,
+            renames: 0,
+            removals: 0,
         }
     }
 
@@ -227,7 +236,8 @@ impl Storage for MemoryStorage {
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), PlatformError> {
-        if self.failure == Failure::Rename {
+        self.renames += 1;
+        if self.failure == Failure::Rename || self.failure == Failure::RenameAt(self.renames) {
             return Err(Self::io_error(Operation::Rename));
         }
         let Some(source) = self.files.iter().position(|file| file.path == from) else {
@@ -241,7 +251,8 @@ impl Storage for MemoryStorage {
     }
 
     fn remove_file(&mut self, path: &str) -> Result<(), PlatformError> {
-        if self.failure == Failure::Remove {
+        self.removals += 1;
+        if self.failure == Failure::Remove || self.failure == Failure::RemoveAt(self.removals) {
             return Err(Self::io_error(Operation::Remove));
         }
         let Some(index) = self.files.iter().position(|file| file.path == path) else {
@@ -294,6 +305,12 @@ fn initial_region() -> Vec<u8> {
     bytes
 }
 
+fn region_with_orphan_sectors() -> Vec<u8> {
+    let mut bytes = initial_region();
+    bytes.resize(5 * SECTOR_BYTES, 0xa5);
+    bytes
+}
+
 fn prepare(snapshot: &[u8]) -> rustcraft_save_anvil::RegionWritePlan {
     prepare_chunk_write(
         snapshot,
@@ -328,6 +345,32 @@ fn assert_new_chunk_is_present(bytes: &[u8]) {
     let untouched = region.chunk(neighbor.x(), neighbor.z()).unwrap().unwrap();
     assert_eq!(untouched.timestamp, 200);
     assert_eq!(untouched.compressed_data, JAVA_ZLIB);
+}
+
+fn assert_compacted_region_matches(source: &[u8], compacted: &[u8]) {
+    let source_region = RegionFile::parse(source, RegionLimits::DEFAULT).unwrap();
+    let compacted_region = RegionFile::parse(compacted, RegionLimits::DEFAULT).unwrap();
+    assert_eq!(compacted_region.sector_count(), 4);
+    for (x, z) in [(31, 31), (30, 31)] {
+        let before = source_region.chunk(x, z).unwrap().unwrap();
+        let after = compacted_region.chunk(x, z).unwrap().unwrap();
+        assert_eq!(after.timestamp, before.timestamp);
+        assert_eq!(after.compression, before.compression);
+        assert_eq!(after.compressed_data, before.compressed_data);
+    }
+}
+
+fn assert_valid_region_preserves_live_chunks(source: &[u8], recovered: &[u8]) {
+    let source_region = RegionFile::parse(source, RegionLimits::DEFAULT).unwrap();
+    let recovered_region = RegionFile::parse(recovered, RegionLimits::DEFAULT).unwrap();
+    assert!(matches!(recovered_region.sector_count(), 4 | 5));
+    for (x, z) in [(31, 31), (30, 31)] {
+        let before = source_region.chunk(x, z).unwrap().unwrap();
+        let after = recovered_region.chunk(x, z).unwrap().unwrap();
+        assert_eq!(after.timestamp, before.timestamp);
+        assert_eq!(after.compression, before.compression);
+        assert_eq!(after.compressed_data, before.compressed_data);
+    }
 }
 
 #[test]
@@ -480,4 +523,117 @@ fn refuses_to_replace_an_unrecovered_journal() {
         Err(TransactionError::ActiveJournal),
     );
     assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
+}
+
+#[test]
+fn compacts_orphan_sectors_and_preserves_live_chunk_payloads() {
+    let snapshot = region_with_orphan_sectors();
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    compact_region(
+        &mut storage,
+        REGION_PATH,
+        COMPACT_TEMP_PATH,
+        COMPACT_BACKUP_PATH,
+        &snapshot,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+
+    assert_compacted_region_matches(&snapshot, storage.get(REGION_PATH).unwrap());
+    assert!(storage.get(COMPACT_TEMP_PATH).is_none());
+    assert!(storage.get(COMPACT_BACKUP_PATH).is_none());
+}
+
+#[test]
+fn compaction_recovers_after_each_write_sync_and_swap_failure() {
+    let snapshot = region_with_orphan_sectors();
+    let mut successful = MemoryStorage::with_region(snapshot.clone());
+    compact_region(
+        &mut successful,
+        REGION_PATH,
+        COMPACT_TEMP_PATH,
+        COMPACT_BACKUP_PATH,
+        &snapshot,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+    let write_count = successful.writes;
+    let flush_count = successful.flushes;
+
+    let mut failures = Vec::new();
+    failures.extend((1..=write_count).map(Failure::Write));
+    failures.extend((1..=flush_count).map(Failure::Flush));
+    failures.extend([
+        Failure::RenameAt(1),
+        Failure::RenameAt(2),
+        Failure::RemoveAt(1),
+    ]);
+
+    for failure in failures {
+        let mut storage = MemoryStorage::with_region(snapshot.clone());
+        storage.failure = failure;
+        let result = compact_region(
+            &mut storage,
+            REGION_PATH,
+            COMPACT_TEMP_PATH,
+            COMPACT_BACKUP_PATH,
+            &snapshot,
+            RegionLimits::DEFAULT,
+        );
+        assert!(
+            result.is_err(),
+            "expected compaction failure at {failure:?}"
+        );
+
+        storage.failure = Failure::None;
+        recover_region_compaction(
+            &mut storage,
+            REGION_PATH,
+            COMPACT_TEMP_PATH,
+            COMPACT_BACKUP_PATH,
+            RegionLimits::DEFAULT,
+        )
+        .unwrap();
+        assert_valid_region_preserves_live_chunks(&snapshot, storage.get(REGION_PATH).unwrap());
+        assert!(storage.get(COMPACT_TEMP_PATH).is_none());
+        assert!(storage.get(COMPACT_BACKUP_PATH).is_none());
+    }
+}
+
+#[test]
+fn rejects_invalid_source_and_existing_compaction_sidecars_without_mutation() {
+    let snapshot = region_with_orphan_sectors();
+    let mut invalid = snapshot.clone();
+    invalid[0] = 1;
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    assert!(
+        compact_region(
+            &mut storage,
+            REGION_PATH,
+            COMPACT_TEMP_PATH,
+            COMPACT_BACKUP_PATH,
+            &invalid,
+            RegionLimits::DEFAULT,
+        )
+        .is_err()
+    );
+    assert_eq!(storage.get(REGION_PATH).unwrap(), snapshot);
+    assert!(storage.get(COMPACT_TEMP_PATH).is_none());
+
+    storage.files.push(MemoryFile {
+        path: COMPACT_TEMP_PATH.into(),
+        bytes: vec![0; SECTOR_BYTES],
+    });
+    assert_eq!(
+        compact_region(
+            &mut storage,
+            REGION_PATH,
+            COMPACT_TEMP_PATH,
+            COMPACT_BACKUP_PATH,
+            &snapshot,
+            RegionLimits::DEFAULT,
+        ),
+        Err(CompactionError::ActiveCompaction),
+    );
+    assert_eq!(storage.get(REGION_PATH).unwrap(), snapshot);
 }

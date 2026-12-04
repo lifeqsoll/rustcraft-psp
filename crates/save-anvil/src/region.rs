@@ -414,7 +414,7 @@ impl<'a> RegionFile<'a> {
     }
 }
 
-fn location(bytes: &[u8], index: usize) -> (u32, u8) {
+pub(crate) fn location(bytes: &[u8], index: usize) -> (u32, u8) {
     let start = index * 4;
     let record = &bytes[start..start + 4];
     let offset = u32::from_be_bytes([0, record[0], record[1], record[2]]);
