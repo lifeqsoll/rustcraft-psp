@@ -12,6 +12,7 @@ extern crate alloc;
 mod chunk_export;
 mod chunk_import;
 mod chunk_nbt;
+mod chunk_save;
 mod compaction;
 mod compression;
 mod region;
@@ -28,6 +29,7 @@ pub use chunk_nbt::{
     LegacyScheduledBlockTick, LegacySectionLightArrays, build_legacy_chunk_nbt,
     prepare_legacy_chunk_edit_write, rewrite_legacy_chunk_blocks_preserving_fields,
 };
+pub use chunk_save::{ChunkSaveError, commit_chunk_block_edit};
 pub use compaction::{CompactionError, compact_region, recover_region_compaction};
 pub use compression::{CompressionError, CompressionKind, CompressionLimits, compress, decompress};
 pub use region::{

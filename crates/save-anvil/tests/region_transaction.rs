@@ -9,10 +9,11 @@ use rustcraft_platform_api::{
     DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage,
 };
 use rustcraft_save_anvil::{
-    CompactionError, CompressionKind, LegacyChunkNbtMetadata, LegacySectionLightArrays, NamedTag,
-    NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag, TransactionError,
-    build_legacy_chunk_nbt, commit_region_write, compact_region, export_chunk_block_arrays,
-    import_region_chunk, prepare_chunk_write, recover_region_compaction, recover_region_write,
+    ChunkSaveError, CompactionError, CompressionKind, LegacyChunkNbtMetadata,
+    LegacySectionLightArrays, NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits,
+    RegionWriteLimits, Tag, TransactionError, build_legacy_chunk_nbt, commit_chunk_block_edit,
+    commit_region_write, compact_region, export_chunk_block_arrays, import_region_chunk,
+    prepare_chunk_write, recover_region_compaction, recover_region_write,
 };
 
 const SECTOR_BYTES: usize = 4096;
@@ -538,6 +539,209 @@ fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
         BlockQuery::Loaded(BlockState::from_raw(0x2002))
     );
     assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Ready));
+}
+
+#[test]
+#[ignore = "requires RUSTCRAFT_REFERENCE_REGION_DIR or RUSTCRAFT_REFERENCE_REGION to point to a verified private Minecraft 1.5.2 save"]
+fn commits_and_reloads_a_vanilla_chunk_edit_in_memory() {
+    let source = std::env::var_os("RUSTCRAFT_REFERENCE_REGION_DIR")
+        .or_else(|| std::env::var_os("RUSTCRAFT_REFERENCE_REGION"))
+        .expect("reference region file or directory path");
+    let source = std::path::PathBuf::from(source);
+    let source = if source.is_absolute() {
+        source
+    } else {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(source)
+    };
+    let region_path = if source.is_dir() {
+        let mut paths: Vec<_> = std::fs::read_dir(source)
+            .expect("list reference region directory")
+            .map(|entry| entry.expect("read region directory entry").path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "mca"))
+            .collect();
+        paths.sort();
+        paths
+            .into_iter()
+            .next()
+            .expect("reference region directory is nonempty")
+    } else {
+        source
+    };
+    let source_region = std::fs::read(&region_path).expect("read original region read-only");
+    let source_region_copy = source_region.clone();
+    let file_name = region_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("region filename is UTF-8");
+    let coordinates = file_name
+        .strip_prefix("r.")
+        .and_then(|name| name.strip_suffix(".mca"))
+        .expect("region filename has Anvil shape");
+    let (region_x, region_z) = coordinates
+        .split_once('.')
+        .expect("region filename contains two coordinates");
+    let region_position = RegionPos::new(
+        region_x.parse().expect("region X is an integer"),
+        region_z.parse().expect("region Z is an integer"),
+    );
+    let source_region_view = RegionFile::parse(&source_region, RegionLimits::DEFAULT).unwrap();
+    let mut selected = None;
+    'chunks: for local_z in 0..32 {
+        for local_x in 0..32 {
+            if source_region_view
+                .chunk(local_x, local_z)
+                .unwrap()
+                .is_some()
+            {
+                let x = region_position
+                    .x
+                    .checked_mul(32)
+                    .and_then(|x| x.checked_add(i32::from(local_x)))
+                    .expect("chunk X is representable");
+                let z = region_position
+                    .z
+                    .checked_mul(32)
+                    .and_then(|z| z.checked_add(i32::from(local_z)))
+                    .expect("chunk Z is representable");
+                selected = Some((
+                    ChunkPos::new(x, z),
+                    source_region_view
+                        .chunk(local_x, local_z)
+                        .unwrap()
+                        .unwrap()
+                        .timestamp,
+                ));
+                break 'chunks;
+            }
+        }
+    }
+    let (chunk_position, old_timestamp) = selected.expect("reference region contains a chunk");
+    let chunk_origin = chunk_position.block_origin().unwrap();
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 1)).unwrap();
+    let imported = import_region_chunk(&source_region, chunk_position, &mut chunks).unwrap();
+    for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+        chunks.advance_lifecycle(imported.handle, next).unwrap();
+    }
+    let mut edit_position = None;
+    let mut retained_block = None;
+    'blocks: for y in 0..256 {
+        for local_z in 0..16 {
+            for local_x in 0..16 {
+                let position = BlockPos::new(chunk_origin.x + local_x, y, chunk_origin.z + local_z);
+                let BlockQuery::Loaded(state) =
+                    chunks.resident_block(imported.handle, position).unwrap()
+                else {
+                    continue;
+                };
+                if state.raw() == 0 && edit_position.is_none() {
+                    edit_position = Some(position);
+                } else if state.raw() != 0 && retained_block.is_none() {
+                    retained_block = Some((position, state));
+                }
+                if edit_position.is_some() && retained_block.is_some() {
+                    break 'blocks;
+                }
+            }
+        }
+    }
+    let edit_position = edit_position.expect("saved section contains an air cell");
+    let (retained_position, retained_state) =
+        retained_block.expect("saved chunk contains a non-air block");
+    chunks
+        .set_block(edit_position, BlockState::from_raw(1))
+        .unwrap();
+    assert!(chunks.is_dirty(imported.handle).unwrap());
+
+    let mut copied_world = MemoryStorage::with_region(source_region.clone());
+    copied_world.failure = Failure::Write(1);
+    assert!(matches!(
+        commit_chunk_block_edit(
+            &mut chunks,
+            imported.handle,
+            &mut copied_world,
+            REGION_PATH,
+            JOURNAL_PATH,
+            JOURNAL_TEMP_PATH,
+            &source_region,
+            region_position,
+            Vec::new(),
+            old_timestamp.wrapping_add(1),
+            RegionWriteLimits::DEFAULT,
+        ),
+        Err(ChunkSaveError::Transaction(_))
+    ));
+    assert_eq!(chunks.lifecycle(imported.handle), Ok(ChunkLifecycle::Ready));
+    assert!(chunks.is_dirty(imported.handle).unwrap());
+    assert_eq!(
+        copied_world.get(REGION_PATH),
+        Some(source_region.as_slice())
+    );
+
+    copied_world.failure = Failure::None;
+    commit_chunk_block_edit(
+        &mut chunks,
+        imported.handle,
+        &mut copied_world,
+        REGION_PATH,
+        JOURNAL_PATH,
+        JOURNAL_TEMP_PATH,
+        &source_region,
+        region_position,
+        Vec::new(),
+        old_timestamp.wrapping_add(1),
+        RegionWriteLimits::DEFAULT,
+    )
+    .unwrap();
+    assert_eq!(chunks.lifecycle(imported.handle), Ok(ChunkLifecycle::Ready));
+    assert!(!chunks.is_dirty(imported.handle).unwrap());
+    assert!(copied_world.get(JOURNAL_PATH).is_none());
+
+    let edited_region = copied_world.get(REGION_PATH).unwrap();
+    let edited_region_view = RegionFile::parse(edited_region, RegionLimits::DEFAULT).unwrap();
+    for local_z in 0..32 {
+        for local_x in 0..32 {
+            let before = source_region_view.chunk(local_x, local_z).unwrap();
+            let after = edited_region_view.chunk(local_x, local_z).unwrap();
+            if (local_x, local_z) == {
+                let (_, local) = chunk_position.region_and_local();
+                (local.x(), local.z())
+            } {
+                assert_eq!(after.unwrap().timestamp, old_timestamp.wrapping_add(1));
+            } else {
+                assert_eq!(
+                    before.map(|record| (
+                        record.timestamp,
+                        record.compression,
+                        record.compressed_data
+                    )),
+                    after.map(|record| (
+                        record.timestamp,
+                        record.compression,
+                        record.compressed_data
+                    )),
+                );
+            }
+        }
+    }
+
+    let mut reloaded = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 1)).unwrap();
+    let reloaded_chunk = import_region_chunk(edited_region, chunk_position, &mut reloaded).unwrap();
+    assert_eq!(
+        reloaded
+            .resident_block(reloaded_chunk.handle, edit_position)
+            .unwrap(),
+        BlockQuery::Loaded(BlockState::from_raw(1))
+    );
+    assert_eq!(
+        reloaded
+            .resident_block(reloaded_chunk.handle, retained_position)
+            .unwrap(),
+        BlockQuery::Loaded(retained_state)
+    );
+    assert_eq!(source_region, source_region_copy);
 }
 
 #[test]
