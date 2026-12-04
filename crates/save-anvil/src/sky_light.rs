@@ -3,6 +3,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use rustcraft_core::chunks::SECTION_BLOCK_COUNT;
+use rustcraft_core::world::ChunkPos;
 
 use crate::{
     LegacyChunkBlockArrays, LegacyColumnSkylightError, LegacyHeightMapError,
@@ -13,7 +14,8 @@ use crate::{
 const SECTION_COUNT: usize = 16;
 const COLUMN_SIZE: usize = 16 * 16;
 const NIBBLE_BYTES: usize = SECTION_BLOCK_COUNT / 2;
-const MAX_QUEUED_BYTES: usize = SECTION_COUNT * SECTION_BLOCK_COUNT / 8;
+const CELLS_PER_CHUNK: usize = SECTION_COUNT * SECTION_BLOCK_COUNT;
+const MAX_LOADED_CHUNKS: usize = 9;
 
 /// Invalid input or bounded-allocation failure while rebuilding SkyLight.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +27,8 @@ pub enum LegacySkylightError {
     UnexpectedLightingSection(u8),
     MissingLightingSection(u8),
     InvalidLightingArrayLength(u8),
+    TooManyChunks,
+    DuplicateChunkPosition(ChunkPos),
     AllocationFailed,
 }
 
@@ -52,125 +56,230 @@ pub fn rebuild_legacy_skylight(
     lighting: &mut [LegacySectionLightArrays],
     opacity_by_block_id: &[u8; 4096],
 ) -> Result<(), LegacySkylightError> {
-    // Validate all shapes and allocate before mutating caller-owned light data.
-    rebuild_legacy_height_map(blocks, opacity_by_block_id)?;
-    let mut block_sections: [Option<&LegacySectionBlockArrays>; SECTION_COUNT] =
-        [None; SECTION_COUNT];
-    for section in &blocks.sections {
-        block_sections[usize::from(section.y)] = Some(section);
+    let mut loaded = [LegacySkylightChunk::new(blocks, lighting)];
+    rebuild_legacy_skylight_chunks(&mut loaded, opacity_by_block_id)
+}
+
+/// One loaded chunk's block and writable lighting arrays for a bounded window rebuild.
+pub struct LegacySkylightChunk<'a> {
+    pub blocks: &'a LegacyChunkBlockArrays,
+    pub lighting: &'a mut [LegacySectionLightArrays],
+}
+
+impl<'a> LegacySkylightChunk<'a> {
+    pub const fn new(
+        blocks: &'a LegacyChunkBlockArrays,
+        lighting: &'a mut [LegacySectionLightArrays],
+    ) -> Self {
+        Self { blocks, lighting }
+    }
+}
+
+struct ValidatedSkylightChunk<'a> {
+    position: ChunkPos,
+    block_sections: [Option<&'a LegacySectionBlockArrays>; SECTION_COUNT],
+    lighting_indices: [Option<usize>; SECTION_COUNT],
+}
+
+/// Rebuild SkyLight for a loaded chunk window and propagate across shared edges.
+///
+/// The input is limited to a 3×3 window (nine chunks). All block/light shapes,
+/// duplicate coordinates, and scratch allocations are checked before any
+/// section is changed. The helper first rebuilds each chunk's direct vertical
+/// field, then propagates through six face-neighbors across the supplied chunk
+/// positions. Missing chunks and omitted sections do not carry light. BlockLight
+/// is preserved.
+pub fn rebuild_legacy_skylight_chunks(
+    chunks: &mut [LegacySkylightChunk<'_>],
+    opacity_by_block_id: &[u8; 4096],
+) -> Result<(), LegacySkylightError> {
+    if chunks.len() > MAX_LOADED_CHUNKS {
+        return Err(LegacySkylightError::TooManyChunks);
+    }
+    if chunks.is_empty() {
+        return Ok(());
     }
 
-    let mut lighting_indices = [None; SECTION_COUNT];
-    for (index, section) in lighting.iter().enumerate() {
-        let section_y = usize::from(section.y);
-        if section_y >= SECTION_COUNT {
-            return Err(LegacySkylightError::InvalidLightingSectionY(section.y));
+    let mut validated = Vec::<ValidatedSkylightChunk<'_>>::new();
+    validated
+        .try_reserve_exact(chunks.len())
+        .map_err(|_| LegacySkylightError::AllocationFailed)?;
+    let mut queue_capacity = 0_usize;
+    for chunk in chunks.iter() {
+        let position = chunk.blocks.position;
+        if validated.iter().any(|prior| prior.position == position) {
+            return Err(LegacySkylightError::DuplicateChunkPosition(position));
         }
-        if lighting_indices[section_y].is_some() {
-            return Err(LegacySkylightError::DuplicateLightingSection(section.y));
+        rebuild_legacy_height_map(chunk.blocks, opacity_by_block_id)?;
+
+        let mut block_sections: [Option<&LegacySectionBlockArrays>; SECTION_COUNT] =
+            [None; SECTION_COUNT];
+        for section in &chunk.blocks.sections {
+            block_sections[usize::from(section.y)] = Some(section);
         }
-        if block_sections[section_y].is_none() {
-            return Err(LegacySkylightError::UnexpectedLightingSection(section.y));
+        let mut lighting_indices = [None; SECTION_COUNT];
+        for (light_index, section) in chunk.lighting.iter().enumerate() {
+            let section_y = usize::from(section.y);
+            if section_y >= SECTION_COUNT {
+                return Err(LegacySkylightError::InvalidLightingSectionY(section.y));
+            }
+            if lighting_indices[section_y].is_some() {
+                return Err(LegacySkylightError::DuplicateLightingSection(section.y));
+            }
+            if block_sections[section_y].is_none() {
+                return Err(LegacySkylightError::UnexpectedLightingSection(section.y));
+            }
+            if section.block_light.len() != NIBBLE_BYTES || section.sky_light.len() != NIBBLE_BYTES
+            {
+                return Err(LegacySkylightError::InvalidLightingArrayLength(section.y));
+            }
+            lighting_indices[section_y] = Some(light_index);
         }
-        if section.block_light.len() != NIBBLE_BYTES || section.sky_light.len() != NIBBLE_BYTES {
-            return Err(LegacySkylightError::InvalidLightingArrayLength(section.y));
+        for (section_y, section) in block_sections.iter().enumerate() {
+            if section.is_some() && lighting_indices[section_y].is_none() {
+                return Err(LegacySkylightError::MissingLightingSection(section_y as u8));
+            }
         }
-        lighting_indices[section_y] = Some(index);
-    }
-    for (section_y, section) in block_sections.iter().enumerate() {
-        if section.is_some() && lighting_indices[section_y].is_none() {
-            return Err(LegacySkylightError::MissingLightingSection(section_y as u8));
-        }
+        let chunk_capacity = chunk
+            .blocks
+            .sections
+            .len()
+            .checked_mul(SECTION_BLOCK_COUNT)
+            .ok_or(LegacySkylightError::AllocationFailed)?;
+        queue_capacity = queue_capacity
+            .checked_add(chunk_capacity)
+            .ok_or(LegacySkylightError::AllocationFailed)?;
+        validated.push(ValidatedSkylightChunk {
+            position,
+            block_sections,
+            lighting_indices,
+        });
     }
 
-    let queue_capacity = blocks
-        .sections
+    let max_positions = chunks
         .len()
-        .checked_mul(SECTION_BLOCK_COUNT)
+        .checked_mul(CELLS_PER_CHUNK)
         .ok_or(LegacySkylightError::AllocationFailed)?;
-    let mut queue = VecDeque::<u16>::new();
+    let mut queue = VecDeque::<u32>::new();
     queue
         .try_reserve_exact(queue_capacity)
         .map_err(|_| LegacySkylightError::AllocationFailed)?;
+    let queued_bytes = max_positions.div_ceil(8);
     let mut queued = Vec::new();
     queued
-        .try_reserve_exact(MAX_QUEUED_BYTES)
+        .try_reserve_exact(queued_bytes)
         .map_err(|_| LegacySkylightError::AllocationFailed)?;
-    queued.resize(MAX_QUEUED_BYTES, 0_u8);
+    queued.resize(queued_bytes, 0_u8);
 
-    rebuild_legacy_column_skylight(blocks, lighting, opacity_by_block_id)?;
+    // Pairing and shape validation above makes these calls infallible for the
+    // supplied arrays; each direct rebuild changes only its own SkyLight.
+    for chunk in chunks.iter_mut() {
+        rebuild_legacy_column_skylight(chunk.blocks, chunk.lighting, opacity_by_block_id)?;
+    }
 
-    // Seed only direct-light cells that can improve a neighbor. This avoids
-    // queuing every open-sky block in an otherwise fully lit chunk.
-    for (section_y, section) in block_sections.iter().enumerate() {
-        if section.is_none() {
-            continue;
-        }
-        let light_index = lighting_indices[section_y].expect("validated light section pairing");
-        for local_index in 0..SECTION_BLOCK_COUNT {
-            let light = get_nibble(&lighting[light_index].sky_light, local_index);
-            if light == 0 {
+    // Seed from current light values only where a neighbor in this loaded set
+    // can be improved. This includes direct sun columns at chunk boundaries.
+    for (chunk_index, chunk_data) in validated.iter().enumerate() {
+        for (section_y, section) in chunk_data.block_sections.iter().enumerate() {
+            if section.is_none() {
                 continue;
             }
-            let local_y = local_index / COLUMN_SIZE;
-            let column = local_index % COLUMN_SIZE;
-            let x = column % 16;
-            let z = column / 16;
-            let y = section_y * 16 + local_y;
-            let source_position = y * COLUMN_SIZE + column;
-            for (next_x, next_y, next_z) in neighbors(x, y, z) {
-                let Some((target_light_index, target_index, target_section)) =
-                    target_cell(next_x, next_y, next_z, &block_sections, &lighting_indices)
-                else {
+            let light_index =
+                chunk_data.lighting_indices[section_y].expect("validated light section pairing");
+            for local_index in 0..SECTION_BLOCK_COUNT {
+                let light = get_nibble(
+                    &chunks[chunk_index].lighting[light_index].sky_light,
+                    local_index,
+                );
+                if light == 0 {
                     continue;
-                };
-                let target_id = block_id_at(target_section, target_index);
-                let candidate =
-                    light.saturating_sub(opacity_by_block_id[usize::from(target_id)].max(1));
-                if candidate > get_nibble(&lighting[target_light_index].sky_light, target_index)
-                    && !is_queued(&queued, source_position)
-                {
-                    queue.push_back(source_position as u16);
-                    set_queued(&mut queued, source_position, true);
+                }
+                let local_y = local_index / COLUMN_SIZE;
+                let column = local_index % COLUMN_SIZE;
+                let x = column % 16;
+                let z = column / 16;
+                let y = section_y * 16 + local_y;
+                let local_position = y * COLUMN_SIZE + column;
+                let source_position = chunk_index * CELLS_PER_CHUNK + local_position;
+                for (next_x, next_y, next_z) in neighbors(x, y, z) {
+                    let Some((target_chunk, target_x, target_y, target_z)) =
+                        locate_neighbor(chunk_data.position, next_x, next_y, next_z, &validated)
+                    else {
+                        continue;
+                    };
+                    let Some((target_light_index, target_index, target_section)) =
+                        loaded_target_cell(target_x, target_y, target_z, &validated[target_chunk])
+                    else {
+                        continue;
+                    };
+                    let block_id = block_id_at(target_section, target_index);
+                    let candidate =
+                        light.saturating_sub(opacity_by_block_id[usize::from(block_id)].max(1));
+                    if candidate
+                        > get_nibble(
+                            &chunks[target_chunk].lighting[target_light_index].sky_light,
+                            target_index,
+                        )
+                        && !is_queued(&queued, source_position)
+                    {
+                        queue.push_back(source_position as u32);
+                        set_queued(&mut queued, source_position, true);
+                    }
                 }
             }
         }
     }
 
-    while let Some(position) = queue.pop_front() {
-        let position = usize::from(position);
-        set_queued(&mut queued, position, false);
-        let y = position / COLUMN_SIZE;
-        let column = position % COLUMN_SIZE;
+    while let Some(encoded) = queue.pop_front() {
+        let encoded = encoded as usize;
+        set_queued(&mut queued, encoded, false);
+        let chunk_index = encoded / CELLS_PER_CHUNK;
+        let local_position = encoded % CELLS_PER_CHUNK;
+        let y = local_position / COLUMN_SIZE;
+        let column = local_position % COLUMN_SIZE;
         let x = column % 16;
         let z = column / 16;
         let section_y = y / 16;
-        let light_index =
-            lighting_indices[section_y].expect("queued source belongs to a supplied light section");
+        let chunk_data = &validated[chunk_index];
+        let light_index = chunk_data.lighting_indices[section_y]
+            .expect("queued source belongs to a supplied light section");
         let source_index = (y % 16) * COLUMN_SIZE + column;
-        let light = get_nibble(&lighting[light_index].sky_light, source_index);
+        let light = get_nibble(
+            &chunks[chunk_index].lighting[light_index].sky_light,
+            source_index,
+        );
         if light <= 1 {
             continue;
         }
 
         for (next_x, next_y, next_z) in neighbors(x, y, z) {
-            let Some((target_light_index, target_index, target_section)) =
-                target_cell(next_x, next_y, next_z, &block_sections, &lighting_indices)
+            let Some((target_chunk, target_x, target_y, target_z)) =
+                locate_neighbor(chunk_data.position, next_x, next_y, next_z, &validated)
             else {
                 continue;
             };
-            let target_id = block_id_at(target_section, target_index);
-            let attenuation = opacity_by_block_id[usize::from(target_id)].max(1);
-            let candidate = light.saturating_sub(attenuation);
-            if candidate > get_nibble(&lighting[target_light_index].sky_light, target_index) {
+            let Some((target_light_index, target_index, target_section)) =
+                loaded_target_cell(target_x, target_y, target_z, &validated[target_chunk])
+            else {
+                continue;
+            };
+            let block_id = block_id_at(target_section, target_index);
+            let candidate = light.saturating_sub(opacity_by_block_id[usize::from(block_id)].max(1));
+            if candidate
+                > get_nibble(
+                    &chunks[target_chunk].lighting[target_light_index].sky_light,
+                    target_index,
+                )
+            {
                 set_nibble(
-                    &mut lighting[target_light_index].sky_light,
+                    &mut chunks[target_chunk].lighting[target_light_index].sky_light,
                     target_index,
                     candidate,
                 );
-                let target_position = next_y * COLUMN_SIZE + next_z * 16 + next_x;
+                let target_local_position = target_y * COLUMN_SIZE + target_z * 16 + target_x;
+                let target_position = target_chunk * CELLS_PER_CHUNK + target_local_position;
                 if !is_queued(&queued, target_position) {
-                    queue.push_back(target_position as u16);
+                    queue.push_back(target_position as u32);
                     set_queued(&mut queued, target_position, true);
                 }
             }
@@ -180,21 +289,49 @@ pub fn rebuild_legacy_skylight(
     Ok(())
 }
 
-fn target_cell<'a>(
+fn loaded_target_cell<'a>(
     x: usize,
     y: usize,
     z: usize,
-    block_sections: &[Option<&'a LegacySectionBlockArrays>; SECTION_COUNT],
-    lighting_indices: &[Option<usize>; SECTION_COUNT],
+    chunk: &ValidatedSkylightChunk<'a>,
 ) -> Option<(usize, usize, &'a LegacySectionBlockArrays)> {
     if x >= 16 || y >= SECTION_COUNT * 16 || z >= 16 {
         return None;
     }
     let section_y = y / 16;
-    let section = block_sections[section_y]?;
-    let light_index = lighting_indices[section_y]?;
+    let section = chunk.block_sections[section_y]?;
+    let light_index = chunk.lighting_indices[section_y]?;
     let local_index = (y % 16) * COLUMN_SIZE + z * 16 + x;
     Some((light_index, local_index, section))
+}
+
+fn locate_neighbor(
+    source: ChunkPos,
+    x: usize,
+    y: usize,
+    z: usize,
+    loaded: &[ValidatedSkylightChunk<'_>],
+) -> Option<(usize, usize, usize, usize)> {
+    if y >= SECTION_COUNT * 16 {
+        return None;
+    }
+    let (chunk_x, local_x) = if x == usize::MAX {
+        (source.x.checked_sub(1)?, 15)
+    } else if x >= 16 {
+        (source.x.checked_add(1)?, 0)
+    } else {
+        (source.x, x)
+    };
+    let (chunk_z, local_z) = if z == usize::MAX {
+        (source.z.checked_sub(1)?, 15)
+    } else if z >= 16 {
+        (source.z.checked_add(1)?, 0)
+    } else {
+        (source.z, z)
+    };
+    let position = ChunkPos::new(chunk_x, chunk_z);
+    let chunk_index = loaded.iter().position(|chunk| chunk.position == position)?;
+    Some((chunk_index, local_x, y, local_z))
 }
 
 fn block_id_at(section: &LegacySectionBlockArrays, index: usize) -> u16 {
