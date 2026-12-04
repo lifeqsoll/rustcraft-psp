@@ -354,6 +354,34 @@ impl<'a> RegionFile<'a> {
         self.sectors
     }
 
+    /// Whether unreferenced or oversized record sectors now cost at least as
+    /// much space as the live records. The two header sectors are included in
+    /// the live baseline; a small fixed slack avoids rewriting tiny regions.
+    pub fn should_compact(&self) -> Result<bool, RegionError> {
+        let mut live_sectors = 2_u32;
+        for local_z in 0..32 {
+            for local_x in 0..32 {
+                let Some(chunk) = self.chunk(local_x, local_z)? else {
+                    continue;
+                };
+                let record_bytes = chunk
+                    .compressed_data
+                    .len()
+                    .checked_add(5)
+                    .ok_or(RegionError::LengthOverflow)?;
+                let sectors = record_bytes
+                    .checked_add(REGION_SECTOR_BYTES - 1)
+                    .ok_or(RegionError::LengthOverflow)?
+                    / REGION_SECTOR_BYTES;
+                live_sectors = live_sectors
+                    .checked_add(u32::try_from(sectors).map_err(|_| RegionError::LengthOverflow)?)
+                    .ok_or(RegionError::LengthOverflow)?;
+            }
+        }
+        let orphaned_sectors = self.sectors.saturating_sub(live_sectors);
+        Ok(orphaned_sectors >= 8 && orphaned_sectors >= live_sectors)
+    }
+
     /// Get a chunk at local region coordinates. Its payload borrows the input
     /// region buffer and excludes both the length and compression bytes.
     pub fn chunk(&self, local_x: u8, local_z: u8) -> Result<Option<RegionChunk<'a>>, RegionError> {

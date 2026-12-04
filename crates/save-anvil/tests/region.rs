@@ -30,6 +30,18 @@ fn reads_location_timestamp_length_and_compression_without_copying_chunk_payload
 }
 
 #[test]
+fn detects_region_sector_slack_before_it_matches_live_record_space() {
+    let compact = region_fixture();
+    let region = RegionFile::parse(&compact, RegionLimits::DEFAULT).unwrap();
+    assert!(!region.should_compact().unwrap());
+
+    let mut with_orphans = compact;
+    with_orphans.resize(11 * 4096, 0);
+    let region = RegionFile::parse(&with_orphans, RegionLimits::DEFAULT).unwrap();
+    assert!(region.should_compact().unwrap());
+}
+
+#[test]
 fn rejects_malformed_file_sizes_locations_and_overlapping_sectors() {
     assert_eq!(
         RegionFile::parse(&[0; 8191], RegionLimits::DEFAULT),

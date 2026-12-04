@@ -464,6 +464,44 @@ impl InteractiveWorld {
                 region_position,
                 &region_paths,
             )?;
+            let should_compact = RegionFile::parse(
+                &self
+                    .region_cache
+                    .as_ref()
+                    .ok_or_else(|| invalid_error(Operation::Write))?
+                    .bytes,
+                RegionLimits::DEFAULT,
+            )
+            .map_err(|_| invalid_error(Operation::Write))?
+            .should_compact()
+            .map_err(|_| invalid_error(Operation::Write))?;
+            if should_compact {
+                paths
+                    .compact_region_from_snapshot(
+                        storage,
+                        region_position,
+                        &self
+                            .region_cache
+                            .as_ref()
+                            .ok_or_else(|| invalid_error(Operation::Write))?
+                            .bytes,
+                        RegionLimits::DEFAULT,
+                    )
+                    .map_err(|error| world_directory_error(error, Operation::Write))?;
+                if let Some(previous) = self.region_cache.take() {
+                    let bytes = u64::try_from(previous.bytes.len())
+                        .map_err(|_| invalid_error(Operation::Heap))?;
+                    drop(previous);
+                    heap.release(bytes)?;
+                }
+                ensure_region_cached_at(
+                    storage,
+                    heap,
+                    &mut self.region_cache,
+                    region_position,
+                    &region_paths,
+                )?;
+            }
             self.chunks
                 .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
                 .map_err(chunk_error)?;
@@ -1163,6 +1201,9 @@ fn ensure_region_cached_at(
     {
         return Ok(());
     }
+    paths
+        .recover_compaction(storage, RegionLimits::DEFAULT)
+        .map_err(|error| world_directory_error(error, Operation::Read))?;
     if let Some(previous) = cache.take() {
         let bytes =
             u64::try_from(previous.bytes.len()).map_err(|_| invalid_error(Operation::Heap))?;

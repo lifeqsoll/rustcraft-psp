@@ -523,10 +523,86 @@ fn generated_chunk_document_saves_and_reloads_through_world_directory_paths() {
             .region_exists(&mut storage, RegionPos::new(0, 0))
             .unwrap()
     );
+    let mut region = paths
+        .load_region(&mut storage, RegionPos::new(0, 0), RegionLimits::DEFAULT)
+        .unwrap()
+        .unwrap();
+    for timestamp in 18..30 {
+        paths
+            .save_chunk_document_from_snapshot(
+                &mut storage,
+                POSITION,
+                &document,
+                timestamp,
+                &region,
+                RegionWriteLimits::DEFAULT,
+            )
+            .unwrap();
+        region = paths
+            .load_region(&mut storage, RegionPos::new(0, 0), RegionLimits::DEFAULT)
+            .unwrap()
+            .unwrap();
+    }
+    let uncompact_len = region.len();
+    assert!(
+        RegionFile::parse(&region, RegionLimits::DEFAULT)
+            .unwrap()
+            .should_compact()
+            .unwrap()
+    );
+    paths
+        .compact_region_from_snapshot(
+            &mut storage,
+            RegionPos::new(0, 0),
+            &region,
+            RegionLimits::DEFAULT,
+        )
+        .unwrap();
+    region = paths
+        .load_region(&mut storage, RegionPos::new(0, 0), RegionLimits::DEFAULT)
+        .unwrap()
+        .unwrap();
+    assert!(region.len() < uncompact_len);
+    assert!(
+        !RegionFile::parse(&region, RegionLimits::DEFAULT)
+            .unwrap()
+            .should_compact()
+            .unwrap()
+    );
+    for timestamp in 30..55 {
+        paths
+            .save_chunk_document(
+                &mut storage,
+                POSITION,
+                &document,
+                timestamp,
+                RegionWriteLimits::DEFAULT,
+            )
+            .unwrap();
+    }
     let region = paths
         .load_region(&mut storage, RegionPos::new(0, 0), RegionLimits::DEFAULT)
         .unwrap()
         .unwrap();
+    assert!(
+        !RegionFile::parse(&region, RegionLimits::DEFAULT)
+            .unwrap()
+            .should_compact()
+            .unwrap()
+    );
+    let region_paths = paths.region_paths(RegionPos::new(0, 0)).unwrap();
+    fs::rename(
+        temp.0.join(region_paths.file()),
+        temp.0.join(region_paths.compaction_backup()),
+    )
+    .unwrap();
+    assert!(
+        paths
+            .region_exists(&mut storage, RegionPos::new(0, 0))
+            .unwrap()
+    );
+    assert!(temp.0.join(region_paths.file()).is_file());
+    assert!(!temp.0.join(region_paths.compaction_backup()).exists());
     let mut restored = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
     let imported = import_region_chunk(&region, POSITION, &mut restored).unwrap();
     for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {

@@ -10,13 +10,13 @@ use rustcraft_platform_api::{
 };
 
 use crate::{
-    CompressionError, CompressionKind, CompressionLimits, LegacyPlayerMotionError,
+    CompactionError, CompressionError, CompressionKind, CompressionLimits, LegacyPlayerMotionError,
     LegacyPlayerMotionState, LegacyWorldData, NamedTag, NbtError, NbtLimits, RegionError,
-    RegionLimits, RegionWriteError, RegionWriteLimits, Tag, TransactionError,
+    RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits, Tag, TransactionError,
     WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
-    build_legacy_player_state_dat, commit_region_write, decode, decompress,
+    build_legacy_player_state_dat, commit_region_write, compact_region, decode, decompress,
     legacy_session_lock_bytes, parse_legacy_player_motion_state, prepare_chunk_write,
-    read_region_snapshot_recovering,
+    read_region_snapshot_recovering, recover_region_compaction,
 };
 
 const LEVEL_DAT: &str = "level.dat";
@@ -49,6 +49,8 @@ pub struct LegacyRegionPaths {
     file: String,
     journal: String,
     journal_temp: String,
+    compaction_temp: String,
+    compaction_backup: String,
 }
 
 impl LegacyRegionPaths {
@@ -62,6 +64,31 @@ impl LegacyRegionPaths {
 
     pub fn journal_temp(&self) -> &str {
         &self.journal_temp
+    }
+
+    pub fn compaction_temp(&self) -> &str {
+        &self.compaction_temp
+    }
+
+    pub fn compaction_backup(&self) -> &str {
+        &self.compaction_backup
+    }
+
+    /// Recover an interrupted compacted-region swap before reading or writing
+    /// the region file.
+    pub fn recover_compaction<S: Storage>(
+        &self,
+        storage: &mut S,
+        limits: RegionLimits,
+    ) -> Result<(), WorldDirectoryError> {
+        recover_region_compaction(
+            storage,
+            &self.file,
+            &self.compaction_temp,
+            &self.compaction_backup,
+            limits,
+        )
+        .map_err(WorldDirectoryError::Compaction)
     }
 }
 
@@ -84,6 +111,7 @@ pub enum WorldDirectoryError {
     Region(RegionError),
     RegionWrite(RegionWriteError),
     Transaction(TransactionError),
+    Compaction(CompactionError),
     PrimaryAndBackupInvalid {
         primary: WorldFileReadError,
         backup: WorldFileReadError,
@@ -167,9 +195,12 @@ impl LegacyWorldPaths {
         write!(file_name, "r.{}.{}.mca", position.x, position.z)
             .map_err(|_| WorldDirectoryError::AllocationFailed)?;
         let file = child_path(&self.region, &file_name)?;
+        let journal = format_suffix(&file, ".journal")?;
         Ok(LegacyRegionPaths {
-            journal: format_suffix(&file, ".journal")?,
-            journal_temp: format_suffix(&format_suffix(&file, ".journal")?, ".tmp")?,
+            journal_temp: format_suffix(&journal, ".tmp")?,
+            compaction_temp: format_suffix(&file, ".compact.tmp")?,
+            compaction_backup: format_suffix(&file, ".compact.old")?,
+            journal,
             file,
         })
     }
@@ -181,6 +212,7 @@ impl LegacyWorldPaths {
         position: RegionPos,
     ) -> Result<bool, WorldDirectoryError> {
         let paths = self.region_paths(position)?;
+        paths.recover_compaction(storage, RegionLimits::DEFAULT)?;
         path_exists(storage, &paths.file)
     }
 
@@ -205,6 +237,7 @@ impl LegacyWorldPaths {
         limits: RegionLimits,
     ) -> Result<Option<Vec<u8>>, WorldDirectoryError> {
         let paths = self.region_paths(position)?;
+        paths.recover_compaction(storage, limits)?;
         if !path_exists(storage, &paths.file)? {
             return Ok(None);
         }
@@ -265,9 +298,20 @@ impl LegacyWorldPaths {
         let region_position = chunk_position.region_and_local().0;
         let paths = self.region_paths(region_position)?;
         ensure_empty_region_file(storage, &paths)?;
-        let snapshot = self
+        let mut snapshot = self
             .load_region(storage, region_position, limits.region)?
             .ok_or(WorldDirectoryError::Region(RegionError::InvalidFileSize))?;
+        let parsed =
+            RegionFile::parse(&snapshot, limits.region).map_err(WorldDirectoryError::Region)?;
+        if parsed
+            .should_compact()
+            .map_err(WorldDirectoryError::Region)?
+        {
+            self.compact_region_from_snapshot(storage, region_position, &snapshot, limits.region)?;
+            snapshot = self
+                .load_region(storage, region_position, limits.region)?
+                .ok_or(WorldDirectoryError::Region(RegionError::InvalidFileSize))?;
+        }
         self.save_chunk_document_from_snapshot(
             storage,
             chunk_position,
@@ -314,6 +358,28 @@ impl LegacyWorldPaths {
         )
         .map_err(WorldDirectoryError::Transaction)?;
         Ok(())
+    }
+
+    /// Compact a recovered region using the caller's current snapshot. The
+    /// caller must discard that snapshot after the successful swap and reload
+    /// it before another transaction.
+    pub fn compact_region_from_snapshot<S: Storage>(
+        &self,
+        storage: &mut S,
+        position: RegionPos,
+        snapshot: &[u8],
+        limits: RegionLimits,
+    ) -> Result<(), WorldDirectoryError> {
+        let paths = self.region_paths(position)?;
+        compact_region(
+            storage,
+            &paths.file,
+            &paths.compaction_temp,
+            &paths.compaction_backup,
+            snapshot,
+            limits,
+        )
+        .map_err(WorldDirectoryError::Compaction)
     }
 
     pub fn level_dat(&self) -> &str {
@@ -592,6 +658,7 @@ fn ensure_empty_region_file<S: Storage>(
     storage: &mut S,
     paths: &LegacyRegionPaths,
 ) -> Result<(), WorldDirectoryError> {
+    paths.recover_compaction(storage, RegionLimits::DEFAULT)?;
     if path_exists(storage, &paths.file)? {
         return Ok(());
     }
