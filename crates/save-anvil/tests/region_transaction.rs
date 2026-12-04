@@ -12,12 +12,12 @@ use rustcraft_platform_api::{
 };
 use rustcraft_save_anvil::{
     ChunkSaveError, CompactionError, CompressionKind, CompressionLimits, LegacyChunkNbtMetadata,
-    LegacyGeneratedChunkData, LegacySectionLightArrays, NamedTag, NbtLimits, NbtString, RegionFile,
-    RegionLimits, RegionWriteLimits, Tag, TransactionError, build_legacy_chunk_nbt,
-    build_legacy_generated_chunk_nbt, commit_chunk_block_edit_from_storage, commit_region_write,
-    compact_region, decode, decompress, export_chunk_block_arrays, import_region_chunk,
-    prepare_chunk_write, read_region_snapshot_recovering, recover_region_compaction,
-    recover_region_write,
+    LegacyGeneratedChunkData, LegacySectionLightArrays, LegacyWorldData, LegacyWorldPaths,
+    NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
+    TransactionError, build_legacy_chunk_nbt, build_legacy_generated_chunk_nbt,
+    commit_chunk_block_edit_from_storage, commit_region_write, compact_region, decode, decompress,
+    export_chunk_block_arrays, import_region_chunk, prepare_chunk_write,
+    read_region_snapshot_recovering, recover_region_compaction, recover_region_write,
 };
 
 const SECTOR_BYTES: usize = 4096;
@@ -736,6 +736,234 @@ fn seeded_base_terrain_anvil_records_roundtrip_with_computed_metadata() {
             export_chunk_block_arrays(&source, handles[index]).unwrap(),
             "generated block arrays changed at {position:?}"
         );
+    }
+}
+
+#[test]
+fn world_directory_rotates_metadata_and_player_backups_and_recovers_primary_corruption() {
+    let paths = LegacyWorldPaths::new("WORLD_META").unwrap();
+    let mut storage = MemoryStorage::with_region(vec![0; 2 * SECTOR_BYTES]);
+    paths.create_layout(&mut storage).unwrap();
+
+    let mut world = test_world_metadata(3);
+    paths
+        .save_world_data(
+            &mut storage,
+            world.clone(),
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    world.seed = 42;
+    paths
+        .save_world_data(
+            &mut storage,
+            world,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(
+        world_seed(
+            &paths
+                .load_world_data(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT,)
+                .unwrap()
+        ),
+        42
+    );
+
+    let corrupt = storage
+        .open(
+            paths.level_dat(),
+            OpenOptions {
+                read: false,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    rustcraft_platform_api::write_all(&mut storage, corrupt, &[0, 1, 2]).unwrap();
+    storage.flush(corrupt).unwrap();
+    storage.close(corrupt).unwrap();
+    assert_eq!(
+        world_seed(
+            &paths
+                .load_world_data(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT,)
+                .unwrap()
+        ),
+        3
+    );
+
+    let player_name = "OraclePlayer";
+    let first_player = vec![NamedTag::new(
+        NbtString::from_utf8("OnGround"),
+        Tag::Byte(1),
+    )];
+    paths
+        .save_player_data(
+            &mut storage,
+            player_name,
+            first_player,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    let second_player = vec![NamedTag::new(
+        NbtString::from_utf8("OnGround"),
+        Tag::Byte(0),
+    )];
+    paths
+        .save_player_data(
+            &mut storage,
+            player_name,
+            second_player,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(
+        tag_compound_field(
+            &paths
+                .load_player_data(
+                    &mut storage,
+                    player_name,
+                    NbtLimits::DEFAULT,
+                    CompressionLimits::DEFAULT,
+                )
+                .unwrap()
+                .payload,
+            "OnGround"
+        ),
+        &Tag::Byte(0)
+    );
+
+    let (player_path, _, _) = paths.player_paths(player_name).unwrap();
+    let corrupt_player = storage
+        .open(
+            &player_path,
+            OpenOptions {
+                read: false,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    rustcraft_platform_api::write_all(&mut storage, corrupt_player, &[0]).unwrap();
+    storage.flush(corrupt_player).unwrap();
+    storage.close(corrupt_player).unwrap();
+    assert_eq!(
+        tag_compound_field(
+            &paths
+                .load_player_data(
+                    &mut storage,
+                    player_name,
+                    NbtLimits::DEFAULT,
+                    CompressionLimits::DEFAULT,
+                )
+                .unwrap()
+                .payload,
+            "OnGround"
+        ),
+        &Tag::Byte(1)
+    );
+    assert!(matches!(
+        paths.player_paths("../outside"),
+        Err(rustcraft_save_anvil::WorldDirectoryError::InvalidPlayerName)
+    ));
+    paths
+        .write_session_lock(&mut storage, 0x0102_0304_0506_0708)
+        .unwrap();
+    assert_eq!(
+        storage.get(paths.session_lock()),
+        Some(&[1, 2, 3, 4, 5, 6, 7, 8][..])
+    );
+}
+
+#[test]
+fn world_directory_recovers_old_level_dat_if_staged_publish_fails() {
+    let paths = LegacyWorldPaths::new("WORLD_RECOVERY").unwrap();
+    let mut storage = MemoryStorage::with_region(vec![0; 2 * SECTOR_BYTES]);
+    paths.create_layout(&mut storage).unwrap();
+    paths
+        .save_world_data(
+            &mut storage,
+            test_world_metadata(3),
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+
+    storage.failure = Failure::RenameAt(storage.renames + 2);
+    assert!(
+        paths
+            .save_world_data(
+                &mut storage,
+                test_world_metadata(42),
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .is_err()
+    );
+    storage.failure = Failure::None;
+
+    let recovered = paths
+        .load_world_data(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        .unwrap();
+    assert_eq!(world_seed(&recovered), 3);
+    assert!(storage.get(paths.level_dat()).is_none());
+    assert!(storage.get(paths.level_dat_old()).is_some());
+}
+
+fn test_world_metadata(seed: i64) -> LegacyWorldData {
+    LegacyWorldData {
+        seed,
+        generator_name: NbtString::from_utf8("default"),
+        generator_version: 1,
+        generator_options: NbtString::default(),
+        game_type: 1,
+        map_features: true,
+        spawn_x: 0,
+        spawn_y: 65,
+        spawn_z: 0,
+        time: 0,
+        day_time: 0,
+        size_on_disk: 0,
+        last_played: 1_700_000_000_000,
+        level_name: NbtString::from_utf8("metadata test"),
+        version: 19133,
+        rain_time: 0,
+        raining: false,
+        thunder_time: 0,
+        thundering: false,
+        hardcore: false,
+        allow_commands: false,
+        initialized: true,
+        game_rules: Vec::new(),
+        player: None,
+    }
+}
+
+fn world_seed(root: &NamedTag) -> i64 {
+    let Tag::Compound(root_fields) = &root.payload else {
+        panic!("level.dat root is a compound");
+    };
+    let Tag::Compound(data_fields) = compound_field(root_fields, "Data") else {
+        panic!("Data is a compound");
+    };
+    match compound_field(data_fields, "RandomSeed") {
+        Tag::Long(value) => *value,
+        _ => panic!("Data.RandomSeed is a long"),
+    }
+}
+
+fn tag_compound_field<'a>(tag: &'a Tag, name: &str) -> &'a Tag {
+    match tag {
+        Tag::Compound(fields) => compound_field(fields, name),
+        _ => panic!("expected a compound before {name}"),
     }
 }
 

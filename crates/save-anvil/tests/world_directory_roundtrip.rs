@@ -1,4 +1,6 @@
 use std::fs;
+use std::fs::File as FsFile;
+use std::io::{Read, Seek, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,11 +9,14 @@ use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig};
 use rustcraft_core::world::{ChunkPos, RegionPos};
 use rustcraft_core::worldgen::LegacyWorldType;
 use rustcraft_core::worldgen::terrain::LegacyOverworldGenerator;
+use rustcraft_platform_api::{
+    DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage, write_all,
+};
 use rustcraft_save_anvil::{
-    CompressionKind, CompressionLimits, LegacyGeneratedChunkData, NbtLimits, NbtString, RegionFile,
-    RegionLimits, RegionWriteLimits, Tag, build_legacy_generated_chunk_nbt, build_legacy_level_dat,
-    build_legacy_player_dat, decode, decompress, export_chunk_block_arrays, import_region_chunk,
-    legacy_152_block_light_properties, legacy_session_lock_bytes, prepare_chunk_write,
+    CompressionLimits, LegacyGeneratedChunkData, LegacyWorldPaths, NbtLimits, NbtString,
+    RegionFile, RegionLimits, RegionWriteLimits, Tag, build_legacy_generated_chunk_nbt,
+    commit_region_write, export_chunk_block_arrays, import_region_chunk,
+    legacy_152_block_light_properties, prepare_chunk_write, read_region_snapshot_recovering,
 };
 
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
@@ -41,6 +46,173 @@ impl TempWorld {
 impl Drop for TempWorld {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct HostStorage {
+    root: PathBuf,
+    files: Vec<Option<FsFile>>,
+    directories: Vec<Option<fs::ReadDir>>,
+}
+
+impl HostStorage {
+    fn new(root: &std::path::Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            files: Vec::new(),
+            directories: Vec::new(),
+        }
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.root.join(path)
+    }
+
+    fn io_error(operation: Operation, error: std::io::Error) -> PlatformError {
+        PlatformError::new(
+            operation,
+            ErrorKind::Backend,
+            error.raw_os_error().unwrap_or(-1),
+        )
+    }
+
+    fn invalid(operation: Operation) -> PlatformError {
+        PlatformError::new(operation, ErrorKind::InvalidValue, 0)
+    }
+}
+
+impl Storage for HostStorage {
+    type File = usize;
+    type Directory = usize;
+
+    fn open(&mut self, path: &str, options: OpenOptions) -> Result<Self::File, PlatformError> {
+        if !options.is_valid() {
+            return Err(Self::invalid(Operation::Open));
+        }
+        let mut open = fs::OpenOptions::new();
+        open.read(options.read)
+            .write(options.write)
+            .create(options.create)
+            .truncate(options.truncate)
+            .append(options.append);
+        let file = open
+            .open(self.path(path))
+            .map_err(|error| Self::io_error(Operation::Open, error))?;
+        self.files.push(Some(file));
+        Ok(self.files.len() - 1)
+    }
+
+    fn read(&mut self, file: Self::File, output: &mut [u8]) -> Result<usize, PlatformError> {
+        self.files
+            .get_mut(file)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Self::invalid(Operation::Read))?
+            .read(output)
+            .map_err(|error| Self::io_error(Operation::Read, error))
+    }
+
+    fn write(&mut self, file: Self::File, input: &[u8]) -> Result<usize, PlatformError> {
+        self.files
+            .get_mut(file)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Self::invalid(Operation::Write))?
+            .write(input)
+            .map_err(|error| Self::io_error(Operation::Write, error))
+    }
+
+    fn seek(
+        &mut self,
+        file: Self::File,
+        offset: i64,
+        from: SeekFrom,
+    ) -> Result<u64, PlatformError> {
+        let origin = match from {
+            SeekFrom::Start => std::io::SeekFrom::Start(
+                u64::try_from(offset).map_err(|_| Self::invalid(Operation::Seek))?,
+            ),
+            SeekFrom::Current => std::io::SeekFrom::Current(offset),
+            SeekFrom::End => std::io::SeekFrom::End(offset),
+        };
+        self.files
+            .get_mut(file)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Self::invalid(Operation::Seek))?
+            .seek(origin)
+            .map_err(|error| Self::io_error(Operation::Seek, error))
+    }
+
+    fn flush(&mut self, file: Self::File) -> Result<(), PlatformError> {
+        self.files
+            .get_mut(file)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Self::invalid(Operation::Flush))?
+            .sync_all()
+            .map_err(|error| Self::io_error(Operation::Flush, error))
+    }
+
+    fn close(&mut self, file: Self::File) -> Result<(), PlatformError> {
+        self.files
+            .get_mut(file)
+            .and_then(Option::take)
+            .map(drop)
+            .ok_or_else(|| Self::invalid(Operation::Close))
+    }
+
+    fn open_dir(&mut self, path: &str) -> Result<Self::Directory, PlatformError> {
+        let directory = fs::read_dir(self.path(path))
+            .map_err(|error| Self::io_error(Operation::OpenDirectory, error))?;
+        self.directories.push(Some(directory));
+        Ok(self.directories.len() - 1)
+    }
+
+    fn read_dir(
+        &mut self,
+        directory: Self::Directory,
+        entry: &mut DirectoryEntry,
+    ) -> Result<bool, PlatformError> {
+        let reader = self
+            .directories
+            .get_mut(directory)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Self::invalid(Operation::ReadDirectory))?;
+        let Some(item) = reader.next() else {
+            return Ok(false);
+        };
+        let item = item.map_err(|error| Self::io_error(Operation::ReadDirectory, error))?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        entry.set_name(name.as_bytes())?;
+        entry.is_directory = item
+            .file_type()
+            .map_err(|error| Self::io_error(Operation::ReadDirectory, error))?
+            .is_dir();
+        entry.size_bytes = item
+            .metadata()
+            .map_err(|error| Self::io_error(Operation::ReadDirectory, error))?
+            .len();
+        Ok(true)
+    }
+
+    fn close_dir(&mut self, directory: Self::Directory) -> Result<(), PlatformError> {
+        self.directories
+            .get_mut(directory)
+            .and_then(Option::take)
+            .map(drop)
+            .ok_or_else(|| Self::invalid(Operation::CloseDirectory))
+    }
+
+    fn create_dir(&mut self, path: &str) -> Result<(), PlatformError> {
+        fs::create_dir(self.path(path))
+            .map_err(|error| Self::io_error(Operation::CreateDirectory, error))
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), PlatformError> {
+        fs::rename(self.path(from), self.path(to))
+            .map_err(|error| Self::io_error(Operation::Rename, error))
+    }
+
+    fn remove_file(&mut self, path: &str) -> Result<(), PlatformError> {
+        fs::remove_file(self.path(path)).map_err(|error| Self::io_error(Operation::Remove, error))
     }
 }
 
@@ -91,36 +263,51 @@ fn generated_world_files_and_anvil_chunk_reload_from_a_host_directory() {
         .expect("generated Anvil document for selected chunk");
 
     let temp = TempWorld::create();
-    let world_dir = temp.0.join("WORLD");
-    let region_dir = world_dir.join("region");
-    let player_dir = world_dir.join("players");
-    let data_dir = world_dir.join("data");
-    fs::create_dir_all(&region_dir).unwrap();
-    fs::create_dir_all(&player_dir).unwrap();
-    fs::create_dir_all(&data_dir).unwrap();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("WORLD").unwrap();
+    paths.create_layout(&mut storage).unwrap();
 
     let player_fields = vec![named("OnGround", Tag::Byte(1))];
-    let level_dat = build_legacy_level_dat(
-        world_data(player_fields.clone()),
-        NbtLimits::DEFAULT,
-        CompressionLimits::DEFAULT,
-    )
-    .unwrap();
-    let player_dat = build_legacy_player_dat(
-        player_fields,
-        NbtLimits::DEFAULT,
-        CompressionLimits::DEFAULT,
-    )
-    .unwrap();
-    fs::write(world_dir.join("level.dat"), level_dat).unwrap();
-    fs::write(
-        world_dir.join("session.lock"),
-        legacy_session_lock_bytes(1_700_000_000_123),
-    )
-    .unwrap();
-    fs::write(player_dir.join("OraclePlayer.dat"), player_dat).unwrap();
+    paths
+        .save_world_data(
+            &mut storage,
+            world_data(player_fields.clone()),
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    paths
+        .save_player_data(
+            &mut storage,
+            "OraclePlayer",
+            player_fields,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    paths
+        .write_session_lock(&mut storage, 1_700_000_000_123)
+        .unwrap();
 
     let empty_region = vec![0; 8192];
+    let region_path = format!("{}/r.0.0.mca", paths.region_dir());
+    let journal_path = format!("{region_path}.journal");
+    let journal_temp_path = format!("{journal_path}.tmp");
+    let region_file = storage
+        .open(
+            &region_path,
+            OpenOptions {
+                read: false,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    write_all(&mut storage, region_file, &empty_region).unwrap();
+    storage.flush(region_file).unwrap();
+    storage.close(region_file).unwrap();
     let plan = prepare_chunk_write(
         &empty_region,
         RegionPos::new(0, 0),
@@ -130,23 +317,20 @@ fn generated_world_files_and_anvil_chunk_reload_from_a_host_directory() {
         RegionWriteLimits::DEFAULT,
     )
     .unwrap();
-    let mut region_bytes = empty_region;
-    region_bytes.extend_from_slice(plan.append_sectors());
-    let header_entry = plan.header_index() * 4;
-    region_bytes[header_entry..header_entry + 4].copy_from_slice(&plan.location_entry());
-    let timestamp_entry = 4096 + header_entry;
-    region_bytes[timestamp_entry..timestamp_entry + 4].copy_from_slice(&plan.timestamp_entry());
-    let region_path = region_dir.join("r.0.0.mca");
-    fs::write(&region_path, region_bytes).unwrap();
-
-    let reloaded_level = fs::read(world_dir.join("level.dat")).unwrap();
-    let level_nbt = decompress(
-        &reloaded_level,
-        CompressionKind::Gzip,
-        CompressionLimits::DEFAULT,
+    commit_region_write(
+        &mut storage,
+        &region_path,
+        &journal_path,
+        &journal_temp_path,
+        &empty_region,
+        &plan,
+        RegionLimits::DEFAULT,
     )
     .unwrap();
-    let level = decode(&level_nbt, NbtLimits::DEFAULT).unwrap();
+
+    let level = paths
+        .load_world_data(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        .unwrap();
     assert_eq!(
         field(field(&level.payload, "Data"), "RandomSeed"),
         &Tag::Long(3)
@@ -160,26 +344,35 @@ fn generated_world_files_and_anvil_chunk_reload_from_a_host_directory() {
         Tag::Compound(fields) if fields.iter().any(|child| child.name == NbtString::from_utf8("Player"))
     ));
 
-    let reloaded_player = fs::read(player_dir.join("OraclePlayer.dat")).unwrap();
-    let player_nbt = decompress(
-        &reloaded_player,
-        CompressionKind::Gzip,
-        CompressionLimits::DEFAULT,
-    )
-    .unwrap();
-    let player = decode(&player_nbt, NbtLimits::DEFAULT).unwrap();
+    let player = paths
+        .load_player_data(
+            &mut storage,
+            "OraclePlayer",
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
     assert_eq!(field(&player.payload, "OnGround"), &Tag::Byte(1));
     assert_eq!(
-        fs::read(world_dir.join("session.lock")).unwrap(),
-        legacy_session_lock_bytes(1_700_000_000_123)
+        fs::read(temp.0.join(paths.session_lock())).unwrap(),
+        [0, 0, 1, 139, 207, 229, 104, 123]
     );
 
-    let loaded_region = fs::read(region_path).unwrap();
-    let region = RegionFile::parse(&loaded_region, RegionLimits::DEFAULT).unwrap();
+    let mut region_buffer = vec![0; RegionLimits::DEFAULT.max_file_bytes];
+    let region_length = read_region_snapshot_recovering(
+        &mut storage,
+        &region_path,
+        &journal_path,
+        &mut region_buffer,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+    let loaded_region = &region_buffer[..region_length];
+    let region = RegionFile::parse(loaded_region, RegionLimits::DEFAULT).unwrap();
     let (_, local) = SAVED_CHUNK.region_and_local();
     assert!(region.chunk(local.x(), local.z()).unwrap().is_some());
     let mut reloaded_chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
-    let imported = import_region_chunk(&loaded_region, SAVED_CHUNK, &mut reloaded_chunks).unwrap();
+    let imported = import_region_chunk(loaded_region, SAVED_CHUNK, &mut reloaded_chunks).unwrap();
     assert!(imported.non_air_blocks > 0);
     for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
         reloaded_chunks
