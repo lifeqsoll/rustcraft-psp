@@ -685,6 +685,149 @@ fn creative_world_catalog_preserves_legacy_path_and_discovers_only_slot_director
 }
 
 #[test]
+fn creative_catalog_creates_selected_slot_and_reopens_it_without_touching_legacy_or_import() {
+    let temp = TempWorld::create();
+    let parent = temp.0.join("RustCraft");
+    fs::create_dir(&parent).unwrap();
+    let imported_region = parent.join("WORLD/region/r.-1.-1.mca");
+    fs::create_dir_all(imported_region.parent().unwrap()).unwrap();
+    fs::write(&imported_region, b"read-only imported region fixture").unwrap();
+    let imported_bytes = fs::read(&imported_region).unwrap();
+
+    let mut storage = HostStorage::new(&temp.0);
+    let catalog = CreativeWorldCatalog::new("RustCraft").unwrap();
+    let legacy_slot = CreativeWorldSlot::new(0).unwrap();
+    let legacy_paths = catalog.world_paths(legacy_slot).unwrap();
+    let legacy_open = legacy_paths
+        .open_or_initialize_world(
+            &mut storage,
+            world_data(Vec::new()),
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert!(legacy_open.created);
+    assert_eq!(legacy_open.seed, 3);
+    let legacy_player = LegacyPlayerSaveState {
+        motion: LegacyPlayerMotionState {
+            position: [1.5, 68.0, -2.5],
+            motion: [0.0, 0.0, 0.0],
+            rotation: [45.0, 0.0],
+            on_ground: true,
+            fall_distance: 0.0,
+        },
+        inventory: None,
+    };
+    legacy_paths
+        .save_player_state(
+            &mut storage,
+            "RustCraft",
+            legacy_player,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    let legacy_level_before = fs::read(temp.0.join(legacy_paths.level_dat())).unwrap();
+
+    let initial_slots = catalog.scan(&mut storage).unwrap();
+    assert!(initial_slots.contains(legacy_slot));
+    let selected_slot = initial_slots.first_free().unwrap();
+    assert_eq!(selected_slot.index(), 1);
+    let selected_paths = catalog.world_paths(selected_slot).unwrap();
+    let selected_seed = -9_876_543_210;
+    let mut selected_world = world_data(Vec::new());
+    selected_world.seed = selected_seed;
+    let created = selected_paths
+        .open_or_initialize_world(
+            &mut storage,
+            selected_world,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert!(created.created);
+    assert_eq!(created.seed, selected_seed);
+    let selected_player = LegacyPlayerSaveState {
+        motion: LegacyPlayerMotionState {
+            position: [12.5, 74.0, 8.5],
+            motion: [0.01, -0.08, 0.0],
+            rotation: [180.0, -15.0],
+            on_ground: false,
+            fall_distance: 1.0,
+        },
+        inventory: None,
+    };
+    selected_paths
+        .save_player_state(
+            &mut storage,
+            "RustCraft",
+            selected_player,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    drop(storage);
+
+    let mut reopened_storage = HostStorage::new(&temp.0);
+    let reopened_catalog = CreativeWorldCatalog::new("RustCraft").unwrap();
+    let reopened_slots = reopened_catalog.scan(&mut reopened_storage).unwrap();
+    assert!(reopened_slots.contains(legacy_slot));
+    assert!(reopened_slots.contains(selected_slot));
+    let reopened_selected = reopened_catalog.world_paths(selected_slot).unwrap();
+    let mut replacement_defaults = world_data(Vec::new());
+    replacement_defaults.seed = 77;
+    let reopened = reopened_selected
+        .open_or_initialize_world(
+            &mut reopened_storage,
+            replacement_defaults.clone(),
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert!(!reopened.created);
+    assert_eq!(reopened.seed, selected_seed);
+    assert_eq!(
+        reopened_selected
+            .load_player_state(
+                &mut reopened_storage,
+                "RustCraft",
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .unwrap(),
+        Some(selected_player)
+    );
+
+    let reopened_legacy = reopened_catalog.world_paths(legacy_slot).unwrap();
+    let legacy_again = reopened_legacy
+        .open_or_initialize_world(
+            &mut reopened_storage,
+            replacement_defaults,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert!(!legacy_again.created);
+    assert_eq!(legacy_again.seed, 3);
+    assert_eq!(
+        reopened_legacy
+            .load_player_state(
+                &mut reopened_storage,
+                "RustCraft",
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .unwrap(),
+        Some(legacy_player)
+    );
+    assert_eq!(
+        fs::read(temp.0.join(reopened_legacy.level_dat())).unwrap(),
+        legacy_level_before
+    );
+    assert_eq!(fs::read(imported_region).unwrap(), imported_bytes);
+}
+
+#[test]
 fn creative_world_catalog_rejects_invalid_slot_and_parent_paths() {
     assert!(CreativeWorldSlot::new(CreativeWorldCatalog::SLOT_COUNT).is_none());
     assert!(CreativeWorldCatalog::new("").is_err());

@@ -60,6 +60,42 @@ fn owner_gameplay_layout_maps_cross_to_use_and_circle_to_attack() {
 }
 
 #[test]
+fn main_menu_routes_confirm_and_cancel_without_leaking_gameplay_actions() {
+    let mut mapper = ControllerMapper::default();
+    mapper.switch_context(InputContext::MainMenu, Buttons::NONE);
+
+    let up = press(&mut mapper, Buttons::UP, 0);
+    assert_eq!(up.menu_navigation, -1);
+    assert!(!up.menu_confirm && !up.menu_back);
+    assert_eq!(up.look_pitch_per_tick, 0);
+    release(&mut mapper, 1);
+
+    let down = press(&mut mapper, Buttons::DOWN, 2);
+    assert_eq!(down.menu_navigation, 1);
+    assert_eq!(down.look_pitch_per_tick, 0);
+    release(&mut mapper, 3);
+
+    let confirm = press(&mut mapper, Buttons::CROSS, 4);
+    assert!(confirm.menu_confirm);
+    assert!(!confirm.menu_back);
+    assert!(!confirm.use_pressed && !confirm.attack_pressed);
+
+    mapper.switch_context(InputContext::Gameplay, Buttons::CROSS);
+    let held_across_context = mapper.update(sample(Buttons::CROSS, Buttons::NONE, 128, 128), 5);
+    assert!(!held_across_context.use_held && !held_across_context.use_pressed);
+    release(&mut mapper, 6);
+    let gameplay_cross = press(&mut mapper, Buttons::CROSS, 7);
+    assert!(gameplay_cross.use_held && gameplay_cross.use_pressed);
+    assert!(!gameplay_cross.menu_confirm && !gameplay_cross.attack_pressed);
+
+    mapper.switch_context(InputContext::MainMenu, Buttons::NONE);
+    release(&mut mapper, 8);
+    let cancel = press(&mut mapper, Buttons::CIRCLE, 9);
+    assert!(cancel.menu_back);
+    assert!(!cancel.attack_held && !cancel.attack_pressed);
+}
+
+#[test]
 fn owner_gameplay_chords_support_sneak_build_and_jump_attack() {
     let mut mapper = ControllerMapper::default();
 
