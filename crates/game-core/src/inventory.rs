@@ -360,9 +360,10 @@ impl CreativeInventory {
     }
 
     pub fn tab_icon_state(self, tab: CreativeInventoryTab) -> Option<BlockState> {
-        let index = if matches!(tab, CreativeInventoryTab::All) {
-            1
-        } else if matches!(tab, CreativeInventoryTab::Decoration) {
+        let index = if matches!(
+            tab,
+            CreativeInventoryTab::All | CreativeInventoryTab::Decoration
+        ) {
             1
         } else {
             0
