@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::blocks::BlockState;
 use crate::packing::{PackedPalette, PaletteError};
-use crate::world::{BlockPos, ChunkPos};
+use crate::world::{BlockPos, ChunkPos, LocalBlockPos};
 
 pub const CHUNK_WIDTH: i32 = 16;
 pub const CHUNK_HEIGHT: i32 = 256;
@@ -14,6 +14,7 @@ pub const SECTION_EDGE: usize = 16;
 pub const SECTION_BLOCK_COUNT: usize = SECTION_EDGE * SECTION_EDGE * SECTION_EDGE;
 pub const SECTION_DENSE_BYTES: usize = SECTION_BLOCK_COUNT * core::mem::size_of::<BlockState>();
 pub const SECTIONS_PER_CHUNK: usize = 16;
+pub const LIGHT_NIBBLE_BYTES: usize = SECTION_BLOCK_COUNT / 2;
 
 const AIR: BlockState = BlockState::from_raw(0);
 
@@ -25,6 +26,10 @@ pub struct ChunkStoreConfig {
     /// Retained block-state payload bytes; temporary compaction scratch is separate.
     pub max_section_bytes: usize,
     pub max_generation_jobs: usize,
+    /// Maximum number of resident light sections, including uniform sections.
+    pub max_light_sections: usize,
+    /// Retained packed BlockLight and SkyLight payload bytes.
+    pub max_light_bytes: usize,
 }
 
 impl ChunkStoreConfig {
@@ -39,8 +44,28 @@ impl ChunkStoreConfig {
             max_sections,
             max_section_bytes,
             max_generation_jobs,
+            max_light_sections: 0,
+            max_light_bytes: 0,
         }
     }
+
+    /// Enables bounded runtime light storage without changing existing callers.
+    pub const fn with_light_budget(
+        mut self,
+        max_light_sections: usize,
+        max_light_bytes: usize,
+    ) -> Self {
+        self.max_light_sections = max_light_sections;
+        self.max_light_bytes = max_light_bytes;
+        self
+    }
+}
+
+/// The two packed legacy light channels stored for a section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LightChannel {
+    Block,
+    Sky,
 }
 
 /// A resident chunk's progress through loading, generation, and eviction.
@@ -104,6 +129,7 @@ pub struct ChunkMeshToken {
     handle: ChunkHandle,
     lifecycle: ChunkLifecycle,
     revision: u64,
+    light_revision: u64,
 }
 
 /// A generation job token. It is single-use and becomes stale after completion.
@@ -129,18 +155,23 @@ pub enum ChunkError {
     DuplicateChunkPosition,
     SectionCapacityFull,
     SectionBudgetExceeded,
+    LightSectionCapacityFull,
+    LightBudgetExceeded,
+    InvalidLightArrayLength,
     GenerationQueueFull,
     GenerationTicketExhausted,
     ChunkPinned,
     ChunkNotPinned,
     DirtyChunk,
     RevisionExhausted,
+    LightRevisionExhausted,
     InvalidTransition,
     InvalidSectionY,
     BlockOutOfBounds,
     SectionIndexOutOfBounds,
     StaleChunkHandle,
     StaleSectionHandle,
+    StaleLightSectionHandle,
     StaleGenerationJob,
     HandleGenerationExhausted,
     Palette(PaletteError),
@@ -157,6 +188,7 @@ pub struct ChunkStore {
     config: ChunkStoreConfig,
     chunks: Vec<ChunkSlot>,
     sections: SectionPool,
+    lights: LightSectionPool,
     generation_jobs: Vec<Option<GenerationJob>>,
     generation_head: usize,
     generation_len: usize,
@@ -176,6 +208,7 @@ impl ChunkStore {
         });
 
         let sections = SectionPool::new(config.max_sections, config.max_section_bytes)?;
+        let lights = LightSectionPool::new(config.max_light_sections, config.max_light_bytes)?;
 
         let mut generation_jobs = Vec::new();
         generation_jobs
@@ -187,6 +220,7 @@ impl ChunkStore {
             config,
             chunks,
             sections,
+            lights,
             generation_jobs,
             generation_head: 0,
             generation_len: 0,
@@ -287,14 +321,23 @@ impl ChunkStore {
             return Err(ChunkError::ChunkPinned);
         }
         let sections = chunk.sections;
+        let light_sections = chunk.light_sections;
         for section in sections.into_iter().flatten() {
             self.sections.can_free(section)?;
+        }
+        for section in light_sections.into_iter().flatten() {
+            self.lights.can_free(section)?;
         }
         for section in sections.into_iter().flatten() {
             self.sections.free(section)?;
         }
+        for section in light_sections.into_iter().flatten() {
+            self.lights.free(section)?;
+        }
         let chunk = self.chunk_mut(handle)?;
         chunk.sections = [None; SECTIONS_PER_CHUNK];
+        chunk.light_sections = [None; SECTIONS_PER_CHUNK];
+        chunk.dirty_light_sections = 0;
         chunk.lifecycle = ChunkLifecycle::Loading;
         chunk.active_job = None;
         chunk.last_failure = None;
@@ -418,6 +461,9 @@ impl ChunkStore {
                 .expect("resident chunk checked above");
             chunk.dirty = loading_handle.is_none();
             chunk.revision = next_revision;
+            if loading_handle.is_none() {
+                self.mark_light_dirty_around(position.chunk(), section_y, local);
+            }
         }
         Ok(())
     }
@@ -443,6 +489,7 @@ impl ChunkStore {
             handle: self.handle_for_slot(index),
             lifecycle: chunk.lifecycle,
             revision: chunk.revision,
+            light_revision: chunk.light_revision,
         })
     }
 
@@ -485,6 +532,9 @@ impl ChunkStore {
         }
         if next == ChunkLifecycle::Saving && !chunk.dirty {
             return Err(ChunkError::InvalidTransition);
+        }
+        if next == ChunkLifecycle::Lighting {
+            chunk.dirty_light_sections = u16::MAX;
         }
         chunk.lifecycle = next;
         Ok(())
@@ -688,6 +738,9 @@ impl ChunkStore {
         for section_handle in chunk.sections.into_iter().flatten() {
             self.sections.can_free(section_handle)?;
         }
+        for section_handle in chunk.light_sections.into_iter().flatten() {
+            self.lights.can_free(section_handle)?;
+        }
         Ok(())
     }
 
@@ -697,12 +750,16 @@ impl ChunkStore {
         let chunk = self.chunk(handle)?;
 
         let section_handles = chunk.sections;
+        let light_section_handles = chunk.light_sections;
         let next_generation = self.chunks[handle.slot]
             .generation
             .checked_add(1)
             .ok_or(ChunkError::HandleGenerationExhausted)?;
         for section_handle in section_handles.into_iter().flatten() {
             self.sections.free(section_handle)?;
+        }
+        for section_handle in light_section_handles.into_iter().flatten() {
+            self.lights.free(section_handle)?;
         }
         let slot = &mut self.chunks[handle.slot];
         slot.chunk = None;
@@ -774,12 +831,188 @@ impl ChunkStore {
         self.config.max_section_bytes
     }
 
+    /// Reads one 4-bit light value. A section without stored light is zero-filled.
+    pub fn section_light(
+        &self,
+        handle: ChunkHandle,
+        section_y: u8,
+        channel: LightChannel,
+        index: usize,
+    ) -> Result<u8, ChunkError> {
+        if usize::from(section_y) >= SECTIONS_PER_CHUNK {
+            return Err(ChunkError::InvalidSectionY);
+        }
+        if index >= SECTION_BLOCK_COUNT {
+            return Err(ChunkError::SectionIndexOutOfBounds);
+        }
+        let chunk = self.chunk(handle)?;
+        let Some(light_handle) = chunk.light_sections[usize::from(section_y)] else {
+            return Ok(0);
+        };
+        self.lights.get(light_handle, channel, index)
+    }
+
+    /// Replaces a section's packed BlockLight and SkyLight arrays atomically.
+    /// Uniform channels are retained as one nibble; nonuniform channels use
+    /// the vanilla 2048-byte nibble representation and count against the quota.
+    pub fn replace_section_lights(
+        &mut self,
+        handle: ChunkHandle,
+        section_y: u8,
+        block_light: &[u8],
+        sky_light: &[u8],
+    ) -> Result<(), ChunkError> {
+        if usize::from(section_y) >= SECTIONS_PER_CHUNK {
+            return Err(ChunkError::InvalidSectionY);
+        }
+        if block_light.len() != LIGHT_NIBBLE_BYTES || sky_light.len() != LIGHT_NIBBLE_BYTES {
+            return Err(ChunkError::InvalidLightArrayLength);
+        }
+        let chunk = self.chunk(handle)?;
+        if matches!(
+            chunk.lifecycle,
+            ChunkLifecycle::Saving | ChunkLifecycle::EvictPending
+        ) {
+            return Err(ChunkError::InvalidTransition);
+        }
+        let section_index = usize::from(section_y);
+        let previous = chunk.light_sections[section_index];
+        if let Some(light_handle) = previous {
+            if self.lights.matches(light_handle, block_light, sky_light)? {
+                return Ok(());
+            }
+        } else if LightSection::arrays_are_clear(block_light, sky_light) {
+            return Ok(());
+        }
+        let next_revision = chunk
+            .light_revision
+            .checked_add(1)
+            .ok_or(ChunkError::LightRevisionExhausted)?;
+        let replacement = self.lights.replace(previous, block_light, sky_light)?;
+        let chunk = self.chunk_mut(handle)?;
+        chunk.light_sections[section_index] = replacement;
+        chunk.light_revision = next_revision;
+        Ok(())
+    }
+
+    /// Copies packed channels into caller-owned buffers; absent channels read as zero.
+    pub fn copy_section_lights(
+        &self,
+        handle: ChunkHandle,
+        section_y: u8,
+        block_light: &mut [u8],
+        sky_light: &mut [u8],
+    ) -> Result<(), ChunkError> {
+        if usize::from(section_y) >= SECTIONS_PER_CHUNK {
+            return Err(ChunkError::InvalidSectionY);
+        }
+        if block_light.len() != LIGHT_NIBBLE_BYTES || sky_light.len() != LIGHT_NIBBLE_BYTES {
+            return Err(ChunkError::InvalidLightArrayLength);
+        }
+        let chunk = self.chunk(handle)?;
+        let Some(light_handle) = chunk.light_sections[usize::from(section_y)] else {
+            block_light.fill(0);
+            sky_light.fill(0);
+            return Ok(());
+        };
+        self.lights.copy(light_handle, block_light, sky_light)
+    }
+
+    /// Number of sections carrying runtime light data, including uniform sections.
+    pub fn light_section_count(&self) -> usize {
+        self.lights.allocated
+    }
+
+    /// Retained packed light payload bytes; uniform channels use no payload bytes.
+    pub fn light_bytes(&self) -> usize {
+        self.lights.used_bytes
+    }
+
+    pub fn light_byte_quota(&self) -> usize {
+        self.config.max_light_bytes
+    }
+
+    pub fn light_revision(&self, handle: ChunkHandle) -> Result<u64, ChunkError> {
+        Ok(self.chunk(handle)?.light_revision)
+    }
+
+    pub fn dirty_light_sections(&self, handle: ChunkHandle) -> Result<u16, ChunkError> {
+        Ok(self.chunk(handle)?.dirty_light_sections)
+    }
+
+    /// Clears only the sections successfully processed by a lighting update.
+    pub fn clear_dirty_light_sections(
+        &mut self,
+        handle: ChunkHandle,
+        completed: u16,
+    ) -> Result<(), ChunkError> {
+        let chunk = self.chunk_mut(handle)?;
+        chunk.dirty_light_sections &= !completed;
+        Ok(())
+    }
+
     fn find_chunk_slot(&self, position: ChunkPos) -> Option<usize> {
         self.chunks.iter().position(|slot| {
             slot.chunk
                 .as_ref()
                 .is_some_and(|chunk| chunk.position == position)
         })
+    }
+
+    fn mark_light_dirty_around(
+        &mut self,
+        position: ChunkPos,
+        section_y: usize,
+        local: LocalBlockPos,
+    ) {
+        let mut mask = 1_u16 << section_y;
+        let local_y = usize::from(local.y());
+        if local_y == 0 && section_y > 0 {
+            mask |= 1_u16 << (section_y - 1);
+        }
+        if local_y == SECTION_EDGE - 1 && section_y + 1 < SECTIONS_PER_CHUNK {
+            mask |= 1_u16 << (section_y + 1);
+        }
+        if let Some(slot) = self.find_chunk_slot(position)
+            && let Some(chunk) = self.chunks[slot].chunk.as_mut()
+        {
+            chunk.dirty_light_sections |= mask;
+        }
+
+        let x = local.x();
+        let z = local.z();
+        let mut neighbors = [None; 4];
+        if x == 0 {
+            neighbors[0] = position
+                .x
+                .checked_sub(1)
+                .map(|neighbor_x| ChunkPos::new(neighbor_x, position.z));
+        }
+        if x == (CHUNK_WIDTH as u8 - 1) {
+            neighbors[1] = position
+                .x
+                .checked_add(1)
+                .map(|neighbor_x| ChunkPos::new(neighbor_x, position.z));
+        }
+        if z == 0 {
+            neighbors[2] = position
+                .z
+                .checked_sub(1)
+                .map(|neighbor_z| ChunkPos::new(position.x, neighbor_z));
+        }
+        if z == (CHUNK_WIDTH as u8 - 1) {
+            neighbors[3] = position
+                .z
+                .checked_add(1)
+                .map(|neighbor_z| ChunkPos::new(position.x, neighbor_z));
+        }
+        for neighbor in neighbors.into_iter().flatten() {
+            if let Some(slot) = self.find_chunk_slot(neighbor)
+                && let Some(chunk) = self.chunks[slot].chunk.as_mut()
+            {
+                chunk.dirty_light_sections |= 1_u16 << section_y;
+            }
+        }
     }
 
     fn handle_for_slot(&self, index: usize) -> ChunkHandle {
@@ -819,11 +1052,14 @@ struct Chunk {
     position: ChunkPos,
     lifecycle: ChunkLifecycle,
     sections: [Option<SectionHandle>; SECTIONS_PER_CHUNK],
+    light_sections: [Option<LightSectionHandle>; SECTIONS_PER_CHUNK],
+    dirty_light_sections: u16,
     pin_count: u32,
     active_job: Option<u64>,
     last_failure: Option<GenerationFailure>,
     dirty: bool,
     revision: u64,
+    light_revision: u64,
 }
 
 impl Chunk {
@@ -832,17 +1068,26 @@ impl Chunk {
             position,
             lifecycle: ChunkLifecycle::Requested,
             sections: [None; SECTIONS_PER_CHUNK],
+            light_sections: [None; SECTIONS_PER_CHUNK],
+            dirty_light_sections: 0,
             pin_count: 0,
             active_job: None,
             last_failure: None,
             dirty: false,
             revision: 0,
+            light_revision: 0,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SectionHandle {
+    slot: usize,
+    generation: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LightSectionHandle {
     slot: usize,
     generation: u32,
 }
@@ -1034,6 +1279,324 @@ impl SectionPool {
 struct SectionSlot {
     generation: u32,
     section: Option<Section>,
+}
+
+struct LightSectionPool {
+    slots: Vec<LightSectionSlot>,
+    max_bytes: usize,
+    used_bytes: usize,
+    allocated: usize,
+}
+
+impl LightSectionPool {
+    fn new(capacity: usize, max_bytes: usize) -> Result<Self, ChunkError> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| ChunkError::AllocationFailed)?;
+        slots.resize_with(capacity, || LightSectionSlot {
+            generation: 1,
+            section: None,
+        });
+        Ok(Self {
+            slots,
+            max_bytes,
+            used_bytes: 0,
+            allocated: 0,
+        })
+    }
+
+    fn get(
+        &self,
+        handle: LightSectionHandle,
+        channel: LightChannel,
+        index: usize,
+    ) -> Result<u8, ChunkError> {
+        Ok(self.section(handle)?.channel(channel).get(index))
+    }
+
+    fn matches(
+        &self,
+        handle: LightSectionHandle,
+        block_light: &[u8],
+        sky_light: &[u8],
+    ) -> Result<bool, ChunkError> {
+        let section = self.section(handle)?;
+        Ok(section.block.matches(block_light) && section.sky.matches(sky_light))
+    }
+
+    fn copy(
+        &self,
+        handle: LightSectionHandle,
+        block_light: &mut [u8],
+        sky_light: &mut [u8],
+    ) -> Result<(), ChunkError> {
+        let section = self.section(handle)?;
+        section.block.copy_to(block_light);
+        section.sky.copy_to(sky_light);
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        handle: Option<LightSectionHandle>,
+        block_light: &[u8],
+        sky_light: &[u8],
+    ) -> Result<Option<LightSectionHandle>, ChunkError> {
+        if let Some(handle) = handle {
+            let old_bytes = self.section(handle)?.payload_bytes();
+            self.ensure_replacement(
+                old_bytes,
+                LightSection::payload_bytes_for(block_light, sky_light),
+            )?;
+        } else {
+            if LightSection::arrays_are_clear(block_light, sky_light) {
+                return Ok(None);
+            }
+            if !self.slots.iter().any(|slot| slot.section.is_none()) {
+                return Err(ChunkError::LightSectionCapacityFull);
+            }
+            self.ensure_growth(LightSection::payload_bytes_for(block_light, sky_light))?;
+        }
+        let replacement = LightSection::from_packed(block_light, sky_light)?;
+        let next_bytes = replacement.payload_bytes();
+        if let Some(handle) = handle {
+            let old_bytes = self.section(handle)?.payload_bytes();
+            let retained = self.ensure_replacement(old_bytes, next_bytes)?;
+            if replacement.is_clear() {
+                self.free(handle)?;
+                return Ok(None);
+            }
+            let section = self.section_mut(handle)?;
+            *section = replacement;
+            self.used_bytes = retained + next_bytes;
+            return Ok(Some(handle));
+        }
+
+        if replacement.is_clear() {
+            return Ok(None);
+        }
+        let slot_index = self
+            .slots
+            .iter()
+            .position(|slot| slot.section.is_none())
+            .ok_or(ChunkError::LightSectionCapacityFull)?;
+        self.ensure_growth(next_bytes)?;
+        let slot = &mut self.slots[slot_index];
+        let handle = LightSectionHandle {
+            slot: slot_index,
+            generation: slot.generation,
+        };
+        slot.section = Some(replacement);
+        self.used_bytes += next_bytes;
+        self.allocated += 1;
+        Ok(Some(handle))
+    }
+
+    fn free(&mut self, handle: LightSectionHandle) -> Result<(), ChunkError> {
+        self.can_free(handle)?;
+        let slot = self
+            .slots
+            .get_mut(handle.slot)
+            .ok_or(ChunkError::StaleLightSectionHandle)?;
+        let next_generation = slot
+            .generation
+            .checked_add(1)
+            .ok_or(ChunkError::HandleGenerationExhausted)?;
+        let section = slot
+            .section
+            .take()
+            .ok_or(ChunkError::StaleLightSectionHandle)?;
+        slot.generation = next_generation;
+        self.used_bytes -= section.payload_bytes();
+        self.allocated -= 1;
+        Ok(())
+    }
+
+    fn can_free(&self, handle: LightSectionHandle) -> Result<(), ChunkError> {
+        let Some(slot) = self.slots.get(handle.slot) else {
+            return Err(ChunkError::StaleLightSectionHandle);
+        };
+        if slot.generation != handle.generation || slot.section.is_none() {
+            return Err(ChunkError::StaleLightSectionHandle);
+        }
+        if slot.generation.checked_add(1).is_none() {
+            return Err(ChunkError::HandleGenerationExhausted);
+        }
+        Ok(())
+    }
+
+    fn ensure_growth(&self, growth: usize) -> Result<(), ChunkError> {
+        if self
+            .used_bytes
+            .checked_add(growth)
+            .is_none_or(|required| required > self.max_bytes)
+        {
+            return Err(ChunkError::LightBudgetExceeded);
+        }
+        Ok(())
+    }
+
+    fn ensure_replacement(
+        &self,
+        current_bytes: usize,
+        replacement_bytes: usize,
+    ) -> Result<usize, ChunkError> {
+        let retained = self
+            .used_bytes
+            .checked_sub(current_bytes)
+            .ok_or(ChunkError::LightBudgetExceeded)?;
+        if retained
+            .checked_add(replacement_bytes)
+            .is_none_or(|required| required > self.max_bytes)
+        {
+            return Err(ChunkError::LightBudgetExceeded);
+        }
+        Ok(retained)
+    }
+
+    fn section(&self, handle: LightSectionHandle) -> Result<&LightSection, ChunkError> {
+        let Some(slot) = self.slots.get(handle.slot) else {
+            return Err(ChunkError::StaleLightSectionHandle);
+        };
+        if slot.generation != handle.generation {
+            return Err(ChunkError::StaleLightSectionHandle);
+        }
+        slot.section
+            .as_ref()
+            .ok_or(ChunkError::StaleLightSectionHandle)
+    }
+
+    fn section_mut(&mut self, handle: LightSectionHandle) -> Result<&mut LightSection, ChunkError> {
+        let Some(slot) = self.slots.get_mut(handle.slot) else {
+            return Err(ChunkError::StaleLightSectionHandle);
+        };
+        if slot.generation != handle.generation {
+            return Err(ChunkError::StaleLightSectionHandle);
+        }
+        slot.section
+            .as_mut()
+            .ok_or(ChunkError::StaleLightSectionHandle)
+    }
+}
+
+struct LightSectionSlot {
+    generation: u32,
+    section: Option<LightSection>,
+}
+
+struct LightSection {
+    block: PackedLight,
+    sky: PackedLight,
+}
+
+impl LightSection {
+    fn from_packed(block_light: &[u8], sky_light: &[u8]) -> Result<Self, ChunkError> {
+        Ok(Self {
+            block: PackedLight::from_bytes(block_light)?,
+            sky: PackedLight::from_bytes(sky_light)?,
+        })
+    }
+
+    fn arrays_are_clear(block_light: &[u8], sky_light: &[u8]) -> bool {
+        block_light.iter().all(|byte| *byte == 0) && sky_light.iter().all(|byte| *byte == 0)
+    }
+
+    fn payload_bytes_for(block_light: &[u8], sky_light: &[u8]) -> usize {
+        PackedLight::payload_bytes_for(block_light) + PackedLight::payload_bytes_for(sky_light)
+    }
+
+    fn is_clear(&self) -> bool {
+        self.block.is_uniform(0) && self.sky.is_uniform(0)
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.block.payload_bytes() + self.sky.payload_bytes()
+    }
+
+    fn channel(&self, channel: LightChannel) -> &PackedLight {
+        match channel {
+            LightChannel::Block => &self.block,
+            LightChannel::Sky => &self.sky,
+        }
+    }
+}
+
+enum PackedLight {
+    Uniform(u8),
+    Dense(Vec<u8>),
+}
+
+impl PackedLight {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, ChunkError> {
+        let Some(&first) = bytes.first() else {
+            return Err(ChunkError::InvalidLightArrayLength);
+        };
+        if bytes.iter().all(|byte| *byte == first) && first & 0x0f == first >> 4 {
+            return Ok(Self::Uniform(first & 0x0f));
+        }
+        let mut dense = Vec::new();
+        dense
+            .try_reserve_exact(LIGHT_NIBBLE_BYTES)
+            .map_err(|_| ChunkError::AllocationFailed)?;
+        dense.extend_from_slice(bytes);
+        Ok(Self::Dense(dense))
+    }
+
+    fn get(&self, index: usize) -> u8 {
+        match self {
+            Self::Uniform(value) => *value,
+            Self::Dense(bytes) => nibble_get(bytes, index),
+        }
+    }
+
+    fn matches(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Uniform(value) => bytes.iter().all(|byte| *byte == ((*value << 4) | *value)),
+            Self::Dense(current) => current == bytes,
+        }
+    }
+
+    fn copy_to(&self, output: &mut [u8]) {
+        match self {
+            Self::Uniform(value) => output.fill((*value << 4) | *value),
+            Self::Dense(bytes) => output.copy_from_slice(bytes),
+        }
+    }
+
+    fn is_uniform(&self, target: u8) -> bool {
+        match self {
+            Self::Uniform(value) => *value == target,
+            Self::Dense(bytes) => bytes.iter().all(|byte| *byte == ((target << 4) | target)),
+        }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Uniform(_) => 0,
+            Self::Dense(bytes) => bytes.len(),
+        }
+    }
+
+    fn payload_bytes_for(bytes: &[u8]) -> usize {
+        let Some(&first) = bytes.first() else {
+            return 0;
+        };
+        if bytes.iter().all(|byte| *byte == first) && first & 0x0f == first >> 4 {
+            0
+        } else {
+            LIGHT_NIBBLE_BYTES
+        }
+    }
+}
+
+fn nibble_get(bytes: &[u8], index: usize) -> u8 {
+    let byte = bytes[index / 2];
+    if index & 1 == 0 {
+        byte & 0x0f
+    } else {
+        byte >> 4
+    }
 }
 
 struct Section {

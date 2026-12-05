@@ -66,6 +66,8 @@ const CHUNK_WINDOW_SIDE: usize = CHUNK_WINDOW_RADIUS as usize * 2 + 1;
 const CHUNK_WINDOW_CHUNKS: usize = CHUNK_WINDOW_SIDE * CHUNK_WINDOW_SIDE;
 const STREAM_STEP_CHUNKS: usize = CHUNK_WINDOW_SIDE;
 const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
+const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
+const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 2;
@@ -449,7 +451,8 @@ impl InteractiveWorld {
             RESIDENT_CHUNKS * 16,
             RESIDENT_CHUNKS * 16 * 8192,
             RESIDENT_CHUNKS,
-        ))
+        )
+        .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES))
         .map_err(chunk_error)?;
         let mut chunk_handles = Vec::new();
         chunk_handles
@@ -539,7 +542,8 @@ impl InteractiveWorld {
             RESIDENT_CHUNKS * 16,
             RESIDENT_CHUNKS * 16 * CHUNK_MESH_VERTEX_BUDGET,
             RESIDENT_CHUNKS,
-        ))
+        )
+        .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES))
         .map_err(chunk_error)?;
         let mut chunk_handles = Vec::new();
         chunk_handles
@@ -887,7 +891,8 @@ impl InteractiveWorld {
             RESIDENT_CHUNKS * 16,
             2 * 1024 * 1024,
             RESIDENT_CHUNKS,
-        ))
+        )
+        .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES))
         .map_err(chunk_error)?;
         let mut chunk_handles = Vec::new();
         chunk_handles
@@ -1820,6 +1825,7 @@ fn sync_heap_usage(
         .map_or(0, |cache| cache.bytes().len() as u64);
     let expected = renderer_bytes
         .checked_add(world.chunks.section_bytes() as u64)
+        .and_then(|bytes| bytes.checked_add(world.chunks.light_bytes() as u64))
         .and_then(|bytes| bytes.checked_add(region_bytes))
         .ok_or_else(|| invalid_error(Operation::Heap))?;
     let accounted = heap.current_bytes();

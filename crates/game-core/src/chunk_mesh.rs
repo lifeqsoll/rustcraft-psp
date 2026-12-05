@@ -70,6 +70,7 @@ pub struct ChunkMesh {
     cutout_vertices: Vec<MeshVertex>,
     translucent_vertices: Vec<MeshVertex>,
     source_revision: u64,
+    source_light_revision: u64,
     neighbor_tokens: [(ChunkPos, Option<ChunkMeshToken>); 8],
     visible_neighbors: [bool; 8],
 }
@@ -372,6 +373,7 @@ impl ChunkMesh {
             cutout_vertices,
             translucent_vertices,
             source_revision: chunks.revision(handle)?,
+            source_light_revision: chunks.light_revision(handle)?,
             neighbor_tokens,
             visible_neighbors,
         })
@@ -407,6 +409,7 @@ impl ChunkMesh {
     pub fn is_stale(&self, chunks: &ChunkStore) -> bool {
         if chunks.lifecycle(self.handle) != Ok(ChunkLifecycle::Ready)
             || chunks.revision(self.handle) != Ok(self.source_revision)
+            || chunks.light_revision(self.handle) != Ok(self.source_light_revision)
         {
             return true;
         }
