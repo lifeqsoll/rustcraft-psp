@@ -139,6 +139,34 @@ fn already_supported_cube_blocks_are_selectable_from_building_catalog() {
 }
 
 #[test]
+fn mushroom_blocks_are_selectable_from_building_catalog() {
+    for expected in [BlockState::from_raw(39), BlockState::from_raw(40)] {
+        let mut inventory = CreativeInventory::default();
+        inventory.move_cursor(0, -1);
+        inventory.move_cursor(1, 0);
+        inventory.move_cursor(0, 1);
+
+        assert_eq!(inventory.tab(), CreativeInventoryTab::Building);
+        let index = (0..inventory.catalog_item_count())
+            .find(|index| inventory.catalog_item(*index as u8) == Some(expected))
+            .unwrap_or_else(|| {
+                panic!(
+                    "block ID {} should be in Building",
+                    expected.legacy_id().raw()
+                )
+            });
+        for _ in 0..index / CREATIVE_GRID_COLUMNS {
+            inventory.move_cursor(0, 1);
+        }
+        for _ in 0..index % CREATIVE_GRID_COLUMNS {
+            inventory.move_cursor(1, 0);
+        }
+
+        assert_eq!(inventory.selected_block_state(), expected);
+    }
+}
+
+#[test]
 fn full_stack_catalog_items_can_be_placed_into_all_nine_hotbar_slots() {
     let mut hotbar = CreativeHotbar::empty();
 
