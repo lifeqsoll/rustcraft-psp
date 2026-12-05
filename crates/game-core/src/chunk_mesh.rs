@@ -485,6 +485,7 @@ fn shape_for_mesh_world(
         | 49
         | 56
         | 57
+        | 58
         | 73
         | 80
         | 82

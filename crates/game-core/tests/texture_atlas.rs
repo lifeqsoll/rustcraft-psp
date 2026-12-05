@@ -3,8 +3,8 @@ use rustcraft_core::chunk_mesh::{ChunkMesh, ChunkMeshError};
 use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome};
 use rustcraft_core::inventory::CREATIVE_CATALOG;
 use rustcraft_core::texture_atlas::{
-    HOTBAR_BACKGROUND_RECT, HOTBAR_SELECTED_RECT, HOTBAR_SLOT_SPACING, HotbarBlockFace,
-    TextureTile, project_legacy_152_item_block_vertex,
+    BlockTextureFace, HOTBAR_BACKGROUND_RECT, HOTBAR_SELECTED_RECT, HOTBAR_SLOT_SPACING,
+    HotbarBlockFace, TextureTile, project_legacy_152_item_block_vertex,
 };
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
@@ -180,6 +180,29 @@ fn saved_world_block_faces_get_original_152_material_tiles() {
     }
     assert_eq!(TextureTile::Cobblestone.name(), "cobblestone");
     assert_eq!(TextureTile::MossyCobblestone.name(), "mossy_cobblestone");
+}
+
+#[test]
+fn crafting_table_faces_match_original_152_sprite_selection() {
+    let faces = [
+        (BlockTextureFace::Bottom, TextureTile::OakPlanks),
+        (BlockTextureFace::Top, TextureTile::WorkbenchTop),
+        (BlockTextureFace::North, TextureTile::WorkbenchFront),
+        (BlockTextureFace::South, TextureTile::WorkbenchSide),
+        (BlockTextureFace::West, TextureTile::WorkbenchSide),
+        (BlockTextureFace::East, TextureTile::WorkbenchSide),
+    ];
+
+    for metadata in 0_u16..=15 {
+        let state = BlockState::from_raw(58 | (metadata << 12));
+        for (face, expected) in faces {
+            assert_eq!(
+                TextureTile::for_block_state_face(state, face),
+                Some(expected),
+                "metadata {metadata}, face {face:?}"
+            );
+        }
+    }
 }
 
 #[test]

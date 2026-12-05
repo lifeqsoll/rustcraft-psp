@@ -86,3 +86,6 @@
 83	tnt_side	copy	textures/blocks/tnt_side.png
 84	bookshelf	copy	textures/blocks/bookshelf.png
 85	mossy_cobblestone	copy	textures/blocks/stoneMoss.png
+86	workbench_top	copy	textures/blocks/workbench_top.png
+87	workbench_front	copy	textures/blocks/workbench_front.png
+88	workbench_side	copy	textures/blocks/workbench_side.png
