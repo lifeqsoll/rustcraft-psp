@@ -856,6 +856,43 @@ fn chunk_mesh_renders_legacy_snow_layer_metadata_in_eighth_block_steps() {
 }
 
 #[test]
+fn snow_mesh_skips_side_faces_against_modeled_normal_cubes_only() {
+    for (neighbor, expected_snow_vertices) in [(1_u16, 30_usize), (20, 36), (44, 36), (79, 36)] {
+        let mesh = build_block_scene(&[
+            (BlockPos::new(1, 1, 1), 78 | (3 << 12)),
+            (BlockPos::new(2, 1, 1), neighbor),
+        ]);
+        let snow_vertices = mesh
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.texture == TextureTile::Snow)
+            .count();
+
+        assert_eq!(
+            snow_vertices, expected_snow_vertices,
+            "neighbor ID {neighbor}"
+        );
+    }
+}
+
+#[test]
+fn full_height_snow_culls_its_top_face_against_a_normal_cube_but_short_layers_do_not() {
+    for (metadata, expected_snow_vertices) in [(0_u16, 36_usize), (7, 30)] {
+        let mesh = build_block_scene(&[
+            (BlockPos::new(1, 1, 1), 78 | (metadata << 12)),
+            (BlockPos::new(1, 2, 1), 1),
+        ]);
+        let snow_vertices = mesh
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.texture == TextureTile::Snow)
+            .count();
+
+        assert_eq!(snow_vertices, expected_snow_vertices, "metadata {metadata}");
+    }
+}
+
+#[test]
 fn snow_layer_collision_height_tracks_layer_metadata() {
     for metadata in 0_u16..8 {
         let mut chunks = store(1, 1, 8192);

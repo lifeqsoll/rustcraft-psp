@@ -1037,7 +1037,7 @@ fn append_fence_box(
         origin,
         bounds,
         texture,
-        false,
+        [false; 6],
     )
 }
 
@@ -1054,16 +1054,24 @@ fn append_snow_layer(
         return Err(ChunkMeshError::UnsupportedBlockState(state));
     }
     let height = f64::from(metadata + 1) / 8.0;
-    let below = block
-        .offset_checked(0, -1, 0)
-        .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
-    let skip_bottom = match world.block(below) {
-        BlockQuery::Loaded(neighbor_state) => {
-            shape_for_mesh_world(world, below, neighbor_state)?.0 == u8::MAX
+    let mut skip_faces = [false; 6];
+    for (face_index, face) in BlockFace::ALL.into_iter().enumerate() {
+        // Block.shouldRenderFace returns early for the upper face while the
+        // snow bounds stop below the block boundary. At metadata 7, maxY is
+        // exactly 1 and the ordinary normal-cube neighbor check applies.
+        if matches!(face, BlockFace::Up) && metadata < 7 {
+            continue;
         }
-        BlockQuery::Unloaded | BlockQuery::OutOfBounds => false,
-        BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
-    };
+        let (dx, dy, dz) = face.offset();
+        let neighbor = block
+            .offset_checked(dx, dy, dz)
+            .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+        skip_faces[face_index] = match world.block(neighbor) {
+            BlockQuery::Loaded(neighbor_state) => snow_neighbor_is_normal_cube(neighbor_state),
+            BlockQuery::Unloaded | BlockQuery::OutOfBounds => false,
+            BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+        };
+    }
     append_local_aabb_mesh(
         vertices,
         vertex_budget,
@@ -1074,8 +1082,18 @@ fn append_snow_layer(
             max: [1.0, height, 1.0],
         },
         TextureTile::Snow,
-        skip_bottom,
+        skip_faces,
     )
+}
+
+fn snow_neighbor_is_normal_cube(state: BlockState) -> bool {
+    match state.legacy_id().raw() {
+        // Glass and Ice have full visual bounds but are not normal opaque cubes.
+        20 | 79 => false,
+        // Double wooden slabs are full cubes only for the four valid species.
+        125 => state.metadata() <= 3,
+        id => pane_neighbor_is_opaque(id),
+    }
 }
 
 fn append_local_aabb_mesh(
@@ -1085,9 +1103,14 @@ fn append_local_aabb_mesh(
     origin: BlockPos,
     bounds: LocalBlockAabb,
     texture: TextureTile,
-    skip_bottom: bool,
+    skip_faces: [bool; 6],
 ) -> Result<(), ChunkMeshError> {
-    let needed_vertices = if skip_bottom { 30 } else { 36 };
+    let needed_vertices = skip_faces
+        .iter()
+        .filter(|skip| !**skip)
+        .count()
+        .checked_mul(6)
+        .ok_or(ChunkMeshError::ArithmeticOverflow)?;
     let new_len = vertices
         .len()
         .checked_add(needed_vertices)
@@ -1144,8 +1167,8 @@ fn append_local_aabb_mesh(
         (block.y - origin.y) as f32,
         (block.z - origin.z) as f32,
     ];
-    for face in BlockFace::ALL {
-        if skip_bottom && matches!(face, BlockFace::Down) {
+    for (face_index, face) in BlockFace::ALL.into_iter().enumerate() {
+        if skip_faces[face_index] {
             continue;
         }
         let points = corners(face);
