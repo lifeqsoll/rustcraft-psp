@@ -69,6 +69,33 @@ pub enum LightChannel {
     Sky,
 }
 
+/// Whether a block edit can change BlockLight based on the adjacent old light
+/// and the base emission of the replaced and replacement blocks.
+///
+/// Opacity changes matter only when existing light reaches the edited cell;
+/// emitters always require propagation, even before their first light update.
+pub const fn block_edit_may_change_block_light(
+    old_emission: u8,
+    new_emission: u8,
+    adjacent_block_light: bool,
+) -> bool {
+    old_emission != 0 || new_emission != 0 || adjacent_block_light
+}
+
+/// Permits the runtime fast path only for a successful unlit edit.
+///
+/// A whole-chunk dirty mask represents initial chunk lighting and must still
+/// be processed. Failed light jobs also remain pending until their cause is
+/// resolved, so neither case may be cleared by an edit optimization.
+pub const fn can_skip_block_light_rebuild_for_edit(
+    has_unlit_edit: bool,
+    edit_may_change_light: bool,
+    full_rebuild_pending: bool,
+    failed_light_work_pending: bool,
+) -> bool {
+    has_unlit_edit && !edit_may_change_light && !full_rebuild_pending && !failed_light_work_pending
+}
+
 /// Caller-owned packed light arrays for one resident section replacement.
 #[derive(Clone, Copy, Debug)]
 pub struct LightSectionUpdate<'a> {
@@ -923,6 +950,30 @@ impl ChunkStore {
             return Ok(0);
         };
         self.lights.get(light_handle, channel, index)
+    }
+
+    /// Reads one stored light value at a signed world block position.
+    ///
+    /// Missing resident chunks are reported so callers can keep unloaded
+    /// boundaries distinct from a loaded section whose light value is zero.
+    pub fn light_at(&self, position: BlockPos, channel: LightChannel) -> Result<u8, ChunkError> {
+        if !(0..CHUNK_HEIGHT).contains(&position.y) {
+            return Err(ChunkError::BlockOutOfBounds);
+        }
+        let chunk_index = self
+            .find_chunk_slot(position.chunk())
+            .ok_or(ChunkError::ChunkNotResident)?;
+        let chunk = self.chunks[chunk_index]
+            .chunk
+            .as_ref()
+            .ok_or(ChunkError::ChunkNotResident)?;
+        let section_y =
+            usize::try_from(position.y / CHUNK_WIDTH).map_err(|_| ChunkError::InvalidSectionY)?;
+        let Some(light_handle) = chunk.light_sections[section_y] else {
+            return Ok(0);
+        };
+        self.lights
+            .get(light_handle, channel, position.local().section_index())
     }
 
     /// Loads or replaces a section's packed BlockLight and SkyLight arrays.

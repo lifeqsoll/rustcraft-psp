@@ -14,7 +14,8 @@ use rustcraft_core::{
     chunk_mesh::{ChunkMesh, ChunkMeshError, section_may_depend_on_block_edit},
     chunks::{
         BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
-        DirtyLightScheduler, GenerationOutcome, LightSectionUpdate,
+        DirtyLightScheduler, GenerationOutcome, LightChannel, LightSectionUpdate,
+        block_edit_may_change_block_light, can_skip_block_light_rebuild_for_edit,
     },
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
@@ -401,6 +402,7 @@ struct RuntimeLightReport {
     position: ChunkPos,
     dirty_sections: u16,
     chunks_rebuilt: usize,
+    skipped_unlit_edit: bool,
     result: Result<(), RuntimeLightError>,
 }
 
@@ -463,6 +465,29 @@ struct StreamProgress {
 }
 
 impl InteractiveWorld {
+    fn block_light_at_or_adjacent_to_edit(&self, edited: BlockPos) -> PlatformResult<bool> {
+        const OFFSETS: [(i32, i32, i32); 7] = [
+            (0, 0, 0),
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 1, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+        ];
+        for (dx, dy, dz) in OFFSETS {
+            let Ok(position) = edited.offset_checked(dx, dy, dz) else {
+                continue;
+            };
+            match self.chunks.light_at(position, LightChannel::Block) {
+                Ok(value) if value != 0 => return Ok(true),
+                Ok(_) | Err(ChunkError::BlockOutOfBounds | ChunkError::ChunkNotResident) => {}
+                Err(error) => return Err(chunk_error(error)),
+            }
+        }
+        Ok(false)
+    }
+
     fn build_saved(
         storage: &mut PspStorage,
         heap: &mut HeapAccounting,
@@ -960,7 +985,7 @@ impl InteractiveWorld {
                 return Ok(());
             }
 
-            let Some(report) = self.rebuild_one_dirty_light_chunk() else {
+            let Some(report) = self.rebuild_one_dirty_light_chunk(true, false) else {
                 return Err(invalid_error(Operation::Write));
             };
             if report.result.is_err() {
@@ -1552,7 +1577,11 @@ impl InteractiveWorld {
 
     /// Rebuilds one loaded 3×3 neighborhood's BlockLight per frame at most.
     /// Failed revisions stay dirty but are not retried until block contents change.
-    fn rebuild_one_dirty_light_chunk(&mut self) -> Option<RuntimeLightReport> {
+    fn rebuild_one_dirty_light_chunk(
+        &mut self,
+        force_rebuild: bool,
+        skip_if_unlit_edit: bool,
+    ) -> Option<RuntimeLightReport> {
         let count = self.chunk_handles.len().min(RESIDENT_CHUNKS);
         if count == 0 {
             return None;
@@ -1575,6 +1604,49 @@ impl InteractiveWorld {
             }) {
                 *failed = None;
             }
+        }
+
+        let mut first_dirty = None;
+        let mut full_rebuild_pending = false;
+        for &candidate in self.chunk_handles.iter().take(count) {
+            if self.chunks.lifecycle(candidate) != Ok(ChunkLifecycle::Ready) {
+                continue;
+            }
+            let dirty = self.chunks.dirty_light_sections(candidate).ok()?;
+            if dirty == u16::MAX {
+                full_rebuild_pending = true;
+            }
+            if dirty != 0 && first_dirty.is_none() {
+                first_dirty = Some((candidate, dirty));
+            }
+        }
+        let has_failed_light_work = self.failed_light_updates.iter().any(Option::is_some);
+        if can_skip_block_light_rebuild_for_edit(
+            skip_if_unlit_edit,
+            force_rebuild,
+            full_rebuild_pending,
+            has_failed_light_work,
+        ) {
+            let (handle, dirty_sections) = first_dirty?;
+            let position = self.chunks.position(handle).ok()?;
+            for &candidate in self.chunk_handles.iter().take(count) {
+                if self.chunks.lifecycle(candidate) != Ok(ChunkLifecycle::Ready) {
+                    continue;
+                }
+                let dirty = self.chunks.dirty_light_sections(candidate).ok()?;
+                if dirty != 0 {
+                    self.chunks
+                        .clear_dirty_light_sections(candidate, dirty)
+                        .ok()?;
+                }
+            }
+            return Some(RuntimeLightReport {
+                position,
+                dirty_sections,
+                chunks_rebuilt: 0,
+                skipped_unlit_edit: true,
+                result: Ok(()),
+            });
         }
 
         let (handle, dirty_sections) = self
@@ -1673,6 +1745,7 @@ impl InteractiveWorld {
             position,
             dirty_sections,
             chunks_rebuilt,
+            skipped_unlit_edit: false,
             result,
         })
     }
@@ -3733,6 +3806,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         } else {
             tick_clock.advance_to(now, 4).map_err(tick_clock_error)?
         };
+        let mut block_light_edit_requires_rebuild = false;
+        let mut skip_unlit_block_light_edit = false;
         stats.ticks_in_window = stats
             .ticks_in_window
             .saturating_add(tick_progress.executed_ticks);
@@ -3862,9 +3937,29 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                         target = resolved.target;
                         match resolved.action {
                             PlayerInteractionAction::Attack(hit) => {
+                                let previous_emission = match world.chunks.block(hit.block) {
+                                    BlockQuery::Loaded(state) => {
+                                        legacy_152_block_light_properties(
+                                            state.legacy_id().raw(),
+                                        )
+                                        .map_or(0, |properties| properties.light_emission)
+                                    }
+                                    _ => 0,
+                                };
                                 let edit_started = clock.now_micros()?;
                                 match break_chunk_block(&mut world.chunks, hit) {
                                     Ok(()) => {
+                                        let adjacent_light = world
+                                            .block_light_at_or_adjacent_to_edit(hit.block)?;
+                                        if block_edit_may_change_block_light(
+                                            previous_emission,
+                                            0,
+                                            adjacent_light,
+                                        ) {
+                                            block_light_edit_requires_rebuild = true;
+                                        } else {
+                                            skip_unlit_block_light_edit = true;
+                                        }
                                         world.queue_mesh_sections_for_edit(
                                             hit.block,
                                             &mut dirty_mesh_sections,
@@ -3906,6 +4001,21 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                     selected.block_state(),
                                 ) {
                                     Ok(position) => {
+                                        let new_emission = legacy_152_block_light_properties(
+                                            selected.block_state().legacy_id().raw(),
+                                        )
+                                        .map_or(0, |properties| properties.light_emission);
+                                        let adjacent_light = world
+                                            .block_light_at_or_adjacent_to_edit(position)?;
+                                        if block_edit_may_change_block_light(
+                                            0,
+                                            new_emission,
+                                            adjacent_light,
+                                        ) {
+                                            block_light_edit_requires_rebuild = true;
+                                        } else {
+                                            skip_unlit_block_light_edit = true;
+                                        }
                                         world.queue_mesh_sections_for_edit(
                                             position,
                                             &mut dirty_mesh_sections,
@@ -3987,12 +4097,24 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
 
         for _ in 0..LIGHT_REBUILD_REGIONS_PER_FRAME {
             let lighting_started = clock.now_micros()?;
-            let Some(report) = world.rebuild_one_dirty_light_chunk() else {
+            let Some(report) = world.rebuild_one_dirty_light_chunk(
+                block_light_edit_requires_rebuild,
+                skip_unlit_block_light_edit,
+            ) else {
                 break;
             };
             let elapsed_us = clock.now_micros()?.saturating_sub(lighting_started);
-            match report.result {
-                Ok(()) => log.line(
+            match (report.skipped_unlit_edit, report.result) {
+                (true, Ok(())) => log.line(
+                    storage,
+                    format_args!(
+                        "lighting,rebuild=skipped_unlit_edit,x={},z={},dirty_mask=0x{:04x},elapsed_us={elapsed_us}",
+                        report.position.x,
+                        report.position.z,
+                        report.dirty_sections
+                    ),
+                ),
+                (false, Ok(())) => log.line(
                     storage,
                     format_args!(
                         "lighting,rebuild=complete,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},dirty_sections_count={},elapsed_us={elapsed_us}",
@@ -4003,7 +4125,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                         report.dirty_sections.count_ones()
                     ),
                 ),
-                Err(error) => log.line(
+                (_, Err(error)) => log.line(
                     storage,
                     format_args!(
                         "lighting,rebuild=deferred,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},elapsed_us={elapsed_us},error={error:?}",

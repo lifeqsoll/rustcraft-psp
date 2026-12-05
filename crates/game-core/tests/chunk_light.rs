@@ -2,7 +2,7 @@ use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::ChunkMesh;
 use rustcraft_core::chunks::{
     ChunkError, ChunkLifecycle, ChunkStore, ChunkStoreConfig, LIGHT_NIBBLE_BYTES, LightChannel,
-    LightSectionUpdate,
+    LightSectionUpdate, block_edit_may_change_block_light, can_skip_block_light_rebuild_for_edit,
 };
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
@@ -72,6 +72,58 @@ fn light_sections_round_trip_packed_channels_and_release_uniform_data() {
     assert_eq!(chunks.light_section_count(), 0);
     assert_eq!(chunks.light_bytes(), 0);
     assert_eq!(chunks.light_revision(handle), Ok(2));
+}
+
+#[test]
+fn world_position_light_lookup_reads_a_packed_channel_and_treats_missing_light_as_zero() {
+    let mut chunks = store(4, LIGHT_NIBBLE_BYTES);
+    let handle = chunks.request_chunk(ChunkPos::new(-1, 0)).unwrap();
+    let mut block_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+    set_nibble(&mut block_light, 2 * 256 + 3 * 16 + 4, 11);
+    chunks
+        .replace_section_lights(handle, 3, &block_light, &sky_light)
+        .unwrap();
+
+    assert_eq!(
+        chunks.light_at(BlockPos::new(-12, 50, 3), LightChannel::Block),
+        Ok(11)
+    );
+    assert_eq!(
+        chunks.light_at(BlockPos::new(-11, 50, 3), LightChannel::Block),
+        Ok(0)
+    );
+    assert_eq!(
+        chunks.light_at(BlockPos::new(16, 50, 3), LightChannel::Block),
+        Err(ChunkError::ChunkNotResident)
+    );
+}
+
+#[test]
+fn block_light_rebuild_is_needed_only_when_an_edit_can_affect_existing_or_emitted_light() {
+    assert!(!block_edit_may_change_block_light(0, 0, false));
+    assert!(block_edit_may_change_block_light(0, 14, false));
+    assert!(block_edit_may_change_block_light(14, 0, false));
+    assert!(block_edit_may_change_block_light(0, 0, true));
+}
+
+#[test]
+fn unlit_edit_fast_path_keeps_initial_and_failed_light_work_pending() {
+    assert!(!can_skip_block_light_rebuild_for_edit(
+        false, false, false, false
+    ));
+    assert!(!can_skip_block_light_rebuild_for_edit(
+        true, true, false, false
+    ));
+    assert!(!can_skip_block_light_rebuild_for_edit(
+        true, false, true, false
+    ));
+    assert!(!can_skip_block_light_rebuild_for_edit(
+        true, false, false, true
+    ));
+    assert!(can_skip_block_light_rebuild_for_edit(
+        true, false, false, false
+    ));
 }
 
 #[test]
