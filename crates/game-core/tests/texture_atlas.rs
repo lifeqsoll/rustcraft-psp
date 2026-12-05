@@ -271,6 +271,36 @@ fn mushroom_block_faces_match_legacy_152_metadata_textures() {
 }
 
 #[test]
+fn tree_log_faces_match_legacy_152_axis_and_species_metadata() {
+    use rustcraft_core::texture_atlas::BlockTextureFace::{
+        Bottom, East, North, Side, South, Top, West,
+    };
+
+    let faces = [Bottom, Top, North, South, West, East];
+    for metadata in 0_u16..=15 {
+        let side_tile = 77 + (metadata & 3) as u8;
+        let expected = match metadata & 12 {
+            0 => [76, 76, side_tile, side_tile, side_tile, side_tile],
+            4 => [side_tile, side_tile, side_tile, side_tile, 76, 76],
+            8 => [side_tile, side_tile, 76, 76, side_tile, side_tile],
+            _ => [side_tile; 6],
+        };
+        let state = BlockState::from_raw(17 | (metadata << 12));
+        for (face, expected_tile) in faces.into_iter().zip(expected) {
+            assert_eq!(
+                TextureTile::for_block_state_face(state, face).map(|tile| tile as u8),
+                Some(expected_tile),
+                "metadata {metadata}, face {face:?}"
+            );
+        }
+    }
+    assert_eq!(
+        TextureTile::for_block_state_face(BlockState::from_raw(17), Side).map(|tile| tile as u8),
+        Some(77)
+    );
+}
+
+#[test]
 fn grass_side_top_of_texture_maps_to_top_of_block() {
     let (chunks, handle) = ready_chunk_with(BlockState::from_raw(2));
     let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();

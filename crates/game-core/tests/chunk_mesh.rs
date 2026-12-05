@@ -787,6 +787,21 @@ fn mushroom_blocks_mesh_as_full_cubes_for_all_metadata() {
 }
 
 #[test]
+fn tree_log_blocks_mesh_as_full_cubes_for_all_metadata() {
+    for metadata in 0_u16..=15 {
+        let state = BlockState::from_raw(17 | (metadata << 12));
+        let mut chunks = store(1, 1, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks.set_block(BlockPos::new(1, 1, 1), state).unwrap();
+        make_ready(&mut chunks, handle);
+
+        let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+        assert_eq!(mesh.vertices().len(), 36, "state {:#06x}", state.raw());
+        assert!(mesh.cutout_vertices().is_empty());
+    }
+}
+
+#[test]
 fn chunk_mesh_culls_faces_across_section_boundaries() {
     let mut chunks = store(1, 2, 16_384);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();

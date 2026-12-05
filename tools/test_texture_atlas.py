@@ -38,8 +38,8 @@ def rgba_png(pixel, width=16, height=16):
 class TextureAtlasTests(unittest.TestCase):
     def test_manifest_has_fixed_contiguous_tile_indices(self):
         tiles = texture_atlas.load_manifest()
-        self.assertEqual([tile.index for tile in tiles], list(range(76)))
-        self.assertEqual(len({tile.name for tile in tiles}), 76)
+        self.assertEqual([tile.index for tile in tiles], list(range(81)))
+        self.assertEqual(len({tile.name for tile in tiles}), 81)
 
     def test_missing_original_texture_is_an_error(self):
         tile = texture_atlas.Tile(0, "missing", "copy", ("textures/blocks/missing.png",))

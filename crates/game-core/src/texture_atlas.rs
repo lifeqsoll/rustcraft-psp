@@ -80,6 +80,11 @@ pub enum TextureTile {
     MushroomBrownSkin = 73,
     MushroomStem = 74,
     MushroomRedSkin = 75,
+    TreeTop = 76,
+    TreeSide = 77,
+    TreeSpruce = 78,
+    TreeBirch = 79,
+    TreeJungle = 80,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -149,7 +154,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 76] = [
+    pub const ALL: [Self; 81] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -226,6 +231,11 @@ impl TextureTile {
         Self::MushroomBrownSkin,
         Self::MushroomStem,
         Self::MushroomRedSkin,
+        Self::TreeTop,
+        Self::TreeSide,
+        Self::TreeSpruce,
+        Self::TreeBirch,
+        Self::TreeJungle,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -309,6 +319,25 @@ impl TextureTile {
             14 => Some(Self::GoldOre),
             15 => Some(Self::IronOre),
             16 => Some(Self::CoalOre),
+            17 => {
+                let axis = metadata & 12;
+                let is_end_face = match axis {
+                    0 => matches!(face, BlockTextureFace::Top | BlockTextureFace::Bottom),
+                    4 => matches!(face, BlockTextureFace::West | BlockTextureFace::East),
+                    8 => matches!(face, BlockTextureFace::North | BlockTextureFace::South),
+                    _ => false,
+                };
+                Some(if is_end_face {
+                    Self::TreeTop
+                } else {
+                    match metadata & 3 {
+                        1 => Self::TreeSpruce,
+                        2 => Self::TreeBirch,
+                        3 => Self::TreeJungle,
+                        _ => Self::TreeSide,
+                    }
+                })
+            }
             20 => Some(Self::Glass),
             21 => Some(Self::LapisOre),
             37 => Some(Self::YellowFlower),
@@ -509,6 +538,11 @@ impl TextureTile {
             Self::MushroomBrownSkin => "mushroom_skin_brown",
             Self::MushroomStem => "mushroom_skin_stem",
             Self::MushroomRedSkin => "mushroom_skin_red",
+            Self::TreeTop => "tree_top",
+            Self::TreeSide => "tree_side",
+            Self::TreeSpruce => "tree_spruce",
+            Self::TreeBirch => "tree_birch",
+            Self::TreeJungle => "tree_jungle",
         }
     }
 
