@@ -27,7 +27,7 @@ const STARTER_HOTBAR_STATES: [BlockState; HOTBAR_SLOT_COUNT] = [
 
 /// One canonical source list for the catalog, category filters and inventory.
 /// States use the Java 1.5.2 block ID/metadata encoding.
-pub const CREATIVE_CATALOG: [BlockState; 62] = [
+pub const CREATIVE_CATALOG: [BlockState; 63] = [
     BlockState::from_raw(1),
     BlockState::from_raw(2),
     BlockState::from_raw(3),
@@ -90,6 +90,7 @@ pub const CREATIVE_CATALOG: [BlockState; 62] = [
     BlockState::from_raw(73),
     BlockState::from_raw(133),
     BlockState::from_raw(152),
+    BlockState::from_raw(50),
 ];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -126,11 +127,11 @@ impl CreativeInventoryTab {
         let id = state.legacy_id().raw();
         match self {
             Self::All => true,
-            Self::Decoration => id == 20 || id == 35 || id == 89,
+            Self::Decoration => matches!(id, 20 | 35 | 50 | 89),
             Self::Materials => matches!(id, 14 | 15 | 16 | 21 | 41 | 42 | 56 | 57 | 73 | 133 | 152),
             Self::Building => !matches!(
                 id,
-                14 | 15 | 16 | 21 | 41 | 42 | 56 | 57 | 73 | 133 | 152 | 20 | 35 | 89
+                14 | 15 | 16 | 21 | 41 | 42 | 56 | 57 | 73 | 133 | 152 | 20 | 35 | 50 | 89
             ),
         }
     }

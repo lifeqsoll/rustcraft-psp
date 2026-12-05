@@ -1,3 +1,4 @@
+use rustcraft_core::blocks::BlockState;
 use rustcraft_core::inventory::{
     CREATIVE_CATALOG, CREATIVE_GRID_COLUMNS, CREATIVE_GRID_ROWS, CREATIVE_SCROLLBAR_TRAVEL,
     CreativeHotbar, CreativeInventory, CreativeInventorySelection, CreativeInventoryTab,
@@ -77,6 +78,28 @@ fn every_catalog_item_can_be_selected_in_the_scrolling_grid() {
         let visible_cell = index - usize::from(inventory.scroll_row()) * CREATIVE_GRID_COLUMNS;
         assert_eq!(inventory.visible_catalog_item(visible_cell), Some(expected));
     }
+}
+
+#[test]
+fn torch_is_selectable_from_the_decoration_catalog() {
+    let mut inventory = CreativeInventory::default();
+    inventory.move_cursor(0, -1);
+    inventory.move_cursor(1, 0);
+    inventory.move_cursor(1, 0);
+    inventory.move_cursor(0, 1);
+
+    assert_eq!(inventory.tab(), CreativeInventoryTab::Decoration);
+    let torch = BlockState::from_raw(50);
+    let index = (0..inventory.catalog_item_count())
+        .find(|index| inventory.visible_catalog_item(*index) == Some(torch))
+        .expect("torch should be available in the decoration tab");
+    for _ in 0..index / CREATIVE_GRID_COLUMNS {
+        inventory.move_cursor(0, 1);
+    }
+    for _ in 0..index % CREATIVE_GRID_COLUMNS {
+        inventory.move_cursor(1, 0);
+    }
+    assert_eq!(inventory.selected_block_state(), torch);
 }
 
 #[test]
