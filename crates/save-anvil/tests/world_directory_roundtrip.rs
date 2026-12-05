@@ -16,12 +16,13 @@ use rustcraft_platform_api::{
     DirectoryEntry, ErrorKind, OpenOptions, Operation, PlatformError, SeekFrom, Storage, write_all,
 };
 use rustcraft_save_anvil::{
-    CompressionKind, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
+    CachedRegion, CompressionKind, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
     LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
     LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldPaths, NamedTag, NbtLimits,
     NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag, build_legacy_generated_chunk_nbt,
     commit_region_write, compress, encode, export_chunk_block_arrays, import_region_chunk,
     legacy_152_block_light_properties, prepare_chunk_write, read_region_snapshot_recovering,
+    region_cache_hit, replace_region_cache,
 };
 
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
@@ -492,31 +493,16 @@ fn streaming_loads_saved_neighbor_across_signed_region_boundary() {
     assert_eq!(target_position.region_and_local().0, RegionPos::new(0, 0));
 
     let mut runtime_chunks = ChunkStore::new(WORLD_CONFIG).unwrap();
-    let read_saved_chunk =
-        |storage: &mut HostStorage, chunks: &mut ChunkStore, position: ChunkPos| {
-            let region_position = position.region_and_local().0;
-            let region_path = format!(
-                "{}/r.{}.{}.mca",
-                paths.region_dir(),
-                region_position.x,
-                region_position.z
-            );
-            let mut buffer = vec![0; RegionLimits::DEFAULT.max_file_bytes];
-            let length = read_region_snapshot_recovering(
-                storage,
-                &region_path,
-                &format!("{region_path}.journal"),
-                &mut buffer,
-                RegionLimits::DEFAULT,
-            )
-            .unwrap();
-            let report = import_region_chunk(&buffer[..length], position, chunks).unwrap();
-            for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
-                chunks.advance_lifecycle(report.handle, next).unwrap();
-            }
-            report.handle
-        };
-    let old_handle = read_saved_chunk(&mut storage, &mut runtime_chunks, old_position);
+    let mut region_cache = None;
+    let mut cache_switches = 0;
+    let old_handle = read_saved_chunk_through_region_cache(
+        &mut storage,
+        &paths,
+        &mut runtime_chunks,
+        &mut region_cache,
+        &mut cache_switches,
+        old_position,
+    );
     let mut transition = StreamingTransition::new(old_position);
     transition.begin(target_position);
     let window = ChunkWindow::new(0).unwrap();
@@ -536,9 +522,12 @@ fn streaming_loads_saved_neighbor_across_signed_region_boundary() {
     let mut target_handle = None;
     assert_eq!(
         transition.execute_load(target_position, target_position, 0, || {
-            target_handle = Some(read_saved_chunk(
+            target_handle = Some(read_saved_chunk_through_region_cache(
                 &mut storage,
+                &paths,
                 &mut runtime_chunks,
+                &mut region_cache,
+                &mut cache_switches,
                 target_position,
             ));
             Ok::<_, ()>(())
@@ -546,6 +535,11 @@ fn streaming_loads_saved_neighbor_across_signed_region_boundary() {
         Ok(true)
     );
     let target_handle = target_handle.expect("HostStorage loaded the target region record");
+    assert_eq!(cache_switches, 1);
+    assert_eq!(
+        region_cache.as_ref().map(CachedRegion::position),
+        Some(RegionPos::new(0, 0))
+    );
     resident[1] = target_position;
     assert_eq!(
         transition
@@ -581,6 +575,45 @@ fn streaming_loads_saved_neighbor_across_signed_region_boundary() {
         export_chunk_block_arrays(&runtime_chunks, target_handle).unwrap(),
         expected_target.expect("target chunk was generated")
     );
+}
+
+fn read_saved_chunk_through_region_cache(
+    storage: &mut HostStorage,
+    paths: &LegacyWorldPaths,
+    chunks: &mut ChunkStore,
+    cache: &mut Option<CachedRegion>,
+    cache_switches: &mut usize,
+    position: ChunkPos,
+) -> rustcraft_core::chunks::ChunkHandle {
+    let region_position = position.region_and_local().0;
+    if !region_cache_hit(cache.as_ref().map(CachedRegion::position), region_position) {
+        let region_path = format!(
+            "{}/r.{}.{}.mca",
+            paths.region_dir(),
+            region_position.x,
+            region_position.z
+        );
+        let mut buffer = vec![0; RegionLimits::DEFAULT.max_file_bytes];
+        let length = read_region_snapshot_recovering(
+            storage,
+            &region_path,
+            &format!("{region_path}.journal"),
+            &mut buffer,
+            RegionLimits::DEFAULT,
+        )
+        .unwrap();
+        let bytes = buffer[..length].to_vec();
+        if replace_region_cache(cache, region_position, bytes).is_some() {
+            *cache_switches += 1;
+        }
+    }
+
+    let cached = cache.as_ref().expect("cache populated from region storage");
+    let report = import_region_chunk(cached.bytes(), position, chunks).unwrap();
+    for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+        chunks.advance_lifecycle(report.handle, next).unwrap();
+    }
+    report.handle
 }
 
 #[test]
