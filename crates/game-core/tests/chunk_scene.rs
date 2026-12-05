@@ -348,6 +348,48 @@ fn stair_collision_boxes_match_original_half_cell_masks_for_all_metadata() {
 }
 
 #[test]
+fn pane_collision_bounds_follow_original_connected_block_bounds() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(4, 2, 4), BlockState::from_raw(101))
+        .unwrap();
+    chunks.enqueue_generation(handle).unwrap();
+    let job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for lifecycle in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, lifecycle).unwrap();
+    }
+
+    let query = Aabb::new(DVec3::new(4.0, 2.0, 4.0), DVec3::new(4.99, 2.99, 4.99)).unwrap();
+    let mut shapes = [Aabb::EMPTY; 4];
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+
+    // The 1.5.2 PaneBlock resets an isolated pane's bounds to a full cube.
+    assert_eq!(count, 1);
+    assert_eq!(shapes[0].min(), DVec3::new(4.0, 2.0, 4.0));
+    assert_eq!(shapes[0].max(), DVec3::new(5.0, 3.0, 5.0));
+
+    // One east opaque neighbor extends only the X bounds; the other axes
+    // retain the original centered two-pixel pane thickness.
+    chunks
+        .set_block(BlockPos::new(5, 2, 4), BlockState::from_raw(1))
+        .unwrap();
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(shapes[0].min(), DVec3::new(4.4375, 2.0, 4.4375));
+    assert_eq!(shapes[0].max(), DVec3::new(5.0, 3.0, 4.5625));
+}
+
+#[test]
 fn vertical_sweep_queries_the_floor_after_gravity_starts() {
     let scene = ChunkBackedDebugScene::build().unwrap();
     let mut player = PlayerController::new_with_vertical_state(

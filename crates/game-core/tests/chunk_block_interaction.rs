@@ -243,6 +243,25 @@ fn chunk_ray_trace_uses_stair_and_slab_selection_shapes() {
 }
 
 #[test]
+fn isolated_pane_ray_selection_matches_original_full_block_bounds() {
+    let (mut chunks, _) = ready_oracle_world(&[]);
+    chunks
+        .set_block(BlockPos::new(0, 33, 0), BlockState::from_raw(102))
+        .unwrap();
+    let ray = Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap();
+
+    let hit = ray_trace_chunk_blocks(&chunks, ray, 2.0)
+        .unwrap()
+        .expect("an isolated 1.5.2 pane uses the full-block selection bounds");
+
+    assert_eq!(hit.block, BlockPos::new(0, 33, 0));
+    assert_eq!(hit.state, BlockState::from_raw(102));
+    assert_eq!(hit.face, RayFace::West);
+    assert_eq!(hit.point, DVec3::new(0.0, 33.5, 0.5));
+    assert_eq!(hit.t, 1.0);
+}
+
+#[test]
 fn torch_ray_trace_uses_original_metadata_selection_bounds() {
     let block = BlockPos::new(0, 33, 0);
     for metadata in 0..=15_u16 {

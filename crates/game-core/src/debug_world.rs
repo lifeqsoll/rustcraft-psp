@@ -11,7 +11,7 @@ use crate::{
         break_chunk_block, place_chunk_block, player_interaction_tick, ray_trace_chunk_blocks,
     },
     blocks::BlockState,
-    chunk_mesh::{ChunkMesh, ChunkMeshError, ShapeBox, shape_for_state},
+    chunk_mesh::{ChunkMesh, ChunkMeshError, ShapeBox, pane_bounds_for_state, shape_for_state},
     chunks::{
         BlockQuery as ResidentBlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore,
         ChunkStoreConfig, GenerationOutcome,
@@ -299,6 +299,17 @@ impl ChunkBackedDebugScene {
                         let block = BlockPos::new(x, y, z);
                         match chunks.block(block) {
                             ResidentBlockQuery::Loaded(state) => {
+                                if matches!(state.legacy_id().raw(), 101 | 102) {
+                                    let (local_min, local_max) =
+                                        pane_bounds_for_state(chunks, block, state)
+                                            .map_err(map_collision_shape_error)?;
+                                    let slot = output
+                                        .get_mut(written)
+                                        .ok_or(CollisionQueryError::OutputCapacityExceeded)?;
+                                    *slot = world_local_box(block, local_min, local_max)?;
+                                    written += 1;
+                                    continue;
+                                }
                                 let shape = shape_for_state(chunks, block, state)
                                     .map_err(map_collision_shape_error)?;
                                 let (boxes, count) = shape.collision_boxes();
@@ -408,6 +419,26 @@ fn world_shape_box(block: BlockPos, shape_box: ShapeBox) -> Result<Aabb, Collisi
             f64::from(block.x) + max_scale(0),
             f64::from(block.y) + max_scale(1),
             f64::from(block.z) + max_scale(2),
+        ),
+    )
+    .map_err(|_| CollisionQueryError::CoordinateOutOfRange)
+}
+
+fn world_local_box(
+    block: BlockPos,
+    min: [f64; 3],
+    max: [f64; 3],
+) -> Result<Aabb, CollisionQueryError> {
+    Aabb::new(
+        DVec3::new(
+            f64::from(block.x) + min[0],
+            f64::from(block.y) + min[1],
+            f64::from(block.z) + min[2],
+        ),
+        DVec3::new(
+            f64::from(block.x) + max[0],
+            f64::from(block.y) + max[1],
+            f64::from(block.z) + max[2],
         ),
     )
     .map_err(|_| CollisionQueryError::CoordinateOutOfRange)

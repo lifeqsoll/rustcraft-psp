@@ -541,6 +541,21 @@ pub(crate) fn shape_for_state(
     )
 }
 
+/// Returns the original PaneBlock's state-dependent local collision/selection
+/// bounds. In 1.5.2 an isolated pane expands to the whole block; each attached
+/// cardinal edge extends only along that axis.
+pub(crate) fn pane_bounds_for_state(
+    chunks: &ChunkStore,
+    position: BlockPos,
+    state: BlockState,
+) -> Result<([f64; 3], [f64; 3]), ChunkMeshError> {
+    let world = MeshWorld {
+        chunks,
+        visible_window: None,
+    };
+    pane_bounds_for_world(&world, position, state)
+}
+
 fn shape_for_mesh_world(
     world: &MeshWorld<'_>,
     position: BlockPos,
@@ -814,6 +829,31 @@ fn pane_connects_to(
         BlockQuery::Unloaded | BlockQuery::OutOfBounds => Ok(false),
         BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
     }
+}
+
+fn pane_bounds_for_world(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    state: BlockState,
+) -> Result<([f64; 3], [f64; 3]), ChunkMeshError> {
+    let pane_id = state.legacy_id().raw();
+    let north = pane_connects_to(world, block, pane_id, (0, 0, -1))?;
+    let south = pane_connects_to(world, block, pane_id, (0, 0, 1))?;
+    let west = pane_connects_to(world, block, pane_id, (-1, 0, 0))?;
+    let east = pane_connects_to(world, block, pane_id, (1, 0, 0))?;
+    let has_neighbor = north || south || west || east;
+
+    let min = [
+        if !has_neighbor || west { 0.0 } else { 0.4375 },
+        0.0,
+        if !has_neighbor || north { 0.0 } else { 0.4375 },
+    ];
+    let max = [
+        if !has_neighbor || east { 1.0 } else { 0.5625 },
+        1.0,
+        if !has_neighbor || south { 1.0 } else { 0.5625 },
+    ];
+    Ok((min, max))
 }
 
 fn pane_neighbor_is_opaque(id: u16) -> bool {
@@ -1279,6 +1319,9 @@ pub(crate) fn selection_shape_for_state(
         stair_selection_shape(state)
     } else if state.legacy_id().raw() == 50 {
         let (min, max) = torch_selection_bounds(state.metadata());
+        return Ok(SelectionShape::LocalAabb { min, max });
+    } else if matches!(state.legacy_id().raw(), 101 | 102) {
+        let (min, max) = pane_bounds_for_state(chunks, position, state)?;
         return Ok(SelectionShape::LocalAabb { min, max });
     } else {
         shape_for_state(chunks, position, state)?
