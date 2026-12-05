@@ -91,3 +91,5 @@
 88	workbench_side	copy	textures/blocks/workbench_side.png
 89	sponge	copy	textures/blocks/sponge.png
 90	torch	copy	textures/blocks/torch.png
+91	fence_iron	copy	textures/blocks/fenceIron.png
+92	thin_glass_top	copy	textures/blocks/thinglass_top.png

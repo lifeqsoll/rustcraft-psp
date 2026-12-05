@@ -188,6 +188,21 @@ impl ChunkMesh {
                         BlockQuery::OutOfBounds => continue,
                         BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
                     };
+                    let legacy_id = state.legacy_id().raw();
+                    if legacy_id == 101 || legacy_id == 102 {
+                        let pass_budget = vertex_budget.saturating_sub(
+                            vertices.len() + cutout_vertices.len() + translucent_vertices.len(),
+                        );
+                        append_pane(
+                            &mut cutout_vertices,
+                            pass_budget,
+                            &mesh_world,
+                            block,
+                            origin,
+                            state,
+                        )?;
+                        continue;
+                    }
                     if state.legacy_id().raw() == 50 {
                         let pass_budget = vertex_budget
                             .saturating_sub(vertices.len() + translucent_vertices.len());
@@ -532,7 +547,7 @@ fn shape_for_mesh_world(
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
-        0 | 6 | 8..=11 | 31 | 37 | 38 | 50 | 83 => BlockShape::EMPTY,
+        0 | 6 | 8..=11 | 31 | 37 | 38 | 50 | 83 | 101 | 102 => BlockShape::EMPTY,
         1
         | 2
         | 3
@@ -778,6 +793,392 @@ fn append_torch(
                 color: 0xffff_ffff,
             });
         }
+    }
+    Ok(())
+}
+
+fn pane_connects_to(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    pane_id: u16,
+    offset: (i32, i32, i32),
+) -> Result<bool, ChunkMeshError> {
+    let neighbor = block
+        .offset_checked(offset.0, offset.1, offset.2)
+        .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+    match world.block(neighbor) {
+        BlockQuery::Loaded(state) => {
+            let id = state.legacy_id().raw();
+            Ok(id == pane_id || id == 20 || pane_neighbor_is_opaque(id))
+        }
+        BlockQuery::Unloaded | BlockQuery::OutOfBounds => Ok(false),
+        BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
+    }
+}
+
+fn pane_neighbor_is_opaque(id: u16) -> bool {
+    matches!(
+        id,
+        1..=5
+            | 7
+            | 12..=17
+            | 19
+            | 21..=24
+            | 35
+            | 39..=43
+            | 45..=49
+            | 56..=58
+            | 73..=74
+            | 80
+            | 82
+            | 87..=89
+            | 98
+            | 112
+            | 133
+            | 152
+            | 155
+    )
+}
+
+fn pane_face_occluded(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    pane_id: u16,
+    offset: (i32, i32, i32),
+) -> Result<bool, ChunkMeshError> {
+    let neighbor = block
+        .offset_checked(offset.0, offset.1, offset.2)
+        .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+    match world.block(neighbor) {
+        BlockQuery::Loaded(state) => {
+            let id = state.legacy_id().raw();
+            Ok(id == pane_id || pane_neighbor_is_opaque(id))
+        }
+        BlockQuery::Unloaded => Ok(false),
+        BlockQuery::OutOfBounds => Ok(true),
+        BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
+    }
+}
+
+fn fill_pane_cells(
+    occupied: &mut [[bool; 16]; 16],
+    z_start: usize,
+    z_end: usize,
+    x_start: usize,
+    x_end: usize,
+) {
+    for row in occupied.iter_mut().skip(z_start).take(z_end - z_start) {
+        row[x_start..x_end].fill(true);
+    }
+}
+
+fn append_pane(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    origin: BlockPos,
+    state: BlockState,
+) -> Result<(), ChunkMeshError> {
+    let pane_id = state.legacy_id().raw();
+    let west = pane_connects_to(world, block, pane_id, (-1, 0, 0))?;
+    let east = pane_connects_to(world, block, pane_id, (1, 0, 0))?;
+    let north = pane_connects_to(world, block, pane_id, (0, 0, -1))?;
+    let south = pane_connects_to(world, block, pane_id, (0, 0, 1))?;
+
+    // The 1.5.2 pane bounds use a two-pixel-wide strip centered in the block.
+    // Cardinal connections extend only that strip to the connected edge.
+    let mut occupied = [[false; 16]; 16];
+    fill_pane_cells(&mut occupied, 7, 9, 7, 9);
+    if west {
+        fill_pane_cells(&mut occupied, 7, 9, 0, 9);
+    }
+    if east {
+        fill_pane_cells(&mut occupied, 7, 9, 7, 16);
+    }
+    if north {
+        fill_pane_cells(&mut occupied, 0, 9, 7, 9);
+    }
+    if south {
+        fill_pane_cells(&mut occupied, 7, 16, 7, 9);
+    }
+
+    let top_occluded = pane_face_occluded(world, block, pane_id, (0, 1, 0))?;
+    let bottom_occluded = pane_face_occluded(world, block, pane_id, (0, -1, 0))?;
+    if !bottom_occluded {
+        append_pane_cap(
+            vertices,
+            vertex_budget,
+            BlockMeshContext {
+                block,
+                state,
+                origin,
+            },
+            &occupied,
+            BlockFace::Down,
+            0,
+        )?;
+    }
+    if !top_occluded {
+        append_pane_cap(
+            vertices,
+            vertex_budget,
+            BlockMeshContext {
+                block,
+                state,
+                origin,
+            },
+            &occupied,
+            BlockFace::Up,
+            16,
+        )?;
+    }
+
+    let context = BlockMeshContext {
+        block,
+        state,
+        origin,
+    };
+    for x in 0..=16 {
+        if (x == 0 && west) || (x == 16 && east) {
+            continue;
+        }
+        append_pane_side_runs(
+            vertices,
+            vertex_budget,
+            context,
+            &occupied,
+            BlockFace::West,
+            x,
+        )?;
+        append_pane_side_runs(
+            vertices,
+            vertex_budget,
+            context,
+            &occupied,
+            BlockFace::East,
+            x,
+        )?;
+    }
+    for z in 0..=16 {
+        if (z == 0 && north) || (z == 16 && south) {
+            continue;
+        }
+        append_pane_side_runs(
+            vertices,
+            vertex_budget,
+            context,
+            &occupied,
+            BlockFace::North,
+            z,
+        )?;
+        append_pane_side_runs(
+            vertices,
+            vertex_budget,
+            context,
+            &occupied,
+            BlockFace::South,
+            z,
+        )?;
+    }
+    Ok(())
+}
+
+fn append_pane_cap(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    context: BlockMeshContext,
+    occupied: &[[bool; 16]; 16],
+    face: BlockFace,
+    plane: u8,
+) -> Result<(), ChunkMeshError> {
+    let mut visited = [[false; 16]; 16];
+    for z0 in 0..16 {
+        for x0 in 0..16 {
+            if !occupied[z0][x0] || visited[z0][x0] {
+                continue;
+            }
+            let mut width = 1;
+            while x0 + width < 16 && occupied[z0][x0 + width] && !visited[z0][x0 + width] {
+                width += 1;
+            }
+            let mut depth = 1;
+            while z0 + depth < 16
+                && (0..width)
+                    .all(|dx| occupied[z0 + depth][x0 + dx] && !visited[z0 + depth][x0 + dx])
+            {
+                depth += 1;
+            }
+            for row in visited.iter_mut().skip(z0).take(depth) {
+                for cell in row.iter_mut().skip(x0).take(width) {
+                    *cell = true;
+                }
+            }
+            append_pane_face_rect(
+                vertices,
+                vertex_budget,
+                context,
+                face,
+                plane,
+                (x0 as u8, (x0 + width) as u8, z0 as u8, (z0 + depth) as u8),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn append_pane_side_runs(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    context: BlockMeshContext,
+    occupied: &[[bool; 16]; 16],
+    face: BlockFace,
+    plane: u8,
+) -> Result<(), ChunkMeshError> {
+    let mut visible_cells = [false; 16];
+    match face {
+        BlockFace::West | BlockFace::East => {
+            for (visible_cell, row) in visible_cells.iter_mut().zip(occupied.iter()) {
+                let negative = plane > 0 && row[usize::from(plane - 1)];
+                let positive = plane < 16 && row[usize::from(plane)];
+                *visible_cell = match face {
+                    BlockFace::West => positive && !negative,
+                    BlockFace::East => negative && !positive,
+                    _ => unreachable!(),
+                };
+            }
+        }
+        BlockFace::North | BlockFace::South => {
+            let empty_row = [false; 16];
+            let negative_row = if plane > 0 {
+                &occupied[usize::from(plane - 1)]
+            } else {
+                &empty_row
+            };
+            let positive_row = if plane < 16 {
+                &occupied[usize::from(plane)]
+            } else {
+                &empty_row
+            };
+            for (visible_cell, (negative, positive)) in visible_cells
+                .iter_mut()
+                .zip(negative_row.iter().zip(positive_row))
+            {
+                *visible_cell = match face {
+                    BlockFace::North => *positive && !*negative,
+                    BlockFace::South => *negative && !*positive,
+                    _ => unreachable!(),
+                };
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    let mut run_start = None;
+    for (along, visible) in visible_cells.iter().copied().enumerate() {
+        if visible {
+            run_start.get_or_insert(along);
+        } else if let Some(start) = run_start.take() {
+            let range = (start as u8, along as u8, 0, 16);
+            append_pane_face_rect(vertices, vertex_budget, context, face, plane, range)?;
+        }
+    }
+    if let Some(start) = run_start {
+        let range = (start as u8, 16, 0, 16);
+        append_pane_face_rect(vertices, vertex_budget, context, face, plane, range)?;
+    }
+    Ok(())
+}
+
+fn append_pane_face_rect(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    context: BlockMeshContext,
+    face: BlockFace,
+    plane: u8,
+    (u0, u1, v0, v1): (u8, u8, u8, u8),
+) -> Result<(), ChunkMeshError> {
+    let new_len = vertices
+        .len()
+        .checked_add(6)
+        .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+    if new_len > vertex_budget {
+        return Err(ChunkMeshError::VertexBudgetExceeded);
+    }
+    vertices
+        .try_reserve(6)
+        .map_err(|_| ChunkMeshError::AllocationFailed)?;
+    let texture = texture_for_block_face(context.state, face)
+        .ok_or(ChunkMeshError::UnsupportedBlockTexture(context.state))?;
+
+    let u0 = f32::from(u0) / 16.0;
+    let u1 = f32::from(u1) / 16.0;
+    let v0 = f32::from(v0) / 16.0;
+    let v1 = f32::from(v1) / 16.0;
+    let plane = f32::from(plane) / 16.0;
+    let corners = match face {
+        BlockFace::West => [
+            [plane, v0, u0],
+            [plane, v0, u1],
+            [plane, v1, u1],
+            [plane, v1, u0],
+        ],
+        BlockFace::East => [
+            [plane, v0, u1],
+            [plane, v0, u0],
+            [plane, v1, u0],
+            [plane, v1, u1],
+        ],
+        BlockFace::Down => [
+            [u0, plane, v1],
+            [u0, plane, v0],
+            [u1, plane, v0],
+            [u1, plane, v1],
+        ],
+        BlockFace::Up => [
+            [u0, plane, v0],
+            [u0, plane, v1],
+            [u1, plane, v1],
+            [u1, plane, v0],
+        ],
+        BlockFace::North => [
+            [u1, v0, plane],
+            [u0, v0, plane],
+            [u0, v1, plane],
+            [u1, v1, plane],
+        ],
+        BlockFace::South => [
+            [u0, v0, plane],
+            [u1, v0, plane],
+            [u1, v1, plane],
+            [u0, v1, plane],
+        ],
+    };
+    let base = [
+        (context.block.x - context.origin.x) as f32,
+        (context.block.y - context.origin.y) as f32,
+        (context.block.z - context.origin.z) as f32,
+    ];
+    let u_extent = u1 - u0;
+    let v_extent = v1 - v0;
+    let uvs = [
+        [0.0, v_extent],
+        [u_extent, v_extent],
+        [u_extent, 0.0],
+        [0.0, 0.0],
+    ];
+    for corner_index in [0, 1, 2, 0, 2, 3] {
+        let corner = corners[corner_index];
+        vertices.push(MeshVertex {
+            position: [
+                base[0] + corner[0],
+                base[1] + corner[1],
+                base[2] + corner[2],
+            ],
+            uv: uvs[corner_index],
+            texture,
+            color: 0xffff_ffff,
+        });
     }
     Ok(())
 }

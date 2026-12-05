@@ -252,6 +252,18 @@ fn build_glass_scene(blocks: &[(BlockPos, u16)]) -> ChunkMesh {
     ChunkMesh::build(&chunks, handle, 0, 4096).unwrap()
 }
 
+fn build_pane_scene(blocks: &[(BlockPos, u16)]) -> Result<ChunkMesh, ChunkMeshError> {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for &(position, raw_state) in blocks {
+        chunks
+            .set_block(position, BlockState::from_raw(raw_state))
+            .unwrap();
+    }
+    make_ready(&mut chunks, handle);
+    ChunkMesh::build(&chunks, handle, 0, 4096)
+}
+
 #[test]
 fn glass_uses_translucent_pass_instead_of_opaque_geometry() {
     let mesh = build_glass_scene(&[(BlockPos::new(1, 1, 1), 20)]);
@@ -280,6 +292,169 @@ fn opaque_face_adjacent_to_glass_remains_visible() {
 
     assert_eq!(mesh.vertices().len(), 36);
     assert_eq!(mesh.translucent_vertices().len(), 36);
+}
+
+#[test]
+fn iron_bars_use_the_cutout_pass_and_original_fence_sprite() {
+    let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 101)])
+        .expect("legacy iron bars must produce a pane mesh");
+
+    assert!(mesh.vertices().is_empty());
+    assert!(mesh.translucent_vertices().is_empty());
+    assert_eq!(mesh.cutout_vertices().len(), 36);
+    assert!(
+        mesh.cutout_vertices()
+            .iter()
+            .all(|vertex| vertex.texture as u8 == 91)
+    );
+}
+
+#[test]
+fn glass_panes_use_the_default_alpha_cutout_pass_with_side_and_top_sprites() {
+    let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 102)])
+        .expect("legacy glass panes must produce a pane mesh");
+
+    assert!(mesh.vertices().is_empty());
+    assert!(mesh.translucent_vertices().is_empty());
+    assert_eq!(mesh.cutout_vertices().len(), 36);
+    assert_eq!(
+        mesh.cutout_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture as u8 == 92)
+            .count(),
+        12
+    );
+    assert_eq!(
+        mesh.cutout_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture as u8 == 62)
+            .count(),
+        24
+    );
+}
+
+#[test]
+fn pane_bounds_extend_to_an_opaque_cardinal_neighbor() {
+    let cases = [
+        ((-1, 0, 0), [1.0, 1.0, 1.4375], [1.5625, 2.0, 1.5625]),
+        ((1, 0, 0), [1.4375, 1.0, 1.4375], [2.0, 2.0, 1.5625]),
+        ((0, 0, -1), [1.4375, 1.0, 1.0], [1.5625, 2.0, 1.5625]),
+        ((0, 0, 1), [1.4375, 1.0, 1.4375], [1.5625, 2.0, 2.0]),
+    ];
+    for ((dx, dy, dz), expected_min, expected_max) in cases {
+        let mesh = build_pane_scene(&[
+            (BlockPos::new(1, 1, 1), 101),
+            (BlockPos::new(1 + dx, 1 + dy, 1 + dz), 1),
+        ])
+        .expect("legacy iron bars next to a full block must mesh");
+        let pane_vertices: Vec<_> = mesh
+            .cutout_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture as u8 == 91)
+            .collect();
+        assert!(!pane_vertices.is_empty());
+
+        let min = core::array::from_fn::<_, 3, _>(|axis| {
+            pane_vertices
+                .iter()
+                .map(|vertex| vertex.position[axis])
+                .fold(f32::INFINITY, f32::min)
+        });
+        let max = core::array::from_fn::<_, 3, _>(|axis| {
+            pane_vertices
+                .iter()
+                .map(|vertex| vertex.position[axis])
+                .fold(f32::NEG_INFINITY, f32::max)
+        });
+
+        assert_eq!(min, expected_min, "neighbor offset ({dx}, {dy}, {dz})");
+        assert_eq!(max, expected_max, "neighbor offset ({dx}, {dy}, {dz})");
+    }
+}
+
+#[test]
+fn identical_adjacent_panes_connect_without_an_internal_end_face() {
+    let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 101), (BlockPos::new(2, 1, 1), 101)])
+        .expect("adjacent legacy panes must mesh");
+
+    assert_eq!(mesh.cutout_vertices().len(), 60);
+    assert!(
+        mesh.cutout_vertices()
+            .iter()
+            .all(|vertex| vertex.texture as u8 == 91)
+    );
+}
+
+#[test]
+fn glass_pane_connects_to_the_original_full_glass_block() {
+    let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 102), (BlockPos::new(2, 1, 1), 20)])
+        .expect("glass pane next to full glass must mesh");
+    let pane_vertices: Vec<_> = mesh
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 92)
+        .collect();
+
+    assert!(!pane_vertices.is_empty());
+    assert_eq!(
+        pane_vertices
+            .iter()
+            .map(|vertex| vertex.position[0])
+            .fold(f32::NEG_INFINITY, f32::max),
+        2.0
+    );
+}
+
+#[test]
+fn pane_does_not_connect_to_a_nonopaque_half_slab() {
+    let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 101), (BlockPos::new(2, 1, 1), 44)])
+        .expect("iron bars next to a half slab must mesh");
+    let pane_vertices: Vec<_> = mesh
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 91)
+        .collect();
+
+    assert_eq!(pane_vertices.len(), 36);
+    assert_eq!(
+        pane_vertices
+            .iter()
+            .map(|vertex| vertex.position[0])
+            .fold(f32::NEG_INFINITY, f32::max),
+        1.5625
+    );
+}
+
+#[test]
+fn pane_connects_to_an_opaque_neighbor_across_a_chunk_boundary() {
+    let mut chunks = store(2, 2, 16384);
+    let pane_chunk = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east_chunk = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(15, 1, 1), BlockState::from_raw(101))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(16, 1, 1), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, pane_chunk);
+    make_ready(&mut chunks, east_chunk);
+
+    let mesh = ChunkMesh::build(&chunks, pane_chunk, 0, 4096)
+        .expect("pane mesh must read a loaded neighbor chunk");
+    let pane_vertices: Vec<_> = mesh
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 91)
+        .collect();
+
+    assert!(!pane_vertices.is_empty());
+    assert_eq!(
+        pane_vertices
+            .iter()
+            .map(|vertex| vertex.position[0])
+            .fold(f32::NEG_INFINITY, f32::max),
+        16.0
+    );
 }
 
 fn reference_tile_faces(shapes: &HashMap<BlockPos, u8>) -> BTreeSet<TileFace> {
