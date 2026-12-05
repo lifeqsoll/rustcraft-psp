@@ -122,14 +122,26 @@ const LOG_INTERVAL_MICROS: u64 = 5_000_000;
 const RENDER_LAYER_DIAGNOSTIC_PERIOD_MICROS: u64 = 6_000_000;
 const GENERATED_AUTOSAVE_INTERVAL_MICROS: u64 = 60_000_000;
 const LOG_MAX_BYTES: u64 = 256 * 1024;
-const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
-const LOG_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1";
-const REGION_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/region/";
-const TEXTURE_ATLAS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/atlas.rgba";
-const HOTBAR_TEXTURE_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/hotbar.rgba";
-const CREATIVE_INVENTORY_PANEL_PATH: &str =
-    "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/creative-inventory.rgba";
-const CREATIVE_INVENTORY_TABS_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/creative-tabs.rgba";
+macro_rules! savedata_path {
+    ($relative:literal) => {
+        if cfg!(feature = "framebuffer-snapshot") {
+            concat!("ms0:/PSP/SAVEDATA/RCPSF001/", $relative)
+        } else {
+            concat!("ms0:/PSP/SAVEDATA/RUSTCFT1/", $relative)
+        }
+    };
+}
+const LOG_PATH: &str = savedata_path!("DIAG.CSV");
+const LOG_DIRECTORY: &str = if cfg!(feature = "framebuffer-snapshot") {
+    "ms0:/PSP/SAVEDATA/RCPSF001"
+} else {
+    "ms0:/PSP/SAVEDATA/RUSTCFT1"
+};
+const REGION_DIRECTORY: &str = savedata_path!("WORLD/region/");
+const TEXTURE_ATLAS_PATH: &str = savedata_path!("WORLD/atlas.rgba");
+const HOTBAR_TEXTURE_PATH: &str = savedata_path!("WORLD/hotbar.rgba");
+const CREATIVE_INVENTORY_PANEL_PATH: &str = savedata_path!("WORLD/creative-inventory.rgba");
+const CREATIVE_INVENTORY_TABS_PATH: &str = savedata_path!("WORLD/creative-tabs.rgba");
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
