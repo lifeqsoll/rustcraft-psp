@@ -301,6 +301,30 @@ fn tree_log_faces_match_legacy_152_axis_and_species_metadata() {
 }
 
 #[test]
+fn tnt_faces_match_legacy_152_top_bottom_and_side_textures() {
+    use rustcraft_core::texture_atlas::BlockTextureFace::{Bottom, East, North, South, Top, West};
+
+    for metadata in 0_u16..=15 {
+        let state = BlockState::from_raw(46 | (metadata << 12));
+        assert_eq!(
+            TextureTile::for_block_state_face(state, Top),
+            Some(TextureTile::TntTop)
+        );
+        assert_eq!(
+            TextureTile::for_block_state_face(state, Bottom),
+            Some(TextureTile::TntBottom)
+        );
+        for face in [North, South, West, East] {
+            assert_eq!(
+                TextureTile::for_block_state_face(state, face),
+                Some(TextureTile::TntSide),
+                "metadata {metadata}, face {face:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn grass_side_top_of_texture_maps_to_top_of_block() {
     let (chunks, handle) = ready_chunk_with(BlockState::from_raw(2));
     let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();

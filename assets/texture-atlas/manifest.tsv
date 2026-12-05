@@ -81,3 +81,6 @@
 78	tree_spruce	copy	textures/blocks/tree_spruce.png
 79	tree_birch	copy	textures/blocks/tree_birch.png
 80	tree_jungle	copy	textures/blocks/tree_jungle.png
+81	tnt_top	copy	textures/blocks/tnt_top.png
+82	tnt_bottom	copy	textures/blocks/tnt_bottom.png
+83	tnt_side	copy	textures/blocks/tnt_side.png

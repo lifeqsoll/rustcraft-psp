@@ -85,6 +85,9 @@ pub enum TextureTile {
     TreeSpruce = 78,
     TreeBirch = 79,
     TreeJungle = 80,
+    TntTop = 81,
+    TntBottom = 82,
+    TntSide = 83,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -154,7 +157,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 81] = [
+    pub const ALL: [Self; 84] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -236,6 +239,9 @@ impl TextureTile {
         Self::TreeSpruce,
         Self::TreeBirch,
         Self::TreeJungle,
+        Self::TntTop,
+        Self::TntBottom,
+        Self::TntSide,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -430,6 +436,15 @@ impl TextureTile {
                 _ => Some(Self::Stone),
             },
             45 => Some(Self::Brick),
+            46 => Some(match face {
+                BlockTextureFace::Top => Self::TntTop,
+                BlockTextureFace::Bottom => Self::TntBottom,
+                BlockTextureFace::Side
+                | BlockTextureFace::North
+                | BlockTextureFace::South
+                | BlockTextureFace::West
+                | BlockTextureFace::East => Self::TntSide,
+            }),
             49 => Some(Self::Obsidian),
             56 => Some(Self::DiamondOre),
             57 => Some(Self::DiamondBlock),
@@ -543,6 +558,9 @@ impl TextureTile {
             Self::TreeSpruce => "tree_spruce",
             Self::TreeBirch => "tree_birch",
             Self::TreeJungle => "tree_jungle",
+            Self::TntTop => "tnt_top",
+            Self::TntBottom => "tnt_bottom",
+            Self::TntSide => "tnt_side",
         }
     }
 
