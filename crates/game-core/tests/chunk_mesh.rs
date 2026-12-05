@@ -9,6 +9,7 @@ use rustcraft_core::chunks::{
 };
 use rustcraft_core::debug_world::ChunkBackedDebugScene;
 use rustcraft_core::math::{Aabb, DVec3};
+use rustcraft_core::texture_atlas::TextureTile;
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
 fn store(chunks: usize, sections: usize, section_bytes: usize) -> ChunkStore {
@@ -625,6 +626,150 @@ fn chunk_mesh_treats_the_legacy_double_stone_slab_as_a_full_cube() {
             && (1.0..=2.0).contains(&vertex.position[1])
             && (1.0..=2.0).contains(&vertex.position[2])
     }));
+}
+
+#[test]
+fn chunk_mesh_renders_legacy_wooden_slab_states_with_original_plank_tiles() {
+    let cases = [
+        (0_u8, TextureTile::OakPlanks, 0.0, 0.5),
+        (1, TextureTile::SprucePlanks, 0.0, 0.5),
+        (2, TextureTile::BirchPlanks, 0.0, 0.5),
+        (3, TextureTile::JunglePlanks, 0.0, 0.5),
+        (8, TextureTile::OakPlanks, 0.5, 1.0),
+        (9, TextureTile::SprucePlanks, 0.5, 1.0),
+        (10, TextureTile::BirchPlanks, 0.5, 1.0),
+        (11, TextureTile::JunglePlanks, 0.5, 1.0),
+    ];
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for (index, (metadata, _, _, _)) in cases.iter().enumerate() {
+        let x = 1 + index as i32 * 2;
+        chunks
+            .set_block(
+                BlockPos::new(x, 1, 1),
+                BlockState::from_raw(126 | (u16::from(*metadata) << 12)),
+            )
+            .unwrap();
+    }
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 8 * 36).unwrap();
+    for (index, (metadata, tile, expected_min_y, expected_max_y)) in cases.iter().enumerate() {
+        let x = (1 + index * 2) as f32;
+        let vertices: Vec<_> = mesh
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.position[0] >= x && vertex.position[0] <= x + 1.0)
+            .collect();
+        assert_eq!(vertices.len(), 36, "metadata {metadata}");
+        assert!(vertices.iter().all(|vertex| vertex.texture == *tile));
+        assert_eq!(
+            vertices
+                .iter()
+                .map(|vertex| vertex.position[1])
+                .fold(f32::INFINITY, f32::min),
+            1.0 + expected_min_y,
+            "metadata {metadata} minimum Y"
+        );
+        assert_eq!(
+            vertices
+                .iter()
+                .map(|vertex| vertex.position[1])
+                .fold(f32::NEG_INFINITY, f32::max),
+            1.0 + expected_max_y,
+            "metadata {metadata} maximum Y"
+        );
+    }
+}
+
+#[test]
+fn chunk_mesh_renders_legacy_double_wooden_slabs_as_full_cubes() {
+    let cases = [
+        (0_u8, TextureTile::OakPlanks),
+        (1, TextureTile::SprucePlanks),
+        (2, TextureTile::BirchPlanks),
+        (3, TextureTile::JunglePlanks),
+    ];
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for (index, (metadata, _)) in cases.iter().enumerate() {
+        let x = 1 + index as i32 * 3;
+        chunks
+            .set_block(
+                BlockPos::new(x, 1, 1),
+                BlockState::from_raw(125 | (u16::from(*metadata) << 12)),
+            )
+            .unwrap();
+    }
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 4 * 36).unwrap();
+    for (index, (metadata, tile)) in cases.iter().enumerate() {
+        let x = (1 + index * 3) as f32;
+        let vertices: Vec<_> = mesh
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.position[0] >= x && vertex.position[0] <= x + 1.0)
+            .collect();
+        assert_eq!(vertices.len(), 36, "metadata {metadata}");
+        assert!(vertices.iter().all(|vertex| vertex.texture == *tile));
+        assert!(
+            vertices
+                .iter()
+                .all(|vertex| (1.0..=2.0).contains(&vertex.position[1]))
+        );
+    }
+}
+
+#[test]
+fn wooden_slab_states_reject_unregistered_material_metadata() {
+    for (id, metadata) in [
+        (125_u16, 4_u8),
+        (125, 15),
+        (126, 4),
+        (126, 7),
+        (126, 12),
+        (126, 15),
+    ] {
+        let state = BlockState::from_raw(id | (u16::from(metadata) << 12));
+        let mut chunks = store(1, 1, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks.set_block(BlockPos::new(1, 1, 1), state).unwrap();
+        make_ready(&mut chunks, handle);
+
+        assert_eq!(
+            ChunkMesh::build(&chunks, handle, 0, 36),
+            Err(ChunkMeshError::UnsupportedBlockState(state)),
+            "block {id}, metadata {metadata}"
+        );
+    }
+}
+
+#[test]
+fn wooden_slab_collision_boxes_follow_upper_half_metadata() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(2, 2, 2), BlockState::from_raw(126))
+        .unwrap();
+    chunks
+        .set_block(
+            BlockPos::new(4, 2, 2),
+            BlockState::from_raw(126 | (8_u16 << 12)),
+        )
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    for (x, expected_min_y, expected_max_y) in [(2.0, 2.0, 2.5), (4.0, 2.5, 3.0)] {
+        let query = Aabb::new(DVec3::new(x, 2.0, 2.0), DVec3::new(x + 0.99, 2.99, 2.99)).unwrap();
+        let mut output = [Aabb::EMPTY; 2];
+        let count =
+            ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut output)
+                .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(output[0].min(), DVec3::new(x, expected_min_y, 2.0));
+        assert_eq!(output[0].max(), DVec3::new(x + 1.0, expected_max_y, 3.0));
+    }
 }
 
 #[test]

@@ -340,6 +340,18 @@ impl TextureTile {
                 3 => Some(Self::JunglePlanks),
                 _ => Some(Self::OakPlanks),
             },
+            125 if metadata <= 3 => match metadata {
+                1 => Some(Self::SprucePlanks),
+                2 => Some(Self::BirchPlanks),
+                3 => Some(Self::JunglePlanks),
+                _ => Some(Self::OakPlanks),
+            },
+            126 if metadata & 0x07 <= 3 => match metadata & 0x03 {
+                1 => Some(Self::SprucePlanks),
+                2 => Some(Self::BirchPlanks),
+                3 => Some(Self::JunglePlanks),
+                _ => Some(Self::OakPlanks),
+            },
             6 => Some(match metadata & 3 {
                 1 => Self::SpruceSapling,
                 2 => Self::BirchSapling,
@@ -718,6 +730,43 @@ mod tests {
             ),
             Some(TextureTile::RedFlower)
         );
+    }
+
+    #[test]
+    fn wooden_slab_states_resolve_their_plank_species_for_inventory_faces() {
+        use super::BlockTextureFace;
+        use crate::blocks::BlockState;
+
+        for (wood, tile) in [
+            (0_u16, TextureTile::OakPlanks),
+            (1, TextureTile::SprucePlanks),
+            (2, TextureTile::BirchPlanks),
+            (3, TextureTile::JunglePlanks),
+        ] {
+            for state in [
+                BlockState::from_raw(125 | (wood << 12)),
+                BlockState::from_raw(126 | (wood << 12)),
+                BlockState::from_raw(126 | ((wood | 8) << 12)),
+            ] {
+                assert_eq!(
+                    TextureTile::for_block_state_face(state, BlockTextureFace::Top),
+                    Some(tile)
+                );
+                assert_eq!(
+                    TextureTile::for_block_state_face(state, BlockTextureFace::Side),
+                    Some(tile)
+                );
+            }
+        }
+        for (id, metadata) in [(125_u16, 4_u16), (126, 4), (126, 12)] {
+            assert_eq!(
+                TextureTile::for_block_state_face(
+                    BlockState::from_raw(id | (metadata << 12)),
+                    BlockTextureFace::Top,
+                ),
+                None
+            );
+        }
     }
 
     #[test]

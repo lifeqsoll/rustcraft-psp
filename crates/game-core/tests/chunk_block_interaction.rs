@@ -243,6 +243,61 @@ fn chunk_ray_trace_uses_stair_and_slab_selection_shapes() {
 }
 
 #[test]
+fn chunk_ray_trace_uses_wood_slab_metadata_for_upper_and_lower_selection() {
+    for line in include_str!("fixtures/mc152-wood-slab-ray-trace.json").lines() {
+        let case: Value = serde_json::from_str(line).unwrap();
+        let block = &case["blocks"][0];
+        let position = BlockPos::new(
+            block[0].as_i64().unwrap() as i32,
+            block[1].as_i64().unwrap() as i32,
+            block[2].as_i64().unwrap() as i32,
+        );
+        let state = BlockState::from_raw(
+            block[3].as_u64().unwrap() as u16 | ((block[4].as_u64().unwrap() as u16) << 12),
+        );
+        let (mut chunks, _) = ready_oracle_world(&[]);
+        chunks.set_block(position, state).unwrap();
+
+        let start = vec3(&case["start"]);
+        let end = vec3(&case["end"]);
+        let ray = Ray::new(
+            start,
+            DVec3::new(end.x - start.x, end.y - start.y, end.z - start.z),
+        )
+        .unwrap();
+        let hit = ray_trace_chunk_blocks(&chunks, ray, 1.0).unwrap();
+        if case["hit"].is_null() {
+            assert_eq!(hit, None, "case {}", case["case"]);
+            continue;
+        }
+
+        let hit = hit.unwrap_or_else(|| panic!("case {} missed", case["case"]));
+        let expected = &case["hit"];
+        assert_eq!(
+            hit.block,
+            BlockPos::new(
+                expected["block"][0].as_i64().unwrap() as i32,
+                expected["block"][1].as_i64().unwrap() as i32,
+                expected["block"][2].as_i64().unwrap() as i32,
+            ),
+            "case {}",
+            case["case"]
+        );
+        assert_eq!(hit.state, state, "case {}", case["case"]);
+        assert_eq!(
+            hit.face,
+            face_from_java_id(expected["face_id"].as_u64().unwrap()),
+            "case {}",
+            case["case"]
+        );
+        let expected_point = vec3(&expected["point"]);
+        assert!((hit.point.x - expected_point.x).abs() <= 1.0e-9);
+        assert!((hit.point.y - expected_point.y).abs() <= 1.0e-9);
+        assert!((hit.point.z - expected_point.z).abs() <= 1.0e-9);
+    }
+}
+
+#[test]
 fn isolated_pane_ray_selection_matches_original_full_block_bounds() {
     let (mut chunks, _) = ready_oracle_world(&[]);
     chunks

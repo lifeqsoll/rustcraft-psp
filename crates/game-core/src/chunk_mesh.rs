@@ -612,6 +612,11 @@ fn shape_for_mesh_world(
         | 133
         | 152
         | 155 => BlockShape::FULL,
+        125 if state.metadata() <= 3 => BlockShape::FULL,
+        126 if state.metadata() & 0x07 <= 3 && state.metadata() & 0x08 == 0 => {
+            BlockShape::LOWER_SLAB
+        }
+        126 if state.metadata() & 0x07 <= 3 => BlockShape::UPPER_SLAB,
         44 if state.metadata() & 0x08 == 0 => BlockShape::LOWER_SLAB,
         44 => BlockShape::UPPER_SLAB,
         id if is_stair_id(id) => stair_shape(world, position, state)?,
@@ -2023,7 +2028,7 @@ fn texture_for_block_face(state: BlockState, face: BlockFace) -> Option<TextureT
         21 => Some(TextureTile::LapisOre),
         24 => TextureTile::for_block_state_face(state, block_texture_face(face)),
         128 => Some(sandstone()),
-        43 | 44 => slab_texture(state, face),
+        43 | 44 | 125 | 126 => slab_texture(state, face),
         56 => Some(TextureTile::DiamondOre),
         73 => Some(TextureTile::RedstoneOre),
         82 => Some(TextureTile::Clay),
@@ -2056,6 +2061,19 @@ fn slab_texture(state: BlockState, face: BlockFace) -> Option<TextureTile> {
     let metadata = state.metadata();
     if id == 43 && metadata > 7 {
         return None;
+    }
+    if id == 125 {
+        return (metadata <= 3)
+            .then(|| TextureTile::for_block_state_face(state, block_texture_face(face)))
+            .flatten();
+    }
+    if id == 126 {
+        let wood_type = metadata & 0x07;
+        if wood_type > 3 {
+            return None;
+        }
+        let planks = BlockState::from_raw(5 | (u16::from(wood_type) << 12));
+        return TextureTile::for_block_state_face(planks, block_texture_face(face));
     }
     match metadata & 7 {
         0 if id == 44 && !matches!(face, BlockFace::Up | BlockFace::Down) => {

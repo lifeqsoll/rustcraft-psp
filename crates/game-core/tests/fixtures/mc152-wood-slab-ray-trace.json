@@ -1,0 +1,5 @@
+{"case":"wood_lower_hit","start":[0.5,33.25,-1.0],"end":[0.5,33.25,2.0],"blocks":[[0,33,0,126,2]],"hit":{"block":[0,33,0],"face_id":2,"point":[0.5,33.25,0.0]}}
+{"case":"wood_lower_upper_miss","start":[0.5,33.75,-1.0],"end":[0.5,33.75,2.0],"blocks":[[0,33,0,126,2]],"hit":null}
+{"case":"wood_upper_hit","start":[0.5,33.75,-1.0],"end":[0.5,33.75,2.0],"blocks":[[0,33,0,126,10]],"hit":{"block":[0,33,0],"face_id":2,"point":[0.5,33.75,0.0]}}
+{"case":"wood_upper_lower_miss","start":[0.5,33.25,-1.0],"end":[0.5,33.25,2.0],"blocks":[[0,33,0,126,10]],"hit":null}
+{"case":"wood_double_slab_full_cube_hit","start":[0.5,33.75,-1.0],"end":[0.5,33.75,2.0],"blocks":[[0,33,0,125,1]],"hit":{"block":[0,33,0],"face_id":2,"point":[0.5,33.75,0.0]}}
