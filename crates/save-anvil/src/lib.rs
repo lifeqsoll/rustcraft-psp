@@ -21,6 +21,7 @@ mod height_map;
 mod legacy_152_light_properties;
 mod player_state;
 mod region;
+mod runtime_block_light;
 mod sky_light;
 mod transaction;
 mod world_directory;
@@ -64,6 +65,7 @@ pub use region::{
     RegionLimits, RegionWriteError, RegionWriteLimits, RegionWritePlan, prepare_chunk_write,
     region_cache_hit, replace_region_cache,
 };
+pub use runtime_block_light::{ResidentBlockLightError, rebuild_resident_chunk_block_light};
 pub use sky_light::{
     LegacySkylightChunk, LegacySkylightError, rebuild_legacy_skylight,
     rebuild_legacy_skylight_chunks,

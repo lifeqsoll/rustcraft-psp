@@ -196,6 +196,52 @@ pub struct ChunkStore {
     resident_chunks: usize,
 }
 
+/// Fair, allocation-free selection of ready chunks that need block-light work.
+///
+/// The caller controls the resident handle order and performs the actual
+/// lighting operation. Each returned handle advances the cursor so a busy
+/// chunk cannot starve its neighbors across frames.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DirtyLightScheduler {
+    cursor: usize,
+}
+
+impl DirtyLightScheduler {
+    pub const fn new() -> Self {
+        Self { cursor: 0 }
+    }
+
+    /// Returns the next ready chunk with dirty light sections and advances
+    /// the round-robin cursor to the following handle.
+    pub fn next_ready_dirty_chunk(
+        &mut self,
+        chunks: &ChunkStore,
+        handles: &[ChunkHandle],
+    ) -> Option<(ChunkHandle, u16)> {
+        let count = handles.len();
+        if count == 0 {
+            return None;
+        }
+        self.cursor %= count;
+        for offset in 0..count {
+            let index = (self.cursor + offset) % count;
+            let handle = handles[index];
+            if chunks.lifecycle(handle) != Ok(ChunkLifecycle::Ready) {
+                continue;
+            }
+            let Ok(dirty_sections) = chunks.dirty_light_sections(handle) else {
+                continue;
+            };
+            if dirty_sections == 0 {
+                continue;
+            }
+            self.cursor = (index + 1) % count;
+            return Some((handle, dirty_sections));
+        }
+        None
+    }
+}
+
 impl ChunkStore {
     pub fn new(config: ChunkStoreConfig) -> Result<Self, ChunkError> {
         let mut chunks = Vec::new();

@@ -14,7 +14,7 @@ use rustcraft_core::{
     chunk_mesh::{ChunkMesh, ChunkMeshError, section_may_depend_on_block_edit},
     chunks::{
         BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
-        GenerationOutcome,
+        DirtyLightScheduler, GenerationOutcome,
     },
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
@@ -58,7 +58,8 @@ use rustcraft_save_anvil::{
     LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
     WorldDirectoryError, build_legacy_generated_chunk_nbt, export_chunk_block_arrays,
     import_region_chunk, legacy_152_block_light_properties, read_region_snapshot_recovering,
-    region_cache_hit, replace_region_cache,
+    rebuild_resident_chunk_block_light, region_cache_hit, replace_region_cache,
+    ResidentBlockLightError,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -68,6 +69,7 @@ const STREAM_STEP_CHUNKS: usize = CHUNK_WINDOW_SIDE;
 const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
 const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
 const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
+const LIGHT_REBUILDS_PER_FRAME: usize = 1;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 2;
@@ -365,6 +367,29 @@ struct InteractiveWorld {
     generator: Option<LegacyOverworldGenerator>,
     generated_seed: Option<i64>,
     generated_paths: Option<LegacyWorldPaths>,
+    light_scheduler: DirtyLightScheduler,
+    failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FailedLightUpdate {
+    position: ChunkPos,
+    block_revision: u64,
+    light_bytes: usize,
+    light_sections: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RuntimeLightError {
+    Rebuild(ResidentBlockLightError),
+    Store(ChunkError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RuntimeLightReport {
+    position: ChunkPos,
+    dirty_sections: u16,
+    result: Result<(), RuntimeLightError>,
 }
 
 struct GeneratedWorldSession {
@@ -522,6 +547,8 @@ impl InteractiveWorld {
                 generator: None,
                 generated_seed: None,
                 generated_paths: None,
+                light_scheduler: DirtyLightScheduler::new(),
+                failed_light_updates: [None; RESIDENT_CHUNKS],
             },
             spawn,
         ))
@@ -692,6 +719,8 @@ impl InteractiveWorld {
                 generator: Some(generator),
                 generated_seed: Some(seed),
                 generated_paths: Some(paths),
+                light_scheduler: DirtyLightScheduler::new(),
+                failed_light_updates: [None; RESIDENT_CHUNKS],
             },
             spawn,
         ))
@@ -1006,6 +1035,8 @@ impl InteractiveWorld {
             generator: None,
             generated_seed: None,
             generated_paths: None,
+            light_scheduler: DirtyLightScheduler::new(),
+            failed_light_updates: [None; RESIDENT_CHUNKS],
         })
     }
 
@@ -1436,6 +1467,147 @@ impl InteractiveWorld {
                 upload: upload_measurement,
             }),
         })
+    }
+
+    /// Rebuilds at most one ready chunk's complete 16-section BlockLight per frame.
+    /// Failed revisions stay dirty but are not retried until block contents change.
+    fn rebuild_one_dirty_light_chunk(&mut self) -> Option<RuntimeLightReport> {
+        let count = self.chunk_handles.len().min(RESIDENT_CHUNKS);
+        if count == 0 {
+            return None;
+        }
+
+        let mut resident_positions = [ChunkPos::new(i32::MIN, i32::MIN); RESIDENT_CHUNKS];
+        let mut ready_positions = [ChunkPos::new(i32::MIN, i32::MIN); RESIDENT_CHUNKS];
+        for (index, &handle) in self.chunk_handles.iter().take(count).enumerate() {
+            if let Ok(position) = self.chunks.position(handle) {
+                resident_positions[index] = position;
+                if self.chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready) {
+                    ready_positions[index] = position;
+                }
+            }
+        }
+        for failed in &mut self.failed_light_updates {
+            if failed.is_some_and(|entry| {
+                !resident_positions[..count].contains(&entry.position)
+                    || !ready_positions[..count].contains(&entry.position)
+            }) {
+                *failed = None;
+            }
+        }
+
+        let (handle, dirty_sections) = self.light_scheduler.next_ready_dirty_chunk(
+            &self.chunks,
+            &self.chunk_handles[..count],
+        )?;
+        let position = self.chunks.position(handle).ok()?;
+        let block_revision = self.chunks.revision(handle).ok()?;
+        let light_bytes = self.chunks.light_bytes();
+        let light_sections = self.chunks.light_section_count();
+        if self.light_failure_is_current(
+            position,
+            block_revision,
+            light_bytes,
+            light_sections,
+        ) {
+            return None;
+        }
+
+        let result = (|| {
+            let rebuilt = rebuild_resident_chunk_block_light(&self.chunks, handle)
+                .map_err(RuntimeLightError::Rebuild)?;
+            for section in rebuilt {
+                self.chunks
+                    .replace_section_lights(
+                        handle,
+                        section.y,
+                        &section.block_light,
+                        &section.sky_light,
+                    )
+                    .map_err(RuntimeLightError::Store)?;
+            }
+            self.chunks
+                .clear_dirty_light_sections(handle, dirty_sections)
+                .map_err(RuntimeLightError::Store)
+        })();
+
+        if result.is_err() {
+            let light_bytes = self.chunks.light_bytes();
+            let light_sections = self.chunks.light_section_count();
+            self.remember_light_failure(
+                position,
+                block_revision,
+                light_bytes,
+                light_sections,
+            );
+        } else {
+            self.clear_light_failure(position);
+        }
+        Some(RuntimeLightReport {
+            position,
+            dirty_sections,
+            result,
+        })
+    }
+
+    fn light_failure_is_current(
+        &mut self,
+        position: ChunkPos,
+        revision: u64,
+        light_bytes: usize,
+        light_sections: usize,
+    ) -> bool {
+        for slot in &mut self.failed_light_updates {
+            let Some(failure) = *slot else {
+                continue;
+            };
+            if failure.position != position {
+                continue;
+            }
+            if failure.block_revision == revision
+                && failure.light_bytes == light_bytes
+                && failure.light_sections == light_sections
+            {
+                return true;
+            }
+            *slot = None;
+        }
+        false
+    }
+
+    fn remember_light_failure(
+        &mut self,
+        position: ChunkPos,
+        revision: u64,
+        light_bytes: usize,
+        light_sections: usize,
+    ) {
+        if let Some(slot) = self.failed_light_updates.iter_mut().find(|slot| {
+            slot.is_some_and(|failure| failure.position == position)
+        }) {
+            *slot = Some(FailedLightUpdate {
+                position,
+                block_revision: revision,
+                light_bytes,
+                light_sections,
+            });
+        } else if let Some(slot) = self.failed_light_updates.iter_mut().find(|slot| slot.is_none())
+        {
+            *slot = Some(FailedLightUpdate {
+                position,
+                block_revision: revision,
+                light_bytes,
+                light_sections,
+            });
+        }
+    }
+
+    fn clear_light_failure(&mut self, position: ChunkPos) {
+        for slot in &mut self.failed_light_updates {
+            if slot.is_some_and(|failure| failure.position == position) {
+                *slot = None;
+            }
+        }
     }
 
     fn finish_stream_precommit(
@@ -3508,6 +3680,35 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     storage,
                     format_args!("items_picked_up,tick={tick},count={picked_up}"),
                 );
+            }
+        }
+
+        for _ in 0..LIGHT_REBUILDS_PER_FRAME {
+            let lighting_started = clock.now_micros()?;
+            let Some(report) = world.rebuild_one_dirty_light_chunk() else {
+                break;
+            };
+            let elapsed_us = clock.now_micros()?.saturating_sub(lighting_started);
+            match report.result {
+                Ok(()) => log.line(
+                    storage,
+                    format_args!(
+                        "lighting,rebuild=complete,x={},z={},dirty_mask=0x{:04x},dirty_sections_count={},elapsed_us={elapsed_us}",
+                        report.position.x,
+                        report.position.z,
+                        report.dirty_sections,
+                        report.dirty_sections.count_ones()
+                    ),
+                ),
+                Err(error) => log.line(
+                    storage,
+                    format_args!(
+                        "lighting,rebuild=deferred,x={},z={},dirty_mask=0x{:04x},elapsed_us={elapsed_us},error={error:?}",
+                        report.position.x,
+                        report.position.z,
+                        report.dirty_sections
+                    ),
+                ),
             }
         }
 
