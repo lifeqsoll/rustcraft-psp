@@ -11,7 +11,10 @@ use crate::{
         break_chunk_block, place_chunk_block, player_interaction_tick, ray_trace_chunk_blocks,
     },
     blocks::BlockState,
-    chunk_mesh::{ChunkMesh, ChunkMeshError, ShapeBox, pane_bounds_for_state, shape_for_state},
+    chunk_mesh::{
+        ChunkMesh, ChunkMeshError, ShapeBox, fence_collision_boxes_for_state,
+        pane_bounds_for_state, shape_for_state,
+    },
     chunks::{
         BlockQuery as ResidentBlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore,
         ChunkStoreConfig, GenerationOutcome,
@@ -299,6 +302,20 @@ impl ChunkBackedDebugScene {
                         let block = BlockPos::new(x, y, z);
                         match chunks.block(block) {
                             ResidentBlockQuery::Loaded(state) => {
+                                if matches!(state.legacy_id().raw(), 85 | 113) {
+                                    let (boxes, count) =
+                                        fence_collision_boxes_for_state(chunks, block, state)
+                                            .map_err(map_collision_shape_error)?;
+                                    for local_box in boxes.into_iter().take(count) {
+                                        let slot = output
+                                            .get_mut(written)
+                                            .ok_or(CollisionQueryError::OutputCapacityExceeded)?;
+                                        *slot =
+                                            world_local_box(block, local_box.min, local_box.max)?;
+                                        written += 1;
+                                    }
+                                    continue;
+                                }
                                 if matches!(state.legacy_id().raw(), 101 | 102) {
                                     let (local_min, local_max) =
                                         pane_bounds_for_state(chunks, block, state)

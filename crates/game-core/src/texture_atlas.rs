@@ -97,6 +97,9 @@ pub enum TextureTile {
     Torch = 90,
     FenceIron = 91,
     ThinGlassTop = 92,
+    // Reserved for the original 1.5.2 assets; these PNGs are absent from the local verified JAR.
+    Fence = 93,
+    NetherFence = 94,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -166,7 +169,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 93] = [
+    pub const ALL: [Self; 95] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -260,6 +263,8 @@ impl TextureTile {
         Self::Torch,
         Self::FenceIron,
         Self::ThinGlassTop,
+        Self::Fence,
+        Self::NetherFence,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -279,6 +284,8 @@ impl TextureTile {
             20 => Some(Self::Glass),
             101 => Some(Self::FenceIron),
             102 => Some(Self::ThinGlassTop),
+            85 => Some(Self::Fence),
+            113 => Some(Self::NetherFence),
             35 => Some(Self::Cloth0),
             _ => None,
         }
@@ -365,6 +372,8 @@ impl TextureTile {
                 })
             }
             20 => Some(Self::Glass),
+            85 => Some(Self::Fence),
+            113 => Some(Self::NetherFence),
             101 => Some(Self::FenceIron),
             102 => Some(match face {
                 BlockTextureFace::Top | BlockTextureFace::Bottom => Self::ThinGlassTop,
@@ -620,6 +629,8 @@ impl TextureTile {
             Self::Torch => "torch",
             Self::FenceIron => "fence_iron",
             Self::ThinGlassTop => "thin_glass_top",
+            Self::Fence => "fence",
+            Self::NetherFence => "nether_fence",
         }
     }
 
@@ -757,5 +768,33 @@ mod tests {
                 .map(|tile| tile as u8),
             Some(92)
         );
+    }
+
+    #[test]
+    fn fence_families_resolve_distinct_reserved_original_tile_ids() {
+        use super::{BlockTextureFace, HotbarBlockFace};
+        use crate::blocks::BlockState;
+
+        for (id, expected_tile) in [(85_u16, 93_u8), (113, 94)] {
+            let state = BlockState::from_raw(id);
+            assert_eq!(
+                TextureTile::for_block_state_face(state, BlockTextureFace::Side)
+                    .map(|tile| tile as u8),
+                Some(expected_tile)
+            );
+            assert_eq!(
+                TextureTile::for_hotbar_block_state_face(state, HotbarBlockFace::Top)
+                    .map(|tile| tile as u8),
+                Some(expected_tile)
+            );
+            assert_eq!(
+                TextureTile::for_dropped_item_state(state).map(|tile| tile as u8),
+                Some(expected_tile)
+            );
+            assert_eq!(
+                TextureTile::for_dropped_item(id).map(|tile| tile as u8),
+                Some(expected_tile)
+            );
+        }
     }
 }

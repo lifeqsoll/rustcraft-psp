@@ -189,6 +189,20 @@ impl ChunkMesh {
                         BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
                     };
                     let legacy_id = state.legacy_id().raw();
+                    if matches!(legacy_id, 85 | 113) {
+                        let pass_budget = vertex_budget.saturating_sub(
+                            vertices.len() + cutout_vertices.len() + translucent_vertices.len(),
+                        );
+                        append_fence(
+                            &mut cutout_vertices,
+                            pass_budget,
+                            &mesh_world,
+                            block,
+                            origin,
+                            state,
+                        )?;
+                        continue;
+                    }
                     if legacy_id == 101 || legacy_id == 102 {
                         let pass_budget = vertex_budget.saturating_sub(
                             vertices.len() + cutout_vertices.len() + translucent_vertices.len(),
@@ -562,7 +576,7 @@ fn shape_for_mesh_world(
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
-        0 | 6 | 8..=11 | 31 | 37 | 38 | 50 | 83 | 101 | 102 => BlockShape::EMPTY,
+        0 | 6 | 8..=11 | 31 | 37 | 38 | 50 | 83 | 85 | 101 | 102 | 113 => BlockShape::EMPTY,
         1
         | 2
         | 3
@@ -805,6 +819,253 @@ fn append_torch(
                 position: [position[0] as f32, position[1] as f32, position[2] as f32],
                 uv,
                 texture: TextureTile::Torch,
+                color: 0xffff_ffff,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LocalBlockAabb {
+    pub(crate) min: [f64; 3],
+    pub(crate) max: [f64; 3],
+}
+
+impl LocalBlockAabb {
+    const EMPTY: Self = Self {
+        min: [0.0; 3],
+        max: [0.0; 3],
+    };
+
+    const fn new(min: [f64; 3], max: [f64; 3]) -> Self {
+        Self { min, max }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FenceConnections {
+    west: bool,
+    east: bool,
+    north: bool,
+    south: bool,
+}
+
+fn fence_connections(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    fence_id: u16,
+) -> Result<FenceConnections, ChunkMeshError> {
+    Ok(FenceConnections {
+        west: fence_connects_to(world, block, fence_id, (-1, 0, 0))?,
+        east: fence_connects_to(world, block, fence_id, (1, 0, 0))?,
+        north: fence_connects_to(world, block, fence_id, (0, 0, -1))?,
+        south: fence_connects_to(world, block, fence_id, (0, 0, 1))?,
+    })
+}
+
+fn fence_connects_to(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    fence_id: u16,
+    offset: (i32, i32, i32),
+) -> Result<bool, ChunkMeshError> {
+    let neighbor = block
+        .offset_checked(offset.0, offset.1, offset.2)
+        .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+    match world.block(neighbor) {
+        BlockQuery::Loaded(state) => {
+            let id = state.legacy_id().raw();
+            Ok(id == fence_id || id == 107 || pane_neighbor_is_opaque(id))
+        }
+        BlockQuery::Unloaded | BlockQuery::OutOfBounds => Ok(false),
+        BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
+    }
+}
+
+fn fence_bounds(connections: FenceConnections) -> LocalBlockAabb {
+    LocalBlockAabb::new(
+        [
+            if connections.west { 0.0 } else { 0.375 },
+            0.0,
+            if connections.north { 0.0 } else { 0.375 },
+        ],
+        [
+            if connections.east { 1.0 } else { 0.625 },
+            1.0,
+            if connections.south { 1.0 } else { 0.625 },
+        ],
+    )
+}
+
+fn fence_collision_boxes(connections: FenceConnections) -> ([LocalBlockAabb; 5], usize) {
+    let mut boxes = [LocalBlockAabb::EMPTY; 5];
+    boxes[0] = LocalBlockAabb::new([0.375, 0.0, 0.375], [0.625, 1.0, 0.625]);
+    let mut count = 1;
+    let x_rail = connections.west || connections.east;
+    let z_rail = connections.north || connections.south;
+    let x_rail = x_rail || !z_rail;
+
+    if x_rail {
+        let min_x = if connections.west { 0.0 } else { 0.4375 };
+        let max_x = if connections.east { 1.0 } else { 0.5625 };
+        boxes[count] = LocalBlockAabb::new([min_x, 0.75, 0.4375], [max_x, 0.9375, 0.5625]);
+        count += 1;
+    }
+    if z_rail {
+        let min_z = if connections.north { 0.0 } else { 0.4375 };
+        let max_z = if connections.south { 1.0 } else { 0.5625 };
+        boxes[count] = LocalBlockAabb::new([0.4375, 0.75, min_z], [0.5625, 0.9375, max_z]);
+        count += 1;
+    }
+    if x_rail {
+        let min_x = if connections.west { 0.0 } else { 0.4375 };
+        let max_x = if connections.east { 1.0 } else { 0.5625 };
+        boxes[count] = LocalBlockAabb::new([min_x, 0.375, 0.4375], [max_x, 0.5625, 0.5625]);
+        count += 1;
+    }
+    if z_rail {
+        let min_z = if connections.north { 0.0 } else { 0.4375 };
+        let max_z = if connections.south { 1.0 } else { 0.5625 };
+        boxes[count] = LocalBlockAabb::new([0.4375, 0.375, min_z], [0.5625, 0.5625, max_z]);
+        count += 1;
+    }
+    (boxes, count)
+}
+
+/// Returns the original FenceBlock bounds used for block selection.
+pub(crate) fn fence_bounds_for_state(
+    chunks: &ChunkStore,
+    position: BlockPos,
+    state: BlockState,
+) -> Result<LocalBlockAabb, ChunkMeshError> {
+    let world = MeshWorld {
+        chunks,
+        visible_window: None,
+    };
+    Ok(fence_bounds(fence_connections(
+        &world,
+        position,
+        state.legacy_id().raw(),
+    )?))
+}
+
+/// Returns the original post and rail collision boxes in block-local coordinates.
+pub(crate) fn fence_collision_boxes_for_state(
+    chunks: &ChunkStore,
+    position: BlockPos,
+    state: BlockState,
+) -> Result<([LocalBlockAabb; 5], usize), ChunkMeshError> {
+    let world = MeshWorld {
+        chunks,
+        visible_window: None,
+    };
+    Ok(fence_collision_boxes(fence_connections(
+        &world,
+        position,
+        state.legacy_id().raw(),
+    )?))
+}
+
+fn append_fence(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    origin: BlockPos,
+    state: BlockState,
+) -> Result<(), ChunkMeshError> {
+    let texture = match state.legacy_id().raw() {
+        85 => TextureTile::Fence,
+        113 => TextureTile::NetherFence,
+        _ => return Err(ChunkMeshError::UnsupportedBlockTexture(state)),
+    };
+    let connections = fence_connections(world, block, state.legacy_id().raw())?;
+    let (boxes, count) = fence_collision_boxes(connections);
+    for bounds in boxes.into_iter().take(count) {
+        append_fence_box(vertices, vertex_budget, block, origin, bounds, texture)?;
+    }
+    Ok(())
+}
+
+fn append_fence_box(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    block: BlockPos,
+    origin: BlockPos,
+    bounds: LocalBlockAabb,
+    texture: TextureTile,
+) -> Result<(), ChunkMeshError> {
+    let new_len = vertices
+        .len()
+        .checked_add(36)
+        .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+    if new_len > vertex_budget {
+        return Err(ChunkMeshError::VertexBudgetExceeded);
+    }
+    vertices
+        .try_reserve(36)
+        .map_err(|_| ChunkMeshError::AllocationFailed)?;
+
+    let min = bounds.min.map(|value| value as f32);
+    let max = bounds.max.map(|value| value as f32);
+    let corners = |face: BlockFace| match face {
+        BlockFace::West => [
+            [min[0], min[1], min[2]],
+            [min[0], min[1], max[2]],
+            [min[0], max[1], max[2]],
+            [min[0], max[1], min[2]],
+        ],
+        BlockFace::East => [
+            [max[0], min[1], max[2]],
+            [max[0], min[1], min[2]],
+            [max[0], max[1], min[2]],
+            [max[0], max[1], max[2]],
+        ],
+        BlockFace::Down => [
+            [min[0], min[1], max[2]],
+            [min[0], min[1], min[2]],
+            [max[0], min[1], min[2]],
+            [max[0], min[1], max[2]],
+        ],
+        BlockFace::Up => [
+            [min[0], max[1], min[2]],
+            [min[0], max[1], max[2]],
+            [max[0], max[1], max[2]],
+            [max[0], max[1], min[2]],
+        ],
+        BlockFace::North => [
+            [max[0], min[1], min[2]],
+            [min[0], min[1], min[2]],
+            [min[0], max[1], min[2]],
+            [max[0], max[1], min[2]],
+        ],
+        BlockFace::South => [
+            [min[0], min[1], max[2]],
+            [max[0], min[1], max[2]],
+            [max[0], max[1], max[2]],
+            [min[0], max[1], max[2]],
+        ],
+    };
+    let base = [
+        (block.x - origin.x) as f32,
+        (block.y - origin.y) as f32,
+        (block.z - origin.z) as f32,
+    ];
+    for face in BlockFace::ALL {
+        let points = corners(face);
+        let (u_axis, v_axis) = face.tile_axes();
+        let u_scale = max[u_axis] - min[u_axis];
+        let v_scale = max[v_axis] - min[v_axis];
+        for corner_index in [0, 1, 2, 0, 2, 3] {
+            let point = points[corner_index];
+            vertices.push(MeshVertex {
+                position: [base[0] + point[0], base[1] + point[1], base[2] + point[2]],
+                uv: [
+                    (point[u_axis] - min[u_axis]) / u_scale,
+                    1.0 - (point[v_axis] - min[v_axis]) / v_scale,
+                ],
+                texture,
                 color: 0xffff_ffff,
             });
         }
@@ -1320,6 +1581,12 @@ pub(crate) fn selection_shape_for_state(
     } else if state.legacy_id().raw() == 50 {
         let (min, max) = torch_selection_bounds(state.metadata());
         return Ok(SelectionShape::LocalAabb { min, max });
+    } else if matches!(state.legacy_id().raw(), 85 | 113) {
+        let bounds = fence_bounds_for_state(chunks, position, state)?;
+        return Ok(SelectionShape::LocalAabb {
+            min: bounds.min,
+            max: bounds.max,
+        });
     } else if matches!(state.legacy_id().raw(), 101 | 102) {
         let (min, max) = pane_bounds_for_state(chunks, position, state)?;
         return Ok(SelectionShape::LocalAabb { min, max });

@@ -613,6 +613,29 @@ fn creative_panes_can_be_placed_and_mined_across_a_chunk_boundary() {
 }
 
 #[test]
+fn connected_fence_uses_original_bounds_for_selection_and_mining() {
+    let (mut chunks, _) = ready_oracle_world(&[]);
+    let fence = BlockPos::new(2, 33, 2);
+    chunks.set_block(fence, BlockState::from_raw(85)).unwrap();
+    chunks.set_block(BlockPos::new(3, 33, 2), STONE).unwrap();
+
+    // Vanilla selects with FenceBlock's extended state bounds, including the
+    // empty mid-height span beside an east-connected rail.
+    let ray = Ray::new(DVec3::new(2.9, 33.7, 0.0), DVec3::new(0.0, 0.0, 1.0)).unwrap();
+    let hit = ray_trace_chunk_blocks(&chunks, ray, 4.0)
+        .unwrap()
+        .expect("the connected fence bounds should be targetable");
+    assert_eq!(hit.block, fence);
+    assert_eq!(hit.state, BlockState::from_raw(85));
+
+    break_chunk_block(&mut chunks, hit).unwrap();
+    assert_eq!(
+        chunks.block(fence),
+        rustcraft_core::chunks::BlockQuery::Loaded(SYNTHETIC_AIR)
+    );
+}
+
+#[test]
 fn stair_selection_hit_survives_a_visual_corner_neighbor_change() {
     let (mut chunks, _) = ready_oracle_world(&[]);
     let stair = BlockPos::new(15, 33, 0);

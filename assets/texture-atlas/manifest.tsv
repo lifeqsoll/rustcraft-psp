@@ -93,3 +93,5 @@
 90	torch	copy	textures/blocks/torch.png
 91	fence_iron	copy	textures/blocks/fenceIron.png
 92	thin_glass_top	copy	textures/blocks/thinglass_top.png
+93	fence	copy	textures/blocks/fence.png
+94	nether_fence	copy	textures/blocks/netherFence.png

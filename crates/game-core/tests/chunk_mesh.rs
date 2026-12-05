@@ -264,6 +264,18 @@ fn build_pane_scene(blocks: &[(BlockPos, u16)]) -> Result<ChunkMesh, ChunkMeshEr
     ChunkMesh::build(&chunks, handle, 0, 4096)
 }
 
+fn build_fence_scene(blocks: &[(BlockPos, u16)]) -> Result<ChunkMesh, ChunkMeshError> {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for &(position, raw_state) in blocks {
+        chunks
+            .set_block(position, BlockState::from_raw(raw_state))
+            .unwrap();
+    }
+    make_ready(&mut chunks, handle);
+    ChunkMesh::build(&chunks, handle, 0, 4096)
+}
+
 #[test]
 fn glass_uses_translucent_pass_instead_of_opaque_geometry() {
     let mesh = build_glass_scene(&[(BlockPos::new(1, 1, 1), 20)]);
@@ -1598,5 +1610,180 @@ fn chunk_mesh_rejects_invalid_section_and_vertex_budgets() {
     assert_eq!(
         ChunkMesh::build(&chunks, handle, 0, MAX_SECTION_MESH_VERTICES + 1),
         Err(ChunkMeshError::VertexBudgetTooLarge)
+    );
+}
+
+#[test]
+fn isolated_wood_fence_uses_reserved_cutout_tile_and_center_post() {
+    let mesh = build_fence_scene(&[(BlockPos::new(1, 1, 1), 85)])
+        .expect("legacy wood fence must produce connected fence geometry");
+    let fence_vertices: Vec<_> = mesh
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 93)
+        .collect();
+
+    assert!(mesh.vertices().is_empty());
+    assert!(mesh.translucent_vertices().is_empty());
+    // Vanilla still emits the two short, centered rail boxes for an isolated fence.
+    assert_eq!(fence_vertices.len(), 108);
+    let min = core::array::from_fn::<_, 3, _>(|axis| {
+        fence_vertices
+            .iter()
+            .map(|vertex| vertex.position[axis])
+            .fold(f32::INFINITY, f32::min)
+    });
+    let max = core::array::from_fn::<_, 3, _>(|axis| {
+        fence_vertices
+            .iter()
+            .map(|vertex| vertex.position[axis])
+            .fold(f32::NEG_INFINITY, f32::max)
+    });
+
+    assert_eq!(min, [1.375, 1.0, 1.375]);
+    assert_eq!(max, [1.625, 2.0, 1.625]);
+}
+
+#[test]
+fn fences_extend_rails_only_toward_matching_connected_neighbors() {
+    let center = BlockPos::new(1, 1, 1);
+    let cases = [
+        ((-1, 0, 0), 1, [1.0, 1.0, 1.375], [1.625, 2.0, 1.625]),
+        ((1, 0, 0), 1, [1.375, 1.0, 1.375], [2.0, 2.0, 1.625]),
+        ((0, 0, -1), 1, [1.375, 1.0, 1.0], [1.625, 2.0, 1.625]),
+        ((0, 0, 1), 1, [1.375, 1.0, 1.375], [1.625, 2.0, 2.0]),
+    ];
+    for ((dx, dy, dz), neighbor_id, expected_min, expected_max) in cases {
+        let mesh = build_fence_scene(&[
+            (center, 85),
+            (
+                BlockPos::new(center.x + dx, center.y + dy, center.z + dz),
+                neighbor_id,
+            ),
+        ])
+        .expect("fence and its neighbor must mesh");
+        let fence_vertices: Vec<_> = mesh
+            .cutout_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture as u8 == 93)
+            .collect();
+
+        assert_eq!(fence_vertices.len(), 108);
+        let min = core::array::from_fn::<_, 3, _>(|axis| {
+            fence_vertices
+                .iter()
+                .map(|vertex| vertex.position[axis])
+                .fold(f32::INFINITY, f32::min)
+        });
+        let max = core::array::from_fn::<_, 3, _>(|axis| {
+            fence_vertices
+                .iter()
+                .map(|vertex| vertex.position[axis])
+                .fold(f32::NEG_INFINITY, f32::max)
+        });
+
+        assert_eq!(min, expected_min, "neighbor ID {neighbor_id}");
+        assert_eq!(max, expected_max, "neighbor ID {neighbor_id}");
+    }
+
+    let mismatched_fences = build_fence_scene(&[(center, 85), (BlockPos::new(2, 1, 1), 113)])
+        .expect("different fence families must still mesh independently");
+    let wood_vertices: Vec<_> = mismatched_fences
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 93)
+        .collect();
+    assert_eq!(wood_vertices.len(), 108);
+}
+
+#[test]
+fn nether_fences_use_distinct_reserved_tiles_and_connect_to_the_same_family() {
+    let mesh = build_fence_scene(&[(BlockPos::new(1, 1, 1), 113), (BlockPos::new(2, 1, 1), 113)])
+        .expect("matching nether fences must produce connected geometry");
+    let fence_vertices: Vec<_> = mesh
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 94)
+        .collect();
+
+    assert_eq!(fence_vertices.len(), 216);
+    assert!(
+        fence_vertices
+            .iter()
+            .all(|vertex| vertex.color == 0xffff_ffff)
+    );
+}
+
+#[test]
+fn fence_uses_and_invalidates_a_neighbor_across_the_chunk_boundary() {
+    let mut chunks = store(2, 2, 16384);
+    let fence_chunk = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east_chunk = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    let fence = BlockPos::new(15, 1, 1);
+    let neighbor = BlockPos::new(16, 1, 1);
+    chunks.set_block(fence, BlockState::from_raw(85)).unwrap();
+    chunks.set_block(neighbor, BlockState::from_raw(1)).unwrap();
+    make_ready(&mut chunks, fence_chunk);
+    make_ready(&mut chunks, east_chunk);
+
+    let connected = ChunkMesh::build(&chunks, fence_chunk, 0, 4096)
+        .expect("fence mesh must query a loaded neighboring chunk");
+    let connected_vertices: Vec<_> = connected
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 93)
+        .collect();
+    assert_eq!(connected_vertices.len(), 108);
+    assert_eq!(
+        connected_vertices
+            .iter()
+            .map(|vertex| vertex.position[0])
+            .fold(f32::NEG_INFINITY, f32::max),
+        16.0
+    );
+
+    chunks.set_block(neighbor, BlockState::from_raw(0)).unwrap();
+    assert!(connected.is_stale(&chunks));
+    let isolated = ChunkMesh::build(&chunks, fence_chunk, 0, 4096)
+        .expect("fence mesh must rebuild after its neighboring block is removed");
+    assert_eq!(
+        isolated
+            .cutout_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture as u8 == 93)
+            .map(|vertex| vertex.position[0])
+            .fold(f32::NEG_INFINITY, f32::max),
+        15.625
+    );
+}
+
+#[test]
+fn fence_connects_to_a_gate_across_the_chunk_boundary() {
+    let mut chunks = store(2, 2, 16384);
+    let fence_chunk = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east_chunk = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(15, 1, 1), BlockState::from_raw(85))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(16, 1, 1), BlockState::from_raw(107))
+        .unwrap();
+    make_ready(&mut chunks, fence_chunk);
+    make_ready(&mut chunks, east_chunk);
+
+    let mesh = ChunkMesh::build(&chunks, fence_chunk, 0, 4096)
+        .expect("fence renderer must read a neighboring gate");
+    let fence_vertices: Vec<_> = mesh
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 93)
+        .collect();
+    assert_eq!(fence_vertices.len(), 108);
+    assert_eq!(
+        fence_vertices
+            .iter()
+            .map(|vertex| vertex.position[0])
+            .fold(f32::NEG_INFINITY, f32::max),
+        16.0
     );
 }

@@ -241,6 +241,51 @@ fn generic_collision_query_returns_the_two_legacy_stair_boxes() {
 }
 
 #[test]
+fn fence_collision_query_returns_the_post_and_four_connected_rails() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for neighbor in [
+        BlockPos::new(1, 2, 2),
+        BlockPos::new(3, 2, 2),
+        BlockPos::new(2, 2, 1),
+        BlockPos::new(2, 2, 3),
+    ] {
+        chunks.set_block(neighbor, BlockState::from_raw(1)).unwrap();
+    }
+    let fence = BlockPos::new(2, 2, 2);
+    chunks.set_block(fence, BlockState::from_raw(85)).unwrap();
+    chunks.enqueue_generation(handle).unwrap();
+    let job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for lifecycle in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, lifecycle).unwrap();
+    }
+
+    let query = Aabb::new(DVec3::new(2.0, 2.0, 2.0), DVec3::new(2.999, 2.999, 2.999)).unwrap();
+    let mut boxes = [Aabb::EMPTY; 5];
+    let count =
+        ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut boxes).unwrap();
+
+    assert_eq!(count, 5);
+    assert_eq!(boxes[0].min(), DVec3::new(2.375, 2.0, 2.375));
+    assert_eq!(boxes[0].max(), DVec3::new(2.625, 3.0, 2.625));
+    assert_eq!(boxes[1].min(), DVec3::new(2.0, 2.75, 2.4375));
+    assert_eq!(boxes[1].max(), DVec3::new(3.0, 2.9375, 2.5625));
+    assert_eq!(boxes[2].min(), DVec3::new(2.4375, 2.75, 2.0));
+    assert_eq!(boxes[2].max(), DVec3::new(2.5625, 2.9375, 3.0));
+    assert_eq!(boxes[3].min(), DVec3::new(2.0, 2.375, 2.4375));
+    assert_eq!(boxes[3].max(), DVec3::new(3.0, 2.5625, 2.5625));
+    assert_eq!(boxes[4].min(), DVec3::new(2.4375, 2.375, 2.0));
+    assert_eq!(boxes[4].max(), DVec3::new(2.5625, 2.5625, 3.0));
+}
+
+#[test]
 fn chunk_collision_shapes_stop_player_motion_at_a_stair_riser() {
     let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
