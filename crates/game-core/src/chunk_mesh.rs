@@ -2109,18 +2109,45 @@ fn append_face_rect(
     ];
     for corner_index in [0, 1, 2, 0, 2, 3] {
         let corner = corners[corner_index];
+        let uv = horizontal_log_uv(context.state, face, corner).unwrap_or(uvs[corner_index]);
         vertices.push(MeshVertex {
             position: [
                 base[0] + corner[0],
                 base[1] + corner[1],
                 base[2] + corner[2],
             ],
-            uv: uvs[corner_index],
+            uv,
             texture,
             color: 0xffff_ffff,
         });
     }
     Ok(())
+}
+
+/// Returns the original 1.5.2 bark UVs for the faces of horizontal logs.
+/// The values are evaluated from the block-local vertex, matching the
+/// per-face coordinate swaps in BlockRenderer.tesselateAxisBlock.
+fn horizontal_log_uv(state: BlockState, face: BlockFace, corner: [f32; 3]) -> Option<[f32; 2]> {
+    if state.legacy_id().raw() != 17 {
+        return None;
+    }
+
+    let [x, y, z] = corner;
+    match state.metadata() & 12 {
+        4 => match face {
+            BlockFace::Down => Some([1.0 - z, x]),
+            BlockFace::Up => Some([z, 1.0 - x]),
+            BlockFace::North => Some([y, x]),
+            BlockFace::South => Some([1.0 - y, 1.0 - x]),
+            BlockFace::West | BlockFace::East => None,
+        },
+        8 => match face {
+            BlockFace::West => Some([1.0 - y, 1.0 - z]),
+            BlockFace::East => Some([y, z]),
+            BlockFace::Down | BlockFace::Up | BlockFace::North | BlockFace::South => None,
+        },
+        _ => None,
+    }
 }
 
 fn texture_for_block_face(state: BlockState, face: BlockFace) -> Option<TextureTile> {

@@ -1341,6 +1341,57 @@ fn tree_log_blocks_mesh_as_full_cubes_for_all_metadata() {
 }
 
 #[test]
+fn horizontal_log_uvs_match_legacy_152_axis_face_corners() {
+    // BlockFace::ALL is ordered West, East, Down, Up, North, South.
+    type FaceUvCase = (usize, [[f32; 2]; 4]);
+    let cases: &[(u16, &[FaceUvCase])] = &[
+        (
+            4,
+            &[
+                (2, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+                (3, [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]),
+                (4, [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
+                (5, [[1.0, 1.0], [1.0, 0.0], [0.0, 0.0], [0.0, 1.0]]),
+            ],
+        ),
+        (
+            8,
+            &[
+                (0, [[1.0, 1.0], [1.0, 0.0], [0.0, 0.0], [0.0, 1.0]]),
+                (1, [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
+            ],
+        ),
+    ];
+    let triangle_order = [0, 1, 2, 0, 2, 3];
+
+    for &(axis, faces) in cases {
+        let state = BlockState::from_raw(17 | (axis << 12));
+        let mut chunks = store(1, 1, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks.set_block(BlockPos::new(1, 1, 1), state).unwrap();
+        make_ready(&mut chunks, handle);
+
+        let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+        assert_eq!(mesh.vertices().len(), 36, "axis metadata {axis}");
+
+        for &(face_index, corners) in faces {
+            let actual: Vec<_> = mesh.vertices()[face_index * 6..face_index * 6 + 6]
+                .iter()
+                .map(|vertex| vertex.uv)
+                .collect();
+            let expected: Vec<_> = triangle_order
+                .iter()
+                .map(|corner| corners[*corner])
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "axis metadata {axis}, face index {face_index}"
+            );
+        }
+    }
+}
+
+#[test]
 fn tnt_blocks_mesh_as_full_cubes_with_legacy_face_materials() {
     use rustcraft_core::texture_atlas::TextureTile;
 
