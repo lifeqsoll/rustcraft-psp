@@ -1,6 +1,7 @@
 
 /target/
 **/target/
+/dist/
 __pycache__/
 /.agent-private/
 /.reference/
