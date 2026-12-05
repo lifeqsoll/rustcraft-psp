@@ -100,6 +100,7 @@ pub enum TextureTile {
     // Reserved for the original 1.5.2 assets; these PNGs are absent from the local verified JAR.
     Fence = 93,
     NetherFence = 94,
+    Ice = 95,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -169,7 +170,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 95] = [
+    pub const ALL: [Self; 96] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -265,6 +266,7 @@ impl TextureTile {
         Self::ThinGlassTop,
         Self::Fence,
         Self::NetherFence,
+        Self::Ice,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -282,6 +284,7 @@ impl TextureTile {
             15 => Some(Self::IronOre),
             16 => Some(Self::CoalOre),
             20 => Some(Self::Glass),
+            79 => Some(Self::Ice),
             101 => Some(Self::FenceIron),
             102 => Some(Self::ThinGlassTop),
             85 => Some(Self::Fence),
@@ -521,6 +524,7 @@ impl TextureTile {
             57 => Some(Self::DiamondBlock),
             73 => Some(Self::RedstoneOre),
             78 | 80 => Some(Self::Snow),
+            79 => Some(Self::Ice),
             82 => Some(Self::Clay),
             87 => Some(Self::Netherrack),
             88 => Some(Self::SoulSand),
@@ -643,6 +647,7 @@ impl TextureTile {
             Self::ThinGlassTop => "thin_glass_top",
             Self::Fence => "fence",
             Self::NetherFence => "nether_fence",
+            Self::Ice => "ice",
         }
     }
 
@@ -841,6 +846,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ice_block_uses_the_original_ice_tile_for_every_legacy_metadata_value() {
+        use super::BlockTextureFace;
+        use crate::blocks::BlockState;
+
+        for metadata in 0_u16..=15 {
+            let state = BlockState::from_raw(79 | (metadata << 12));
+            for face in [
+                BlockTextureFace::Top,
+                BlockTextureFace::Bottom,
+                BlockTextureFace::Side,
+                BlockTextureFace::North,
+                BlockTextureFace::South,
+                BlockTextureFace::West,
+                BlockTextureFace::East,
+            ] {
+                assert_eq!(
+                    TextureTile::for_block_state_face(state, face),
+                    Some(TextureTile::Ice)
+                );
+            }
+        }
+        assert_eq!(TextureTile::Ice as u8, 95);
+        assert_eq!(TextureTile::Ice.name(), "ice");
+        assert_eq!(TextureTile::for_dropped_item(79), Some(TextureTile::Ice));
     }
 
     #[test]

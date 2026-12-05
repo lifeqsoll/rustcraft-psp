@@ -38,8 +38,8 @@ def rgba_png(pixel, width=16, height=16):
 class TextureAtlasTests(unittest.TestCase):
     def test_manifest_has_fixed_contiguous_tile_indices(self):
         tiles = texture_atlas.load_manifest()
-        self.assertEqual([tile.index for tile in tiles], list(range(93)))
-        self.assertEqual(len({tile.name for tile in tiles}), 93)
+        self.assertEqual([tile.index for tile in tiles], list(range(96)))
+        self.assertEqual(len({tile.name for tile in tiles}), 96)
 
     def test_cobblestone_resources_match_the_original_block_registry_names(self):
         tiles = texture_atlas.load_manifest()
@@ -109,6 +109,30 @@ class TextureAtlasTests(unittest.TestCase):
                 ("textures/blocks/thinglass_top.png",),
             ),
         )
+
+    def test_missing_fence_textures_remain_reserved_and_ice_uses_original_sprite(self):
+        tiles = texture_atlas.load_manifest()
+        self.assertEqual(tiles[93], texture_atlas.Tile(93, "fence", "reserved", ()))
+        self.assertEqual(
+            tiles[94], texture_atlas.Tile(94, "nether_fence", "reserved", ())
+        )
+        self.assertEqual(
+            tiles[95],
+            texture_atlas.Tile(95, "ice", "copy", ("textures/blocks/ice.png",)),
+        )
+
+    def test_reserved_atlas_tiles_stay_blank_without_replacing_original_pixels(self):
+        tiles = (
+            texture_atlas.Tile(0, "reserved", "reserved", ()),
+            texture_atlas.Tile(1, "ice", "copy", ("ice.png",)),
+        )
+        atlas = texture_atlas.build_atlas(
+            tiles,
+            lambda _name: rgba_png((20, 40, 60, 255)),
+        )
+        self.assertEqual(atlas[:4], b"\x00\x00\x00\x00")
+        ice_offset = texture_atlas.TILE_SIZE * 4
+        self.assertEqual(atlas[ice_offset : ice_offset + 4], bytes((20, 40, 60, 255)))
 
     def test_missing_original_texture_is_an_error(self):
         tile = texture_atlas.Tile(0, "missing", "copy", ("textures/blocks/missing.png",))

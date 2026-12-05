@@ -241,7 +241,7 @@ fn mesh_tile_faces(mesh: &ChunkMesh) -> BTreeSet<TileFace> {
     faces
 }
 
-fn build_glass_scene(blocks: &[(BlockPos, u16)]) -> ChunkMesh {
+fn build_block_scene(blocks: &[(BlockPos, u16)]) -> ChunkMesh {
     let mut chunks = store(1, 1, 8192);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
     for &(position, raw_state) in blocks {
@@ -251,6 +251,10 @@ fn build_glass_scene(blocks: &[(BlockPos, u16)]) -> ChunkMesh {
     }
     make_ready(&mut chunks, handle);
     ChunkMesh::build(&chunks, handle, 0, 4096).unwrap()
+}
+
+fn build_glass_scene(blocks: &[(BlockPos, u16)]) -> ChunkMesh {
+    build_block_scene(blocks)
 }
 
 fn build_pane_scene(blocks: &[(BlockPos, u16)]) -> Result<ChunkMesh, ChunkMeshError> {
@@ -305,6 +309,44 @@ fn opaque_face_adjacent_to_glass_remains_visible() {
 
     assert_eq!(mesh.vertices().len(), 36);
     assert_eq!(mesh.translucent_vertices().len(), 36);
+}
+
+#[test]
+fn ice_uses_translucent_pass_and_original_ice_texture() {
+    let mesh = build_block_scene(&[(BlockPos::new(1, 1, 1), 79)]);
+
+    assert!(mesh.vertices().is_empty());
+    assert!(mesh.cutout_vertices().is_empty());
+    assert_eq!(mesh.translucent_vertices().len(), 36);
+    assert!(
+        mesh.translucent_vertices()
+            .iter()
+            .all(|vertex| { vertex.texture == rustcraft_core::texture_atlas::TextureTile::Ice })
+    );
+}
+
+#[test]
+fn adjacent_ice_blocks_cull_their_shared_translucent_face() {
+    let mesh = build_block_scene(&[(BlockPos::new(1, 1, 1), 79), (BlockPos::new(2, 1, 1), 79)]);
+
+    assert!(mesh.vertices().is_empty());
+    assert_eq!(mesh.translucent_vertices().len(), 60);
+}
+
+#[test]
+fn ice_and_glass_keep_both_faces_at_their_translucent_interface() {
+    let mesh = build_block_scene(&[(BlockPos::new(1, 1, 1), 79), (BlockPos::new(2, 1, 1), 20)]);
+
+    assert!(mesh.vertices().is_empty());
+    assert_eq!(mesh.translucent_vertices().len(), 72);
+}
+
+#[test]
+fn ice_hides_its_face_against_stone_but_stone_keeps_its_face() {
+    let mesh = build_block_scene(&[(BlockPos::new(1, 1, 1), 79), (BlockPos::new(2, 1, 1), 1)]);
+
+    assert_eq!(mesh.vertices().len(), 36);
+    assert_eq!(mesh.translucent_vertices().len(), 30);
 }
 
 #[test]

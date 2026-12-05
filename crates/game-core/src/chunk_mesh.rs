@@ -260,7 +260,9 @@ impl ChunkMesh {
                     if shape.is_empty() {
                         continue;
                     }
-                    let is_translucent_glass = state.legacy_id().raw() == 20;
+                    let block_id = state.legacy_id().raw();
+                    let is_translucent_glass = block_id == 20;
+                    let is_translucent_ice = block_id == 79;
 
                     for face in BlockFace::ALL {
                         for plane in face.planes() {
@@ -271,9 +273,21 @@ impl ChunkMesh {
                                     .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
                                 match mesh_world.block(neighbor) {
                                     BlockQuery::Loaded(neighbor_state)
-                                        if neighbor_state.legacy_id().raw() == 20 =>
+                                        if matches!(neighbor_state.legacy_id().raw(), 20 | 79) =>
                                     {
-                                        if is_translucent_glass {
+                                        if neighbor_state.legacy_id().raw() == block_id {
+                                            BlockShape::FULL
+                                        } else {
+                                            BlockShape::EMPTY
+                                        }
+                                    }
+                                    BlockQuery::Loaded(neighbor_state) if is_translucent_ice => {
+                                        let shape = shape_for_mesh_world(
+                                            &mesh_world,
+                                            neighbor,
+                                            neighbor_state,
+                                        )?;
+                                        if shape.0 == u8::MAX {
                                             BlockShape::FULL
                                         } else {
                                             BlockShape::EMPTY
@@ -320,7 +334,7 @@ impl ChunkMesh {
                                 state,
                                 origin,
                             };
-                            if is_translucent_glass {
+                            if is_translucent_glass || is_translucent_ice {
                                 let pass_budget = vertex_budget
                                     .saturating_sub(vertices.len() + cutout_vertices.len());
                                 append_visible_rectangles(
@@ -618,6 +632,7 @@ fn shape_for_mesh_world(
         | 57
         | 58
         | 73
+        | 79
         | 80
         | 82
         | 87..=89

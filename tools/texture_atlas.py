@@ -59,8 +59,8 @@ def load_manifest(path: Path = MANIFEST) -> tuple[Tile, ...]:
         if not line or line.startswith("#"):
             continue
         fields = line.split("\t")
-        if len(fields) < 4:
-            raise AtlasError(f"manifest line {line_number}: expected at least four fields")
+        if len(fields) < 3:
+            raise AtlasError(f"manifest line {line_number}: expected at least three fields")
         try:
             index = int(fields[0], 10)
         except ValueError as error:
@@ -76,11 +76,13 @@ def load_manifest(path: Path = MANIFEST) -> tuple[Tile, ...]:
     for tile in tiles:
         if tile.recipe == "copy" and len(tile.arguments) != 1:
             raise AtlasError(f"{tile.name}: copy expects one source path")
+        if tile.recipe == "reserved" and tile.arguments:
+            raise AtlasError(f"{tile.name}: reserved expects no arguments")
         if tile.recipe == "tint" and len(tile.arguments) != 2:
             raise AtlasError(f"{tile.name}: tint expects a source and RGB value")
         if tile.recipe == "over" and len(tile.arguments) != 3:
             raise AtlasError(f"{tile.name}: over expects base, overlay and RGB value")
-        if tile.recipe not in {"copy", "tint", "over"}:
+        if tile.recipe not in {"copy", "tint", "over", "reserved"}:
             raise AtlasError(f"{tile.name}: unsupported recipe {tile.recipe!r}")
     return tuple(tiles)
 
@@ -263,6 +265,8 @@ def build_atlas(tiles: tuple[Tile, ...], read_entry) -> bytes:
     atlas = bytearray(ATLAS_BYTES)
     for tile in tiles:
         try:
+            if tile.recipe == "reserved":
+                continue
             if tile.recipe == "copy":
                 pixels = decode_rgba_png(
                     read_entry(tile.arguments[0]),

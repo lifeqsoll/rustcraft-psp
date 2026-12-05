@@ -159,6 +159,36 @@ fn generic_ready_chunk_collision_query_crosses_negative_chunk_seam() {
 }
 
 #[test]
+fn legacy_ice_block_has_a_full_cube_collision_box() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(2, 2, 2), BlockState::from_raw(79))
+        .unwrap();
+    chunks.enqueue_generation(handle).unwrap();
+    let job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for lifecycle in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, lifecycle).unwrap();
+    }
+
+    let query = Aabb::new(DVec3::new(2.0, 2.0, 2.0), DVec3::new(3.0, 3.0, 3.0)).unwrap();
+    let mut shapes = [Aabb::EMPTY; 1];
+    let count = ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut shapes)
+        .unwrap();
+
+    assert_eq!(count, 1);
+    assert_eq!(shapes[0].min(), DVec3::new(2.0, 2.0, 2.0));
+    assert_eq!(shapes[0].max(), DVec3::new(3.0, 3.0, 3.0));
+}
+
+#[test]
 fn generic_collision_query_returns_the_two_legacy_stair_boxes() {
     let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 8192, 1)).unwrap();
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
