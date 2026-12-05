@@ -79,6 +79,55 @@ fn block_edit_invalidation_respects_negative_chunk_coordinates() {
     ));
 }
 
+#[test]
+fn block_edit_mesh_rebuild_scope_is_bounded_at_chunk_and_section_edges() {
+    // Match the runtime's radius-two 5x5 visible chunk window centered at 0,0.
+    let affected_sections = |edited: BlockPos| {
+        let mut affected = Vec::new();
+        for chunk_z in -2..=2 {
+            for chunk_x in -2..=2 {
+                let chunk = ChunkPos::new(chunk_x, chunk_z);
+                for section_y in 0..16 {
+                    if section_may_depend_on_block_edit(edited, chunk, section_y) {
+                        affected.push((chunk_x, chunk_z, section_y));
+                    }
+                }
+            }
+        }
+        affected
+    };
+
+    assert_eq!(
+        affected_sections(BlockPos::new(8, 40, 8)),
+        [(0, 0, 2)],
+        "an interior edit queues one section"
+    );
+    assert_eq!(
+        affected_sections(BlockPos::new(15, 40, 8)),
+        [(0, 0, 2), (1, 0, 2)],
+        "an edit at a chunk edge queues both chunks"
+    );
+    assert_eq!(
+        affected_sections(BlockPos::new(-1, 40, -1)),
+        [(-1, -1, 2), (0, -1, 2), (-1, 0, 2), (0, 0, 2)],
+        "negative-coordinate chunk edges use the same bounded scope"
+    );
+    assert_eq!(
+        affected_sections(BlockPos::new(15, 15, 15)),
+        [
+            (0, 0, 0),
+            (0, 0, 1),
+            (1, 0, 0),
+            (1, 0, 1),
+            (0, 1, 0),
+            (0, 1, 1),
+            (1, 1, 0),
+            (1, 1, 1),
+        ],
+        "a three-axis corner edit queues four chunks across two sections"
+    );
+}
+
 fn make_ready(chunks: &mut ChunkStore, handle: ChunkHandle) {
     chunks.enqueue_generation(handle).unwrap();
     let job = chunks.take_generation_job().unwrap();
