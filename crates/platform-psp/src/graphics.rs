@@ -20,7 +20,9 @@ use rustcraft_platform_api::{
     Renderer, TextureBindingCache, TextureData, TextureFormat, TextureHandle,
 };
 #[cfg(feature = "framebuffer-snapshot")]
-use rustcraft_platform_api::{OpenOptions, Storage, encode_rgb565_scanline, write_all};
+use rustcraft_platform_api::{
+    OpenOptions, Storage, encode_u16_scanline_le, framebuffer_row_offset_top_down, write_all,
+};
 
 const SCREEN_WIDTH: u16 = 480;
 const SCREEN_HEIGHT: u16 = 272;
@@ -330,14 +332,19 @@ impl<
             unsafe {
                 let cache_through = (display_buffer as u32 | 0x4000_0000) as *const u16;
                 for y in 0..usize::from(SCREEN_HEIGHT) {
-                    // The PSP display framebuffer's first memory row is the
-                    // bottom row; emit top-to-bottom like the SDK screenshot API.
-                    let source_y = usize::from(SCREEN_HEIGHT) - y - 1;
+                    // The display buffer is row-major from its top row. Keep
+                    // the capture in the same order as the on-screen image.
+                    let source_row = framebuffer_row_offset_top_down(
+                        y,
+                        buffer_width,
+                        usize::from(SCREEN_HEIGHT),
+                    )
+                    .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
                     let row = core::slice::from_raw_parts(
-                        cache_through.add(source_y * buffer_width),
+                        cache_through.add(source_row),
                         usize::from(SCREEN_WIDTH),
                     );
-                    encode_rgb565_scanline(row, &mut row_bytes).map_err(|_| {
+                    encode_u16_scanline_le(row, &mut row_bytes).map_err(|_| {
                         error(Operation::Render, ErrorKind::InvalidValue, 0)
                     })?;
                     write_all(&mut storage, file, &row_bytes)?;

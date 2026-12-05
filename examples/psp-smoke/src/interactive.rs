@@ -3451,7 +3451,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     );
     log.line(
         storage,
-        "controls,nub=move,dpad_left_right=yaw,dpad_up_down=pitch,L=hotbar_previous,R=hotbar_next,cross=use_place,circle=attack_mine,square=sneak,triangle=jump,L_R_chord=inventory_toggle_and_drop,select=quick_actions,start=pause,HOME=system_exit,chord_window_us=80000",
+        format_args!(
+            "controls,nub=move,dpad_left_right=yaw,dpad_up_down=pitch,L=hotbar_previous,R=hotbar_next,cross=use_place,circle=attack_mine,square=sneak,triangle=jump,L_R_chord=inventory_toggle_and_drop,select={},start=pause,HOME=system_exit,chord_window_us=80000",
+            if cfg!(feature = "framebuffer-snapshot") {
+                "framebuffer_capture"
+            } else {
+                "quick_actions"
+            }
+        ),
     );
 
     log.startup_stage(storage, "diagnostics_begin");
@@ -3888,16 +3895,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
 
     log.startup_stage(storage, "interactive_ready");
     #[cfg(feature = "framebuffer-snapshot")]
-    renderer.request_framebuffer_snapshot();
-    #[cfg(feature = "framebuffer-snapshot")]
     {
-        log.line(storage, "framebuffer_snapshot,stage=requested");
+        log.line(storage, "framebuffer_snapshot,stage=select_armed");
         log.flush(storage);
     }
     #[cfg(feature = "framebuffer-snapshot")]
     let mut snapshot_trace_loop_entered = false;
     #[cfg(feature = "framebuffer-snapshot")]
-    let mut snapshot_trace_submit_logged = false;
+    let mut snapshot_capture_pending = false;
     psp::dprintln!(
         "RUSTCRAFT_INTERACTIVE_READY chunks={} sections={} vertices={} log={}",
         world.chunks.resident_chunk_count(),
@@ -3958,7 +3963,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
         }
+        #[cfg(feature = "framebuffer-snapshot")]
+        let mut mapped = controller.update(input_state, now);
+        #[cfg(not(feature = "framebuffer-snapshot"))]
         let mapped = controller.update(input_state, now);
+        #[cfg(feature = "framebuffer-snapshot")]
+        if mapped.quick_actions_requested && input_state.pressed.contains(Buttons::SELECT) {
+            renderer.request_framebuffer_snapshot();
+            mapped.quick_actions_requested = false;
+            snapshot_capture_pending = true;
+            log.line(storage, "framebuffer_snapshot,stage=select_requested");
+            log.flush(storage);
+        }
         if mapped.pause_requested {
             pause_open = true;
             quick_actions_open = false;
@@ -4947,24 +4963,31 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             log.flush(storage);
         }
         #[cfg(feature = "framebuffer-snapshot")]
-        let trace_first_submit = !snapshot_trace_submit_logged;
+        let trace_snapshot_submit = snapshot_capture_pending;
         #[cfg(feature = "framebuffer-snapshot")]
-        if trace_first_submit {
-            log.line(storage, "framebuffer_snapshot,stage=before_first_submit");
-            log.flush(storage);
-            snapshot_trace_submit_logged = true;
-        }
-        let submit_result = renderer.submit_frame();
-        #[cfg(feature = "framebuffer-snapshot")]
-        if trace_first_submit {
+        if trace_snapshot_submit {
             log.line(
                 storage,
                 format_args!(
-                    "framebuffer_snapshot,stage=after_first_submit,result={}",
+                    "framebuffer_snapshot,stage=before_select_submit,yaw_units={},pitch_units={}",
+                    player.yaw_units(),
+                    player.pitch_units()
+                ),
+            );
+            log.flush(storage);
+        }
+        let submit_result = renderer.submit_frame();
+        #[cfg(feature = "framebuffer-snapshot")]
+        if trace_snapshot_submit {
+            log.line(
+                storage,
+                format_args!(
+                    "framebuffer_snapshot,stage=after_select_submit,result={}",
                     if submit_result.is_ok() { "ok" } else { "error" }
                 ),
             );
             log.flush(storage);
+            snapshot_capture_pending = false;
         }
         #[cfg(any(
             feature = "glass-preview",
@@ -5315,7 +5338,7 @@ fn creative_block_name(legacy_id: u16) -> &'static str {
 fn default_hud() -> PlatformResult<HudText> {
     let mut text = HudText::new();
     text.push(format_args!("RUSTCRAFT PSP 152"))?;
-    text.push(format_args!("SELECT QUICK START PAUSE"))?;
+    text.push(format_args!("SELECT {} START PAUSE", if cfg!(feature = "framebuffer-snapshot") { "CAPTURE" } else { "QUICK" }))?;
     Ok(text)
 }
 
@@ -5345,7 +5368,11 @@ fn input_label(buttons: Buttons) -> &'static str {
     } else if buttons.contains(Buttons::START) {
         "PAUSE"
     } else if buttons.contains(Buttons::SELECT) {
-        "QUICK ACTIONS"
+        if cfg!(feature = "framebuffer-snapshot") {
+            "FRAME CAPTURE"
+        } else {
+            "QUICK ACTIONS"
+        }
     } else {
         "NUB/NONE"
     }

@@ -56,24 +56,43 @@ pub enum ErrorKind {
     Unsupported,
 }
 
-/// A row cannot be encoded into the supplied tightly packed RGB565 buffer.
+/// A packed 16-bit row cannot be encoded into the supplied byte buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Rgb565EncodeError {
+pub enum U16ScanlineEncodeError {
     OutputLengthMismatch,
 }
 
-/// Encodes one framebuffer scanline as tightly packed little-endian RGB565.
+/// Encodes packed 16-bit framebuffer words as tightly packed little-endian bytes.
 ///
-/// The source slice contains visible pixels only; framebuffer stride padding
-/// is deliberately handled by the caller and is not copied to the output.
-pub fn encode_rgb565_scanline(pixels: &[u16], output: &mut [u8]) -> Result<(), Rgb565EncodeError> {
+/// Pixel channel layout is preserved without interpretation. The source slice
+/// contains visible pixels only; stride padding is handled by the caller.
+pub fn encode_u16_scanline_le(
+    pixels: &[u16],
+    output: &mut [u8],
+) -> Result<(), U16ScanlineEncodeError> {
     if pixels.len().checked_mul(2) != Some(output.len()) {
-        return Err(Rgb565EncodeError::OutputLengthMismatch);
+        return Err(U16ScanlineEncodeError::OutputLengthMismatch);
     }
     for (pixel, bytes) in pixels.iter().zip(output.chunks_exact_mut(2)) {
         bytes.copy_from_slice(&pixel.to_le_bytes());
     }
     Ok(())
+}
+
+/// Returns the source pixel offset for a top-down framebuffer row.
+///
+/// The offset is measured in pixels so callers can use it with a framebuffer
+/// stride that is wider than the visible image. Rows outside the visible
+/// height and multiplication overflow are rejected.
+pub const fn framebuffer_row_offset_top_down(
+    output_row: usize,
+    source_stride_pixels: usize,
+    visible_rows: usize,
+) -> Option<usize> {
+    if output_row >= visible_rows {
+        return None;
+    }
+    output_row.checked_mul(source_stride_pixels)
 }
 
 /// Platform failure with a stable operation/category and an optional raw code.
