@@ -5245,6 +5245,204 @@
       "tests": []
     },
     {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:0",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:1",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:16",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:17",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:18",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:19",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:2",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:20",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:21",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:3",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:32",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:33",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:34",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:35",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:4",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:48",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:49",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:5",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:50",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:51",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:6",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
+      "behavior_sheet": "docs/compat/features/enchantments.md",
+      "id": "enchantment:7",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
+      "tests": []
+    },
+    {
       "behavior_sheet": "docs/compat/features/ui.md",
       "id": "ui:chat_format_code:0",
       "oracle_evidence": [
@@ -14253,8 +14451,10 @@
     {
       "behavior_sheet": "docs/compat/features/enchantments.md",
       "id": "enchantments",
-      "oracle_evidence": [],
-      "status": "NOT_STARTED",
+      "oracle_evidence": [
+        "A07-SERVER-REGISTRY-CENSUS"
+      ],
+      "status": "INVENTORIED",
       "tests": []
     },
     {

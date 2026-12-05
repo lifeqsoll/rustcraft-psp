@@ -5592,17 +5592,220 @@
     },
     {
       "behavior_sheet": "docs/compat/features/enchantments.md",
-      "entries": [],
+      "entries": [
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:0",
+          "kind": "enchantment_id",
+          "numeric_id": 0,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:1",
+          "kind": "enchantment_id",
+          "numeric_id": 1,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:16",
+          "kind": "enchantment_id",
+          "numeric_id": 16,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:17",
+          "kind": "enchantment_id",
+          "numeric_id": 17,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:18",
+          "kind": "enchantment_id",
+          "numeric_id": 18,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:19",
+          "kind": "enchantment_id",
+          "numeric_id": 19,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:2",
+          "kind": "enchantment_id",
+          "numeric_id": 2,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:20",
+          "kind": "enchantment_id",
+          "numeric_id": 20,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:21",
+          "kind": "enchantment_id",
+          "numeric_id": 21,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:3",
+          "kind": "enchantment_id",
+          "numeric_id": 3,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:32",
+          "kind": "enchantment_id",
+          "numeric_id": 32,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:33",
+          "kind": "enchantment_id",
+          "numeric_id": 33,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:34",
+          "kind": "enchantment_id",
+          "numeric_id": 34,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:35",
+          "kind": "enchantment_id",
+          "numeric_id": 35,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:4",
+          "kind": "enchantment_id",
+          "numeric_id": 4,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:48",
+          "kind": "enchantment_id",
+          "numeric_id": 48,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:49",
+          "kind": "enchantment_id",
+          "numeric_id": 49,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:5",
+          "kind": "enchantment_id",
+          "numeric_id": 5,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:50",
+          "kind": "enchantment_id",
+          "numeric_id": 50,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:51",
+          "kind": "enchantment_id",
+          "numeric_id": 51,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:6",
+          "kind": "enchantment_id",
+          "numeric_id": 6,
+          "source_sides": [
+            "server"
+          ]
+        },
+        {
+          "behavior_sheet": "docs/compat/features/enchantments.md",
+          "id": "enchantment:7",
+          "kind": "enchantment_id",
+          "numeric_id": 7,
+          "source_sides": [
+            "server"
+          ]
+        }
+      ],
       "id": "enchantments",
       "inventory": {
-        "observation_keys": [],
-        "observed_count": 0,
-        "scope": "not_observed",
-        "source_sides": [],
-        "state": "not_observed"
+        "observation_keys": [
+          "enchantment_ids"
+        ],
+        "observed_count": 22,
+        "scope": "enumerated",
+        "source_sides": [
+          "server"
+        ],
+        "state": "observed"
       },
       "required": true,
-      "status": "NOT_STARTED",
+      "status": "INVENTORIED",
       "unresolved_questions": [
         "Enumerate enchantments, levels, item eligibility, table rolls, compatibility, costs, and all combat/tool effects."
       ]

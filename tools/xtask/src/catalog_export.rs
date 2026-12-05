@@ -142,6 +142,13 @@ const OBSERVATIONS: &[ObservationSpec] = &[
         id_prefix: "biome",
         entry_kind: "biome",
     },
+    ObservationSpec {
+        key: "enchantment_ids",
+        group: "enchantments",
+        kind: ObservationKind::Numeric,
+        id_prefix: "enchantment",
+        entry_kind: "enchantment_id",
+    },
 ];
 
 struct Source {

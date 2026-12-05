@@ -6,7 +6,11 @@
 
 ## Reference observation
 
-No enchantment inventory was captured.
+The captured server registry contains 22 numeric IDs: `0–7`, `16–21`,
+`32–35`, and `48–51`. The client main-menu capture did not initialize this
+registry, so client presence is unobserved. The public catalog records only
+these numeric IDs and server-side presence; it does not expose internal Java
+symbols.
 
 The local read-only census used the final verified client and server artifacts. Raw captures and internal Java symbols remain under `.agent-private/`. The public catalog contains only allowlisted identifiers and source-side presence.
 
@@ -16,7 +20,9 @@ No gameplay inputs or preconditions were exercised by the static census. Define 
 
 ## State and external data
 
-The census only establishes the listed registry keys or startup count. Runtime state, external data, and valid/invalid variants remain unclassified unless stated in the observation above.
+The census establishes only the listed server-side numeric IDs. Enchantment
+names, levels, item eligibility, and valid or invalid combinations remain
+unclassified.
 
 ## Execution phase and side effects
 

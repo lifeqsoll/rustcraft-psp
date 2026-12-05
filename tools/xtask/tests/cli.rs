@@ -1130,3 +1130,85 @@ fn verify_bootstrap_cli_rejects_a_missing_ignore_rule() {
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("private path is not ignored: .oracle-traces/test"));
 }
+
+#[test]
+fn catalog_export_includes_server_side_enchantment_ids_only() {
+    let temp = TempDir::new();
+    let repo = &temp.0;
+    prepare_export_repo(repo);
+
+    let mut input = export_input();
+    input["observations"]["enchantment_ids"] = json!({
+        "kind": "numeric_registry",
+        "source_sides": ["server"],
+        "entries": [
+            {"numeric_id": 0, "source_sides": ["server"]},
+            {"numeric_id": 16, "source_sides": ["server"]}
+        ]
+    });
+    let mut classification = export_classification();
+    let groups = classification["groups"].as_array_mut().unwrap();
+    let enchantments = groups
+        .iter_mut()
+        .find(|group| group["id"] == "enchantments")
+        .unwrap();
+    enchantments["observation_keys"] = json!(["enchantment_ids"]);
+
+    let input_path = repo.join("input.json");
+    let classification_path = repo.join("classification.json");
+    fs::write(&input_path, serde_json::to_vec(&input).unwrap()).unwrap();
+    fs::write(
+        &classification_path,
+        serde_json::to_vec(&classification).unwrap(),
+    )
+    .unwrap();
+    let catalog_path = repo.join("catalog.json");
+    let coverage_path = repo.join("coverage.json");
+
+    let output = run_catalog_export(
+        repo,
+        &input_path,
+        &classification_path,
+        &catalog_path,
+        &coverage_path,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let catalog: Value = serde_json::from_slice(&fs::read(catalog_path).unwrap()).unwrap();
+    let coverage: Value = serde_json::from_slice(&fs::read(coverage_path).unwrap()).unwrap();
+    let group = catalog["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["id"] == "enchantments")
+        .unwrap();
+    assert_eq!(group["status"], "INVENTORIED");
+    assert_eq!(group["inventory"]["source_sides"], json!(["server"]));
+    assert_eq!(group["entries"][0]["id"], "enchantment:0");
+    assert_eq!(group["entries"][1]["id"], "enchantment:16");
+    assert_eq!(group["entries"][0]["source_sides"], json!(["server"]));
+    let row = coverage["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "enchantment:0")
+        .unwrap();
+    assert_eq!(row["status"], "INVENTORIED");
+    let evidence = coverage["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["id"] == "enchantments")
+        .unwrap();
+    assert_eq!(
+        evidence["oracle_evidence"],
+        json!(["A07-SERVER-REGISTRY-CENSUS"])
+    );
+    let exported = format!("{}{}", catalog, coverage);
+    assert!(!exported.contains("yz."));
+    assert!(!exported.contains("class_name"));
+}
