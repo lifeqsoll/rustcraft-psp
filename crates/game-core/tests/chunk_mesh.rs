@@ -1677,6 +1677,36 @@ fn snow_block_id_80_meshes_as_a_full_cube_with_the_original_snow_material() {
 
 #[test]
 fn torches_use_the_legacy_cutout_geometry_and_wall_offsets() {
+    // Ordered 24-vertex centered torch fixture from the already-inspected
+    // Minecraft 1.5.2 BlockRenderer path. Wall metadata applies the bytecode's
+    // distinct top, base, upper-shaft, and leaned-base offsets below.
+    let centered_vertices = [
+        [1.4375, 1.625, 1.4375],
+        [1.4375, 1.625, 1.5625],
+        [1.5625, 1.625, 1.5625],
+        [1.4375, 1.625, 1.4375],
+        [1.5625, 1.625, 1.5625],
+        [1.5625, 1.625, 1.4375],
+        [1.5625, 1.0, 1.4375],
+        [1.5625, 1.0, 1.5625],
+        [1.4375, 1.0, 1.5625],
+        [1.5625, 1.0, 1.4375],
+        [1.4375, 1.0, 1.5625],
+        [1.4375, 1.0, 1.4375],
+        [1.4375, 2.0, 1.4375],
+        [1.4375, 1.0, 1.4375],
+        [1.4375, 1.0, 1.5625],
+        [1.4375, 2.0, 1.4375],
+        [1.4375, 1.0, 1.5625],
+        [1.4375, 2.0, 1.5625],
+        [1.5625, 2.0, 1.5625],
+        [1.5625, 1.0, 1.5625],
+        [1.5625, 1.0, 1.4375],
+        [1.5625, 2.0, 1.5625],
+        [1.5625, 1.0, 1.4375],
+        [1.5625, 2.0, 1.4375],
+    ];
+
     for metadata in 0_u16..=15 {
         let state = BlockState::from_raw(50 | (metadata << 12));
         let mut chunks = store(1, 1, 8192);
@@ -1690,19 +1720,48 @@ fn torches_use_the_legacy_cutout_geometry_and_wall_offsets() {
         assert_eq!(cutout.len(), 24, "state {:#06x}", state.raw());
         assert!(cutout.iter().all(|vertex| vertex.texture.name() == "torch"));
 
-        let first_vertex = match metadata {
-            1 => [1.1875, 1.825, 1.4375],
-            2 => [1.6875, 1.825, 1.4375],
-            3 => [1.4375, 1.825, 1.1875],
-            4 => [1.4375, 1.825, 1.6875],
-            _ => [1.4375, 1.625, 1.4375],
+        let (top_shift, base_shift, shaft_top_shift, shaft_base_shift) = match metadata {
+            1 => (
+                [-0.25, 0.2, 0.0],
+                [-0.5, 0.2, 0.0],
+                [-0.1, 0.2, 0.0],
+                [-0.5, 0.2, 0.0],
+            ),
+            2 => (
+                [0.25, 0.2, 0.0],
+                [0.5, 0.2, 0.0],
+                [0.1, 0.2, 0.0],
+                [0.5, 0.2, 0.0],
+            ),
+            3 => (
+                [0.0, 0.2, -0.25],
+                [0.0, 0.2, -0.5],
+                [0.0, 0.2, -0.1],
+                [0.0, 0.2, -0.5],
+            ),
+            4 => (
+                [0.0, 0.2, 0.25],
+                [0.0, 0.2, 0.5],
+                [0.0, 0.2, 0.1],
+                [0.0, 0.2, 0.5],
+            ),
+            _ => ([0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]),
         };
-        for (axis, expected) in first_vertex.iter().enumerate() {
-            assert!(
-                (cutout[0].position[axis] - expected).abs() < 0.0001,
-                "metadata {metadata}, axis {axis}: {}",
-                cutout[0].position[axis]
-            );
+        for (index, (actual, centered)) in cutout.iter().zip(centered_vertices).enumerate() {
+            let shift = match index {
+                0..6 => top_shift,
+                6..12 => base_shift,
+                _ if centered[1] == 2.0 => shaft_top_shift,
+                _ => shaft_base_shift,
+            };
+            for axis in 0..3 {
+                let expected = centered[axis] + shift[axis];
+                assert!(
+                    (f64::from(actual.position[axis]) - expected).abs() < 0.0001,
+                    "metadata {metadata}, ordered vertex {index}, axis {axis}: {} != {expected}",
+                    actual.position[axis]
+                );
+            }
         }
         let expected_uvs = [
             [7.0 / 16.0, 6.0 / 16.0],
@@ -1735,45 +1794,6 @@ fn torches_use_the_legacy_cutout_geometry_and_wall_offsets() {
             expected_uvs,
             "metadata {metadata}"
         );
-
-        if metadata == 5 {
-            let centered_vertices = [
-                [1.4375, 1.625, 1.4375],
-                [1.4375, 1.625, 1.5625],
-                [1.5625, 1.625, 1.5625],
-                [1.4375, 1.625, 1.4375],
-                [1.5625, 1.625, 1.5625],
-                [1.5625, 1.625, 1.4375],
-                [1.5625, 1.0, 1.4375],
-                [1.5625, 1.0, 1.5625],
-                [1.4375, 1.0, 1.5625],
-                [1.5625, 1.0, 1.4375],
-                [1.4375, 1.0, 1.5625],
-                [1.4375, 1.0, 1.4375],
-                [1.4375, 2.0, 1.4375],
-                [1.4375, 1.0, 1.4375],
-                [1.4375, 1.0, 1.5625],
-                [1.4375, 2.0, 1.4375],
-                [1.4375, 1.0, 1.5625],
-                [1.4375, 2.0, 1.5625],
-                [1.5625, 2.0, 1.5625],
-                [1.5625, 1.0, 1.5625],
-                [1.5625, 1.0, 1.4375],
-                [1.5625, 2.0, 1.5625],
-                [1.5625, 1.0, 1.4375],
-                [1.5625, 2.0, 1.4375],
-            ];
-            for (actual, expected) in cutout.iter().zip(centered_vertices) {
-                for (axis, expected) in expected.iter().enumerate() {
-                    assert!(
-                        (actual.position[axis] - expected).abs() < 0.0001,
-                        "vertex axis {axis}: {} != {}",
-                        actual.position[axis],
-                        expected
-                    );
-                }
-            }
-        }
     }
 }
 
