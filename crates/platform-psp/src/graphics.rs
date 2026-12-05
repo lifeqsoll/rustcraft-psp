@@ -27,6 +27,7 @@ const SURFACE_ALIGNMENT: u32 = 16;
 const COMMAND_LIST_WORDS: usize = 4096;
 const AUDIO_FRAMES: usize = 256;
 const AUDIO_RATE: u32 = 44_100;
+const FOG_START_FAR_FRACTION: f32 = 0.65;
 
 fn error(operation: Operation, kind: ErrorKind, code: i32) -> PlatformError {
     PlatformError::new(operation, kind, code)
@@ -418,6 +419,15 @@ impl<
             sys::sceGuClearColor(clear_color);
             sys::sceGuClearDepth(0);
             sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
+            // Fade geometry toward the frame's sky color over the final 35%
+            // of the camera range. From a centered player, the radius-two
+            // window reaches about 57 blocks at its corners.
+            sys::sceGuFog(
+                camera.far() * FOG_START_FAR_FRACTION,
+                camera.far(),
+                clear_color & 0x00ff_ffff,
+            );
+            sys::sceGuEnable(GuState::Fog);
 
             sys::sceGumMatrixMode(MatrixMode::Projection);
             sys::sceGumLoadIdentity();

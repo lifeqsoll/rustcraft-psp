@@ -1625,8 +1625,8 @@ fn ensure_region_cached(
     }
     let bytes = read_region_file(storage, position, heap)?;
     if let Some(previous) = replace_region_cache(cache, position, bytes) {
-        let length = u64::try_from(previous.bytes().len())
-            .map_err(|_| invalid_error(Operation::Heap))?;
+        let length =
+            u64::try_from(previous.bytes().len()).map_err(|_| invalid_error(Operation::Heap))?;
         drop(previous);
         heap.release(length)?;
     }
@@ -1654,8 +1654,8 @@ fn ensure_region_cached_at(
     }
     let bytes = read_region_file_at(storage, paths.file(), paths.journal(), heap)?;
     if let Some(previous) = replace_region_cache(cache, position, bytes) {
-        let length = u64::try_from(previous.bytes().len())
-            .map_err(|_| invalid_error(Operation::Heap))?;
+        let length =
+            u64::try_from(previous.bytes().len()).map_err(|_| invalid_error(Operation::Heap))?;
         drop(previous);
         heap.release(length)?;
     }
