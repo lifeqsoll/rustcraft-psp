@@ -3901,8 +3901,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     }
     #[cfg(feature = "framebuffer-snapshot")]
     let mut snapshot_trace_loop_entered = false;
-    #[cfg(feature = "framebuffer-snapshot")]
-    let mut snapshot_capture_pending = false;
     psp::dprintln!(
         "RUSTCRAFT_INTERACTIVE_READY chunks={} sections={} vertices={} log={}",
         world.chunks.resident_chunk_count(),
@@ -3969,10 +3967,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         let mapped = controller.update(input_state, now);
         #[cfg(feature = "framebuffer-snapshot")]
         if mapped.quick_actions_requested && input_state.pressed.contains(Buttons::SELECT) {
-            renderer.request_framebuffer_snapshot();
+            log.line(
+                storage,
+                format_args!(
+                    "framebuffer_snapshot,stage=before_select_render,yaw_units={},pitch_units={}",
+                    player.yaw_units(),
+                    player.pitch_units()
+                ),
+            );
+            log.flush(storage);
+            renderer.capture_current_framebuffer_snapshot()?;
             mapped.quick_actions_requested = false;
-            snapshot_capture_pending = true;
-            log.line(storage, "framebuffer_snapshot,stage=select_requested");
+            log.line(storage, "framebuffer_snapshot,stage=previous_display_captured");
             log.flush(storage);
         }
         if mapped.pause_requested {
@@ -4962,33 +4968,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             );
             log.flush(storage);
         }
-        #[cfg(feature = "framebuffer-snapshot")]
-        let trace_snapshot_submit = snapshot_capture_pending;
-        #[cfg(feature = "framebuffer-snapshot")]
-        if trace_snapshot_submit {
-            log.line(
-                storage,
-                format_args!(
-                    "framebuffer_snapshot,stage=before_select_submit,yaw_units={},pitch_units={}",
-                    player.yaw_units(),
-                    player.pitch_units()
-                ),
-            );
-            log.flush(storage);
-        }
         let submit_result = renderer.submit_frame();
-        #[cfg(feature = "framebuffer-snapshot")]
-        if trace_snapshot_submit {
-            log.line(
-                storage,
-                format_args!(
-                    "framebuffer_snapshot,stage=after_select_submit,result={}",
-                    if submit_result.is_ok() { "ok" } else { "error" }
-                ),
-            );
-            log.flush(storage);
-            snapshot_capture_pending = false;
-        }
         #[cfg(any(
             feature = "glass-preview",
             feature = "glass-preview-empty",

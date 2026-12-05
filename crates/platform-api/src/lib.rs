@@ -62,6 +62,15 @@ pub enum U16ScanlineEncodeError {
     OutputLengthMismatch,
 }
 
+/// A packed 16-bit framebuffer cannot be copied into the supplied byte buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum U16FrameEncodeError {
+    InvalidDimensions,
+    SourceLengthMismatch,
+    OutputLengthMismatch,
+    Overflow,
+}
+
 /// Encodes packed 16-bit framebuffer words as tightly packed little-endian bytes.
 ///
 /// Pixel channel layout is preserved without interpretation. The source slice
@@ -75,6 +84,56 @@ pub fn encode_u16_scanline_le(
     }
     for (pixel, bytes) in pixels.iter().zip(output.chunks_exact_mut(2)) {
         bytes.copy_from_slice(&pixel.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Encodes visible pixels from a strided 16-bit framebuffer into top-down bytes.
+///
+/// Source row padding is omitted. Pixel channel layout is preserved without
+/// interpretation, and all size calculations are checked before copying.
+pub fn encode_u16_frame_top_down(
+    source: &[u16],
+    source_stride_pixels: usize,
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+) -> Result<(), U16FrameEncodeError> {
+    if width == 0 || height == 0 || source_stride_pixels < width {
+        return Err(U16FrameEncodeError::InvalidDimensions);
+    }
+    let source_len = source_stride_pixels
+        .checked_mul(height)
+        .ok_or(U16FrameEncodeError::Overflow)?;
+    if source.len() != source_len {
+        return Err(U16FrameEncodeError::SourceLengthMismatch);
+    }
+    let row_bytes = width.checked_mul(2).ok_or(U16FrameEncodeError::Overflow)?;
+    let output_len = row_bytes
+        .checked_mul(height)
+        .ok_or(U16FrameEncodeError::Overflow)?;
+    if output.len() != output_len {
+        return Err(U16FrameEncodeError::OutputLengthMismatch);
+    }
+
+    for row_index in 0..height {
+        let source_start = row_index
+            .checked_mul(source_stride_pixels)
+            .ok_or(U16FrameEncodeError::Overflow)?;
+        let source_end = source_start
+            .checked_add(width)
+            .ok_or(U16FrameEncodeError::Overflow)?;
+        let output_start = row_index
+            .checked_mul(row_bytes)
+            .ok_or(U16FrameEncodeError::Overflow)?;
+        let output_end = output_start
+            .checked_add(row_bytes)
+            .ok_or(U16FrameEncodeError::Overflow)?;
+        encode_u16_scanline_le(
+            &source[source_start..source_end],
+            &mut output[output_start..output_end],
+        )
+        .map_err(|_| U16FrameEncodeError::OutputLengthMismatch)?;
     }
     Ok(())
 }
@@ -667,6 +726,7 @@ pub struct FramebufferLayout {
     stride_pixels: u16,
     front_color_offset: u32,
     back_color_offset: u32,
+    color_surface_bytes: u32,
     depth_offset: u32,
     total_bytes: u32,
     vram_capacity: u32,
@@ -737,6 +797,7 @@ impl FramebufferLayout {
             stride_pixels,
             front_color_offset,
             back_color_offset,
+            color_surface_bytes: color_bytes,
             depth_offset,
             total_bytes,
             vram_capacity,
@@ -761,6 +822,21 @@ impl FramebufferLayout {
 
     pub const fn back_color_offset(&self) -> u32 {
         self.back_color_offset
+    }
+
+    /// Returns a color-surface offset only when the requested span covers one
+    /// complete front or back color surface. This is useful before reading or
+    /// writing a hardware framebuffer through a raw address.
+    pub const fn color_surface_offset(&self, offset: u32, span_bytes: u32) -> Option<u32> {
+        if span_bytes != self.color_surface_bytes
+            || (offset != self.front_color_offset && offset != self.back_color_offset)
+        {
+            return None;
+        }
+        match offset.checked_add(span_bytes) {
+            Some(end) if end <= self.total_bytes => Some(offset),
+            _ => None,
+        }
     }
 
     pub const fn depth_offset(&self) -> u32 {

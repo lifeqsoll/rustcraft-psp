@@ -4,7 +4,6 @@ use alloc::vec::Vec;
 use core::{ffi::c_void, mem::size_of, ptr};
 
 use psp::{
-    Align16,
     audio::{AudioChannel, AudioFormat},
     cache::dcache_writeback_range,
     sys::{
@@ -20,15 +19,19 @@ use rustcraft_platform_api::{
     Renderer, TextureBindingCache, TextureData, TextureFormat, TextureHandle,
 };
 #[cfg(feature = "framebuffer-snapshot")]
-use rustcraft_platform_api::{
-    OpenOptions, Storage, encode_u16_scanline_le, framebuffer_row_offset_top_down, write_all,
-};
+use rustcraft_platform_api::{OpenOptions, Storage, encode_u16_frame_top_down, write_all};
 
 const SCREEN_WIDTH: u16 = 480;
 const SCREEN_HEIGHT: u16 = 272;
 const FRAME_STRIDE: u16 = 512;
 const SURFACE_ALIGNMENT: u32 = 16;
-const COMMAND_LIST_WORDS: usize = 4096;
+// The renderer can issue up to 1,212 mesh draws in one frame (world sections
+// plus overlays). Reserve 96 GE words per draw, plus setup/finish headroom.
+// The per-draw preflight below prevents the PSP SDK's unchecked command writer
+// from running past this allocation.
+const COMMAND_LIST_WORDS: usize = 131_072;
+const DRAW_COMMAND_WORD_BUDGET: usize = 96;
+const COMMAND_LIST_TAIL_WORD_BUDGET: usize = 8;
 const AUDIO_FRAMES: usize = 256;
 const AUDIO_RATE: u32 = 44_100;
 const FOG_START_FAR_FRACTION: f32 = 0.65;
@@ -99,7 +102,7 @@ pub struct PspRenderer<
     const TEXTURES: usize,
     const TEXTURE_BYTES: usize,
 > {
-    command_list: Align16<[u32; COMMAND_LIST_WORDS]>,
+    command_list: Vec<psp::Align16<[u32; 4]>>,
     meshes: Vec<MeshSlot>,
     textures: Vec<TextureSlot>,
     texture_vram_base: *mut u8,
@@ -116,8 +119,6 @@ pub struct PspRenderer<
     frame_pass_draw_counts: [u32; 3],
     #[cfg(feature = "render-stats")]
     last_command_list_bytes: i32,
-    #[cfg(feature = "framebuffer-snapshot")]
-    framebuffer_snapshot_requested: bool,
 }
 
 impl<
@@ -144,6 +145,12 @@ impl<
         for _ in 0..MESHES {
             meshes.push(MeshSlot::new());
         }
+
+        let mut command_list = Vec::new();
+        command_list
+            .try_reserve_exact(COMMAND_LIST_WORDS / 4)
+            .map_err(|_| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        command_list.resize(COMMAND_LIST_WORDS / 4, psp::Align16([0; 4]));
 
         // SAFETY: sceGeEdramGetSize is a zero-argument system query.
         let vram_capacity = unsafe { sys::sceGeEdramGetSize() };
@@ -191,7 +198,7 @@ impl<
         }
 
         let mut renderer = Self {
-            command_list: Align16([0; COMMAND_LIST_WORDS]),
+            command_list,
             meshes,
             textures,
             texture_vram_base,
@@ -208,8 +215,6 @@ impl<
             frame_pass_draw_counts: [0; 3],
             #[cfg(feature = "render-stats")]
             last_command_list_bytes: 0,
-            #[cfg(feature = "framebuffer-snapshot")]
-            framebuffer_snapshot_requested: false,
         };
         renderer.initialize_gu();
         Ok(renderer)
@@ -224,6 +229,11 @@ impl<
             .saturating_mul(size_of::<TextureSlot>());
         self.meshes.iter().fold(
             size_of::<Self>()
+                .saturating_add(
+                    self.command_list
+                        .capacity()
+                        .saturating_mul(size_of::<psp::Align16<[u32; 4]>>()),
+                )
                 .saturating_add(metadata_bytes)
                 .saturating_add(texture_metadata_bytes),
             |total, mesh| {
@@ -250,7 +260,7 @@ impl<
     pub fn render_debug_stats(&self) -> (i32, usize, [u32; 3]) {
         (
             self.last_command_list_bytes,
-            size_of::<[u32; COMMAND_LIST_WORDS]>(),
+            COMMAND_LIST_WORDS * size_of::<u32>(),
             self.frame_pass_draw_counts,
         )
     }
@@ -278,8 +288,11 @@ impl<
 
     /// Saves the next submitted world frame to the Memory Stick for display-path diagnosis.
     #[cfg(feature = "framebuffer-snapshot")]
-    pub fn request_framebuffer_snapshot(&mut self) {
-        self.framebuffer_snapshot_requested = true;
+    pub fn capture_current_framebuffer_snapshot(&self) -> PlatformResult<()> {
+        if self.frame_started.is_some() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        self.save_framebuffer_snapshot()
     }
 
     #[cfg(feature = "framebuffer-snapshot")]
@@ -310,6 +323,56 @@ impl<
             return Err(error(Operation::Render, ErrorKind::InvalidValue, result));
         }
 
+        let width = usize::from(SCREEN_WIDTH);
+        let height = usize::from(SCREEN_HEIGHT);
+        let output_bytes = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(size_of::<u16>()))
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let source_pixels = buffer_width
+            .checked_mul(height)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let source_bytes = source_pixels
+            .checked_mul(size_of::<u16>())
+            .and_then(|bytes| u32::try_from(bytes).ok())
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let edram_physical = self.texture_vram_base as u32 & 0x1fff_ffff;
+        let display_physical = display_buffer as u32 & 0x1fff_ffff;
+        let display_offset = display_physical
+            .checked_sub(edram_physical)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
+        if display_physical & 1 != 0
+            || self
+                .framebuffer
+                .color_surface_offset(display_offset, source_bytes)
+                .is_none()
+        {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        let mut frame_bytes = Vec::new();
+        frame_bytes
+            .try_reserve_exact(output_bytes)
+            .map_err(|_| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        frame_bytes.resize(output_bytes, 0);
+        // SAFETY: The display API returned one of our two aligned PSM5650
+        // surfaces, and the complete 512x272 span was checked against the
+        // framebuffer layout above. Normalize the PSP address to physical
+        // memory and read it through the cache-through alias.
+        unsafe {
+            let cache_through = (display_physical | 0x4000_0000) as *const u16;
+            let source = core::slice::from_raw_parts(cache_through, source_pixels);
+            encode_u16_frame_top_down(source, buffer_width, width, height, &mut frame_bytes)
+                .map_err(|encode_error| {
+                    let kind =
+                        if encode_error == rustcraft_platform_api::U16FrameEncodeError::Overflow {
+                            ErrorKind::Overflow
+                        } else {
+                            ErrorKind::InvalidValue
+                        };
+                    error(Operation::Render, kind, 0)
+                })?;
+        }
+
         let mut storage = crate::PspStorage;
         let file = storage.open(
             SNAPSHOT_PATH,
@@ -323,33 +386,7 @@ impl<
         )?;
         let write_result = (|| {
             write_all(&mut storage, file, &SNAPSHOT_HEADER)?;
-            let mut row_bytes = [0_u8; SCREEN_WIDTH as usize * 2];
-            // SAFETY: The completed GU frame is in the checked eDRAM color
-            // surface. sceGeEdramGetAddr returns the cached 0x04000000 alias;
-            // use the PSP's cache-through alias for CPU readback so stale
-            // cache lines cannot hide the GE's writes. The display pointer
-            // comes from sceDisplayGetFrameBuf and its row stride was checked.
-            unsafe {
-                let cache_through = (display_buffer as u32 | 0x4000_0000) as *const u16;
-                for y in 0..usize::from(SCREEN_HEIGHT) {
-                    // The display buffer is row-major from its top row. Keep
-                    // the capture in the same order as the on-screen image.
-                    let source_row = framebuffer_row_offset_top_down(
-                        y,
-                        buffer_width,
-                        usize::from(SCREEN_HEIGHT),
-                    )
-                    .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
-                    let row = core::slice::from_raw_parts(
-                        cache_through.add(source_row),
-                        usize::from(SCREEN_WIDTH),
-                    );
-                    encode_u16_scanline_le(row, &mut row_bytes).map_err(|_| {
-                        error(Operation::Render, ErrorKind::InvalidValue, 0)
-                    })?;
-                    write_all(&mut storage, file, &row_bytes)?;
-                }
-            }
+            write_all(&mut storage, file, &frame_bytes)?;
             storage.flush(file)
         })();
         let close_result = storage.close(file);
@@ -372,7 +409,10 @@ impl<
             sys::sceGuInit();
             sys::sceGuStart(
                 GuContextType::Direct,
-                ptr::addr_of_mut!(self.command_list.0).cast::<c_void>(),
+                self.command_list
+                    .as_mut_ptr()
+                    .cast::<u32>()
+                    .cast::<c_void>(),
             );
             sys::sceGuDrawBuffer(
                 DisplayPixelFormat::Psm5650,
@@ -413,9 +453,31 @@ impl<
             sys::sceGuDisable(GuState::Texture2D);
             sys::sceGuFinish();
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
-            sys::sceDisplayWaitVblankStart();
             sys::sceGuDisplay(true);
+            // sceGuDisplay schedules its configured surface for the next
+            // VBlank. Wait for that latch before the render loop starts.
+            sys::sceDisplayWaitVblankStart();
         }
+    }
+
+    fn ensure_command_list_room(&self, words: usize) -> PlatformResult<()> {
+        // The pinned PSP binding implements sceGuCheckList as a word count.
+        // Check before emitting commands because sceGuDrawArray and other GU
+        // helpers append through an unchecked raw pointer.
+        let used_words = unsafe { sys::sceGuCheckList() };
+        let used_words = usize::try_from(used_words)
+            .map_err(|_| error(Operation::Render, ErrorKind::InvalidValue, used_words))?;
+        let required_words = used_words
+            .checked_add(words)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        if required_words > COMMAND_LIST_WORDS {
+            return Err(error(
+                Operation::Render,
+                ErrorKind::BudgetExceeded,
+                i32::try_from(used_words).unwrap_or(i32::MAX),
+            ));
+        }
+        Ok(())
     }
 
     fn mesh_slot(&self, handle: MeshHandle) -> PlatformResult<&MeshSlot> {
@@ -557,7 +619,10 @@ impl<
         unsafe {
             sys::sceGuStart(
                 GuContextType::Direct,
-                ptr::addr_of_mut!(self.command_list.0).cast::<c_void>(),
+                self.command_list
+                    .as_mut_ptr()
+                    .cast::<u32>()
+                    .cast::<c_void>(),
             );
             sys::sceGuDrawBuffer(
                 DisplayPixelFormat::Psm5650,
@@ -611,6 +676,7 @@ impl<
         if self.frame_started.is_none() {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
+        self.ensure_command_list_room(DRAW_COMMAND_WORD_BUDGET + COMMAND_LIST_TAIL_WORD_BUDGET)?;
         let slot = self.mesh_slot(mesh)?;
         let pass = slot.pass.expect("validated mesh slot has a pass");
         if self.last_pass.is_some_and(|last| pass < last) {
@@ -621,7 +687,8 @@ impl<
             .map(|handle| self.texture_slot(handle))
             .transpose()?;
         let vertex_ptr = slot.vertices.as_ptr();
-        let vertex_count = slot.vertex_count;
+        let vertex_count = i32::try_from(slot.vertex_count)
+            .map_err(|_| error(Operation::Render, ErrorKind::Overflow, 0))?;
         let texture_vram_base = self.texture_vram_base;
         let texture_info = texture.map(|slot| {
             (
@@ -703,7 +770,7 @@ impl<
             sys::sceGumDrawArray(
                 GuPrimitive::Triangles,
                 VertexType::TEXTURE_32BITF | VertexType::COLOR_8888 | VertexType::VERTEX_32BITF,
-                vertex_count as i32,
+                vertex_count,
                 ptr::null(),
                 vertex_ptr.cast(),
             );
@@ -729,21 +796,21 @@ impl<
             .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
         // SAFETY: sceGuFinish closes the direct list. The SDK uses its
         // uncached list alias; Wait ensures GE completion before next reuse.
-        // The pinned sceGuSwapBuffers hardcodes Immediate mode, which PPSSPP
-        // rejects while a framebuffer change is latched. Use explicit
-        // NextFrame mode and alternate the already checked eDRAM offsets.
+        // Queue the page flip before waiting for VBlank. NextFrame means the
+        // next VSync; waiting first would defer the flip one extra frame and
+        // let the next render pass overwrite the still-displayed surface.
         unsafe {
             let list_bytes = sys::sceGuFinish();
             #[cfg(feature = "render-stats")]
             {
                 self.last_command_list_bytes = list_bytes;
             }
-            if list_bytes < 0 || list_bytes as usize > size_of::<[u32; COMMAND_LIST_WORDS]>() {
+            if list_bytes < 0 || list_bytes as usize > COMMAND_LIST_WORDS * size_of::<u32>() {
                 #[cfg(feature = "render-stats")]
                 psp::dprintln!(
                     "RUSTCRAFT_GU_LIST_ERROR bytes={} capacity={} pass_draws={:?}",
                     list_bytes,
-                    size_of::<[u32; COMMAND_LIST_WORDS]>(),
+                    COMMAND_LIST_WORDS * size_of::<u32>(),
                     self.frame_pass_draw_counts
                 );
                 return Err(error(
@@ -753,15 +820,22 @@ impl<
                 ));
             }
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
-            sys::sceDisplayWaitVblankStart();
             let direct_vram = sys::sceGeEdramGetAddr().cast::<u8>();
             let new_display = direct_vram.add(self.draw_offset as usize);
-            sys::sceDisplaySetFrameBuf(
+            let set_result = sys::sceDisplaySetFrameBuf(
                 new_display,
                 usize::from(FRAME_STRIDE),
                 DisplayPixelFormat::Psm5650,
                 DisplaySetBufSync::NextFrame,
             );
+            let set_error = set_result as i32;
+            if set_error < 0 {
+                return Err(error(Operation::Render, ErrorKind::Backend, set_error));
+            }
+            let vblank_result = sys::sceDisplayWaitVblankStart();
+            if vblank_result < 0 {
+                return Err(error(Operation::Render, ErrorKind::Backend, vblank_result));
+            }
             core::mem::swap(&mut self.draw_offset, &mut self.display_offset);
         }
         let elapsed = self
@@ -770,11 +844,6 @@ impl<
             .checked_sub(started)
             .ok_or_else(|| error(Operation::Render, ErrorKind::ClockRegression, 0))?;
         self.metrics.record_frame(elapsed)?;
-        #[cfg(feature = "framebuffer-snapshot")]
-        if self.framebuffer_snapshot_requested {
-            self.save_framebuffer_snapshot()?;
-            self.framebuffer_snapshot_requested = false;
-        }
         Ok(self.metrics)
     }
 }

@@ -1,5 +1,6 @@
 use rustcraft_platform_api::{
-    U16ScanlineEncodeError, encode_u16_scanline_le, framebuffer_row_offset_top_down,
+    U16FrameEncodeError, U16ScanlineEncodeError, encode_u16_frame_top_down, encode_u16_scanline_le,
+    framebuffer_row_offset_top_down,
 };
 
 #[test]
@@ -38,4 +39,40 @@ fn packed_u16_scanline_accepts_an_empty_row() {
 #[test]
 fn top_down_framebuffer_row_offset_rejects_overflow() {
     assert_eq!(framebuffer_row_offset_top_down(2, usize::MAX, 3), None);
+}
+
+#[test]
+fn framebuffer_frame_encoding_captures_visible_pixels_before_padding() {
+    let source = [0x1234, 0x5678, 0xeeee, 0x9abc, 0xdef0, 0xffff];
+    let mut encoded = [0; 8];
+
+    encode_u16_frame_top_down(&source, 3, 2, 2, &mut encoded).unwrap();
+
+    assert_eq!(encoded, [0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xf0, 0xde]);
+}
+
+#[test]
+fn framebuffer_frame_encoding_rejects_invalid_geometry_and_lengths() {
+    let source = [0x1234; 4];
+    let mut encoded = [0; 8];
+    assert_eq!(
+        encode_u16_frame_top_down(&source, 1, 2, 2, &mut encoded),
+        Err(U16FrameEncodeError::InvalidDimensions)
+    );
+    assert_eq!(
+        encode_u16_frame_top_down(&source[..3], 2, 2, 2, &mut encoded),
+        Err(U16FrameEncodeError::SourceLengthMismatch)
+    );
+    assert_eq!(
+        encode_u16_frame_top_down(&source, 2, 2, 2, &mut encoded[..7]),
+        Err(U16FrameEncodeError::OutputLengthMismatch)
+    );
+}
+
+#[test]
+fn framebuffer_frame_encoding_rejects_size_overflow() {
+    assert_eq!(
+        encode_u16_frame_top_down(&[], usize::MAX, 1, 2, &mut []),
+        Err(U16FrameEncodeError::Overflow)
+    );
 }

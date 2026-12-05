@@ -19,6 +19,26 @@ fn psp_framebuffer_layout_matches_spec_and_fits_standard_vram() {
 }
 
 #[test]
+fn framebuffer_readback_accepts_only_complete_front_or_back_color_surfaces() {
+    let layout = FramebufferLayout::new(480, 272, 512, 2, 2, 16, 2 * 1024 * 1024).unwrap();
+    let surface_bytes = 512 * 272 * 2;
+
+    assert_eq!(layout.color_surface_offset(0, surface_bytes), Some(0));
+    assert_eq!(
+        layout.color_surface_offset(layout.back_color_offset(), surface_bytes),
+        Some(layout.back_color_offset())
+    );
+    assert_eq!(layout.color_surface_offset(1, surface_bytes), None);
+    assert_eq!(
+        layout.color_surface_offset(layout.depth_offset(), surface_bytes),
+        None
+    );
+    assert_eq!(layout.color_surface_offset(0, surface_bytes - 1), None);
+    assert_eq!(layout.color_surface_offset(0, surface_bytes + 1), None);
+    assert_eq!(layout.color_surface_offset(0, 0), None);
+}
+
+#[test]
 fn framebuffer_texture_slots_follow_surfaces_and_fit_edram() {
     let layout = FramebufferLayout::new(480, 272, 512, 2, 2, 16, 2 * 1024 * 1024).unwrap();
     let arena = layout.reserve_texture_slots(131_072, 2, 16).unwrap();
