@@ -70,6 +70,9 @@ const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
 const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
 const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
+// A block edit may invalidate the edited section and its neighbors. Spread
+// those uploads over frames so one button press cannot stall the game loop.
+const EDIT_MESH_REBUILDS_PER_FRAME: usize = 1;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 3;
@@ -348,12 +351,20 @@ impl DirtyMeshQueue {
         self.len = 0;
     }
 
-    fn iter(&self) -> impl Iterator<Item = DirtyMeshSection> + '_ {
-        self.sections[..self.len].iter().flatten().copied()
+    fn pop_front(&mut self) -> Option<DirtyMeshSection> {
+        let section = self.sections.first().copied().flatten()?;
+        self.sections.copy_within(1..self.len, 0);
+        self.len -= 1;
+        self.sections[self.len] = None;
+        Some(section)
     }
 
     fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    const fn len(&self) -> usize {
+        self.len
     }
 }
 
@@ -1144,14 +1155,19 @@ impl InteractiveWorld {
         Ok(())
     }
 
-    fn refresh_mesh_sections(
+    fn refresh_dirty_mesh_sections(
         &mut self,
         renderer: &mut HardwareRenderer,
         texture: rustcraft_platform_api::TextureHandle,
-        dirty: &DirtyMeshQueue,
-    ) -> PlatformResult<()> {
+        dirty: &mut DirtyMeshQueue,
+    ) -> PlatformResult<usize> {
         let center = self.streaming_transition.committed_center();
-        for section in dirty.iter() {
+        let mut processed = 0;
+        for _ in 0..EDIT_MESH_REBUILDS_PER_FRAME {
+            let Some(section) = dirty.pop_front() else {
+                break;
+            };
+            processed += 1;
             if !self.chunk_handles.contains(&section.chunk) {
                 continue;
             }
@@ -1256,7 +1272,7 @@ impl InteractiveWorld {
                 self.meshes.push(replacement);
             }
         }
-        Ok(())
+        Ok(processed)
     }
 
     fn advance_streaming(
@@ -1841,12 +1857,7 @@ fn upload_window_meshes_from_store(
             }
             completed_sections += 1;
             if let Some(screen) = loading.as_deref_mut() {
-                screen.present(
-                    renderer,
-                    "meshes",
-                    completed_sections,
-                    total_sections,
-                )?;
+                screen.present(renderer, "meshes", completed_sections, total_sections)?;
             }
         }
     }
@@ -2753,12 +2764,9 @@ fn world_menu_hud(menu: &CreativeWorldMenu, slots: CreativeWorldSlots) -> Platfo
 }
 
 fn world_menu_camera_and_transform() -> PlatformResult<(Camera, Matrix4)> {
-    let menu_player = PlayerController::new_with_vertical_state(
-        DVec3::new(0.5, 64.0, 0.5),
-        0.0,
-        true,
-    )
-    .map_err(player_error)?;
+    let menu_player =
+        PlayerController::new_with_vertical_state(DVec3::new(0.5, 64.0, 0.5), 0.0, true)
+            .map_err(player_error)?;
     let player_view = menu_player.view().map_err(player_error)?;
     let camera = Camera::new(
         62.0,
@@ -3854,6 +3862,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                         target = resolved.target;
                         match resolved.action {
                             PlayerInteractionAction::Attack(hit) => {
+                                let edit_started = clock.now_micros()?;
                                 match break_chunk_block(&mut world.chunks, hit) {
                                     Ok(()) => {
                                         world.queue_mesh_sections_for_edit(
@@ -3861,11 +3870,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                             &mut dirty_mesh_sections,
                                         )?;
                                         update_hud = true;
+                                        let elapsed_us =
+                                            clock.now_micros()?.saturating_sub(edit_started);
                                         log.line(
                                             storage,
                                             format_args!(
-                                                "block_broken,tick={tick},x={},y={},z={}",
-                                                hit.block.x, hit.block.y, hit.block.z
+                                                "block_broken,tick={tick},x={},y={},z={},mesh_pending={},elapsed_us={elapsed_us}",
+                                                hit.block.x,
+                                                hit.block.y,
+                                                hit.block.z,
+                                                dirty_mesh_sections.len()
                                             ),
                                         );
                                     }
@@ -3885,6 +3899,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                 let selected = hotbar
                                     .selected_stack()
                                     .ok_or_else(|| invalid_error(Operation::Input))?;
+                                let edit_started = clock.now_micros()?;
                                 match place_chunk_block(
                                     &mut world.chunks,
                                     hit,
@@ -3896,15 +3911,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                             &mut dirty_mesh_sections,
                                         )?;
                                         update_hud = true;
+                                        let elapsed_us =
+                                            clock.now_micros()?.saturating_sub(edit_started);
                                         log.line(
                                             storage,
                                             format_args!(
-                                                "block_placed,tick={tick},state={},count={},x={},y={},z={}",
+                                                "block_placed,tick={tick},state={},count={},x={},y={},z={},mesh_pending={},elapsed_us={elapsed_us}",
                                                 selected.block_state().raw(),
                                                 selected.count(),
                                                 position.x,
                                                 position.y,
-                                                position.z
+                                                position.z,
+                                                dirty_mesh_sections.len()
                                             ),
                                         );
                                     }
@@ -4004,8 +4022,22 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             stats.observe_memory(memory_snapshot(&heap)?);
         }
         if !dirty_mesh_sections.is_empty() {
-            world.refresh_mesh_sections(&mut renderer, texture, &dirty_mesh_sections)?;
-            dirty_mesh_sections.clear();
+            let rebuild_started = clock.now_micros()?;
+            let rebuilt = world.refresh_dirty_mesh_sections(
+                &mut renderer,
+                texture,
+                &mut dirty_mesh_sections,
+            )?;
+            if rebuilt != 0 {
+                let elapsed_us = clock.now_micros()?.saturating_sub(rebuild_started);
+                log.line(
+                    storage,
+                    format_args!(
+                        "block_edit_mesh,sections={rebuilt},pending={},elapsed_us={elapsed_us}",
+                        dirty_mesh_sections.len()
+                    ),
+                );
+            }
         }
 
         let player_view = player.view().map_err(player_error)?;
@@ -4064,7 +4096,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 heap.peak_bytes(),
                 unsafe { psp::sys::scePowerGetCpuClockFrequencyInt() },
             )?;
-            let hud_vertices = build_hud_vertices(&hud)?;
+            let hud_vertices = if inventory_open {
+                build_inventory_hud_vertices(&hud)?
+            } else {
+                build_hud_vertices(&hud)?
+            };
             renderer.release_mesh(hud_mesh)?;
             hud_mesh =
                 renderer.upload_mesh(MeshData::new(&hud_vertices, None, RenderPass::Cutout)?)?;
@@ -4238,6 +4274,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if let Some(mesh) = inventory_cursor_mesh {
                 renderer.draw_mesh(mesh, &hud_transform)?;
             }
+            // The inventory HUD contains the control legend; show it below
+            // the panel while the regular gameplay HUD is hidden.
+            renderer.draw_mesh(hud_mesh, &hud_transform)?;
         } else {
             renderer.draw_mesh(hud_mesh, &hud_transform)?;
             renderer.draw_mesh(hotbar_bar_mesh, &hud_transform)?;
@@ -4478,57 +4517,27 @@ fn make_hud(
         return Ok(text);
     }
     if inventory_open {
-        text.push(format_args!("CREATIVE INVENTORY"))?;
         text.push(format_args!(
-            "TAB {:?}  PAGE {}/{}",
+            "CREATIVE INV TAB {:?} PAGE {}/{} CARRY {}",
             creative_inventory.tab(),
             creative_inventory.scroll_row() + 1,
             creative_inventory
                 .catalog_item_count()
                 .div_ceil(9)
                 .saturating_sub(4)
-                .max(1)
+                .max(1),
+            creative_inventory.carried_stack().map_or_else(
+                || String::from("EMPTY"),
+                |carried| alloc::format!(
+                    "{} X{}",
+                    creative_block_name(carried.block_state().legacy_id().raw()),
+                    carried.count()
+                )
+            )
         ))?;
-        text.push(format_args!("NUB/DPAD MOVE  UP FROM TOP: TABS"))?;
-        text.push(format_args!("CROSS ITEM  L STACK  R HALF"))?;
-        text.push(format_args!("SQUARE+CROSS MOVE  CIRCLE CLOSE"))?;
-        if let Some(carried) = creative_inventory.carried_stack() {
-            text.push(format_args!(
-                "CARRIED: {} X{}",
-                creative_block_name(carried.block_state().legacy_id().raw()),
-                carried.count()
-            ))?;
-        } else {
-            text.push(format_args!("CARRIED: EMPTY"))?;
-        }
-        match creative_inventory.selection() {
-            CreativeInventorySelection::Catalog(index) => {
-                let state = creative_inventory
-                    .catalog_item(index)
-                    .ok_or_else(|| invalid_error(Operation::Render))?;
-                text.push(format_args!(
-                    "ITEM {}: ID {} META {}",
-                    index + 1,
-                    state.legacy_id().raw(),
-                    state.metadata()
-                ))?;
-            }
-            CreativeInventorySelection::Hotbar(index) => {
-                if let Some(stack) = hotbar.slots()[index as usize] {
-                    text.push(format_args!(
-                        "TARGET {}: {} X{}",
-                        index + 1,
-                        creative_block_name(stack.block_state().legacy_id().raw()),
-                        stack.count()
-                    ))?;
-                } else {
-                    text.push(format_args!("TARGET {}: EMPTY", index + 1))?;
-                }
-            }
-            CreativeInventorySelection::Tab(tab) => {
-                text.push(format_args!("TAB SELECTED: {:?}", tab))?;
-            }
-        }
+        text.push(format_args!("NUB/DPAD MOVE  UP:TABS  DOWN:HOTBAR"))?;
+        text.push(format_args!("X PICK/PLACE 1  SQUARE+X QUICK MOVE"))?;
+        text.push(format_args!("L STACK  R HALF  CIRCLE CLOSE"))?;
         return Ok(text);
     }
     if !visible {
@@ -4722,6 +4731,11 @@ fn build_hud_vertices(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
 
 fn build_hud_vertices_without_crosshair(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
     build_hud_vertices_with_crosshair(text, false)
+}
+
+fn build_inventory_hud_vertices(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
+    // Keep the short control legend below the inventory panel at 480×272.
+    build_hud_vertices_at(text, false, 204.0)
 }
 
 fn build_hotbar_bar_vertices(
@@ -5126,6 +5140,14 @@ fn build_hud_vertices_with_crosshair(
     text: &HudText,
     show_crosshair: bool,
 ) -> PlatformResult<Vec<RenderVertex>> {
+    build_hud_vertices_at(text, show_crosshair, 4.0)
+}
+
+fn build_hud_vertices_at(
+    text: &HudText,
+    show_crosshair: bool,
+    top: f32,
+) -> PlatformResult<Vec<RenderVertex>> {
     let mut vertices = Vec::new();
     vertices
         .try_reserve_exact(8192)
@@ -5135,17 +5157,19 @@ fn build_hud_vertices_with_crosshair(
         .copied()
         .max()
         .unwrap_or(0) as usize;
-    let width = (max_chars * 8 + 16).min(460) as f32;
-    let height = (text.count * 12 + 16) as f32;
-    append_rect(
-        &mut vertices,
-        4.0,
-        -4.0,
-        width,
-        height,
-        0.012,
-        rgba(24, 31, 42, 236),
-    );
+    if text.count != 0 {
+        let width = (max_chars * 8 + 16).min(460) as f32;
+        let height = (text.count * 12 + 16) as f32;
+        append_rect(
+            &mut vertices,
+            4.0,
+            -top,
+            width,
+            height,
+            0.012,
+            rgba(24, 31, 42, 236),
+        );
+    }
     for line_index in 0..text.count {
         let bytes = &text.lines[line_index][..usize::from(text.lengths[line_index])];
         for (char_index, character) in bytes.iter().copied().enumerate() {
@@ -5162,7 +5186,7 @@ fn build_hud_vertices_with_crosshair(
                         column += 1;
                     }
                     let x = 10.0 + char_index as f32 * 8.0 + start as f32 * 2.0;
-                    let y = 8.0 + line_index as f32 * 12.0 + row as f32 * 2.0;
+                    let y = top + 4.0 + line_index as f32 * 12.0 + row as f32 * 2.0;
                     append_rect(
                         &mut vertices,
                         x,

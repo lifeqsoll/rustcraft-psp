@@ -196,7 +196,7 @@ fn analog_is_the_only_gameplay_movement_source_and_has_a_radial_deadzone() {
         0,
     );
     assert_eq!((mapped.move_forward, mapped.move_strafe), (0, 0));
-    assert_eq!(mapped.look_yaw_per_tick, -1629);
+    assert_eq!(mapped.look_yaw_per_tick, 1629);
     assert_eq!(mapped.look_pitch_per_tick, -1086);
     assert!(!mapped.hotbar_changed);
     assert_eq!(mapped.hotbar_slot, 0);
@@ -208,7 +208,7 @@ fn analog_movement_and_dpad_camera_can_be_used_together() {
     let mapped = mapper.update(sample(Buttons::LEFT, Buttons::LEFT, 128, 0), 0);
     assert_eq!(mapped.move_forward, 127);
     assert_eq!(mapped.move_strafe, 0);
-    assert_eq!(mapped.look_yaw_per_tick, 2304);
+    assert_eq!(mapped.look_yaw_per_tick, -2304);
 }
 
 #[test]
@@ -299,12 +299,12 @@ fn dpad_camera_axes_apply_together_and_normalize_diagonals() {
     );
     let left = Buttons::LEFT | Buttons::UP;
     let initial = mapper.update(sample(left, left, 128, 128), 0);
-    assert_eq!(initial.look_yaw_per_tick, 1629);
+    assert_eq!(initial.look_yaw_per_tick, -1629);
     assert_eq!(initial.look_pitch_per_tick, -1086);
 
     for (button, yaw, pitch) in [
-        (Buttons::LEFT, 2304, 0),
-        (Buttons::RIGHT, -2304, 0),
+        (Buttons::LEFT, -2304, 0),
+        (Buttons::RIGHT, 2304, 0),
         (Buttons::UP, 0, -1536),
         (Buttons::DOWN, 0, 1536),
     ] {

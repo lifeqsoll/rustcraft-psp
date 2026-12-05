@@ -437,7 +437,10 @@ fn inventory_cursor_reaches_all_nine_hotbar_targets_and_returns_to_catalog() {
     inventory.move_cursor(0, -1);
     assert_eq!(
         inventory.selection(),
-        CreativeInventorySelection::Catalog(61)
+        CreativeInventorySelection::Catalog(last_catalog_row_index(
+            inventory.catalog_item_count(),
+            8,
+        ))
     );
 }
 
@@ -450,8 +453,18 @@ fn inventory_cursor_keeps_diagonal_movement_when_leaving_the_hotbar_row() {
 
     assert_eq!(
         inventory.selection(),
-        CreativeInventorySelection::Catalog(61)
+        CreativeInventorySelection::Catalog(last_catalog_row_index(
+            inventory.catalog_item_count(),
+            7,
+        ))
     );
+}
+
+fn last_catalog_row_index(catalog_count: usize, column: u8) -> u8 {
+    let last_row_start = catalog_count.saturating_sub(1) / 9 * 9;
+    last_row_start
+        .saturating_add(usize::from(column))
+        .min(catalog_count.saturating_sub(1)) as u8
 }
 
 fn move_inventory_cursor_to_hotbar(inventory: &mut CreativeInventory, slot: u8) {

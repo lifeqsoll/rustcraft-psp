@@ -19,44 +19,32 @@ fn available_catalog_fills_a_nine_by_five_grid_and_scrolls_to_the_end() {
     assert_eq!(inventory.scroll_row(), 0);
     assert_eq!(inventory.scrollbar_thumb_offset(), 0);
 
-    for _ in 0..4 {
+    for _ in 0..(CREATIVE_CATALOG.len() / CREATIVE_GRID_COLUMNS) {
         inventory.move_cursor(0, 1);
     }
-    assert_eq!(
-        inventory.selection(),
-        CreativeInventorySelection::Catalog(36)
-    );
-    inventory.move_cursor(0, 1);
-
-    assert_eq!(
-        inventory.selection(),
-        CreativeInventorySelection::Catalog(45)
-    );
-    assert_eq!(inventory.scroll_row(), 1);
-    assert_eq!(inventory.visible_catalog_item(0), Some(CREATIVE_CATALOG[9]));
-    assert_eq!(
-        inventory.visible_catalog_item(44),
-        Some(CREATIVE_CATALOG[53])
-    );
-
-    inventory.move_cursor(0, 1);
-    for _ in 0..6 {
+    for _ in 0..(CREATIVE_CATALOG.len() % CREATIVE_GRID_COLUMNS) {
         inventory.move_cursor(1, 0);
     }
+    let last_catalog_index = CREATIVE_CATALOG.len() - 1;
     assert_eq!(
         inventory.selection(),
-        CreativeInventorySelection::Catalog(60)
+        CreativeInventorySelection::Catalog(last_catalog_index as u8)
     );
-    assert_eq!(inventory.scroll_row(), 2);
+    assert_eq!(inventory.scroll_row(), 4);
     assert_eq!(
-        inventory.visible_catalog_item(42),
-        Some(CREATIVE_CATALOG[60])
+        inventory.visible_catalog_item(0),
+        Some(CREATIVE_CATALOG[36])
     );
+    assert_eq!(inventory.visible_catalog_item(44), None);
     assert_eq!(
         inventory.scrollbar_thumb_offset(),
         CREATIVE_SCROLLBAR_TRAVEL
     );
     inventory.move_cursor(0, 1);
+    assert_eq!(inventory.selection(), CreativeInventorySelection::Hotbar(0));
+    for _ in 0..6 {
+        inventory.move_cursor(1, 0);
+    }
     assert_eq!(inventory.selection(), CreativeInventorySelection::Hotbar(6));
 }
 
@@ -275,9 +263,11 @@ fn closing_from_a_hotbar_slot_activates_that_slot_for_gameplay() {
     let mut inventory = CreativeInventory::default();
     let mut hotbar = CreativeHotbar::empty();
 
-    inventory.move_cursor(0, 1);
-    for _ in 0..4 {
+    for _ in 0..(CREATIVE_CATALOG.len() / CREATIVE_GRID_COLUMNS) {
         inventory.move_cursor(0, 1);
+    }
+    for _ in 0..(CREATIVE_CATALOG.len() % CREATIVE_GRID_COLUMNS) {
+        inventory.move_cursor(1, 0);
     }
     inventory.move_cursor(0, 1);
     for _ in 0..8 {

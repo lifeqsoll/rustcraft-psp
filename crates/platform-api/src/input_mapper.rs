@@ -499,8 +499,10 @@ impl ControllerMapper {
                     self.forward_gesture
                         .update(now_micros, forward, self.settings)
                 };
-                let yaw_direction = i16::from(held.contains(Buttons::LEFT))
-                    - i16::from(held.contains(Buttons::RIGHT));
+                // The PSP owner expects the camera to turn left while the
+                // D-pad points left, matching Minecraft's look controls.
+                let yaw_direction = i16::from(held.contains(Buttons::RIGHT))
+                    - i16::from(held.contains(Buttons::LEFT));
                 let pitch_direction = if self.settings.invert_vertical_look {
                     i16::from(held.contains(Buttons::UP)) - i16::from(held.contains(Buttons::DOWN))
                 } else {

@@ -19,7 +19,7 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 |---|---|
 | Analog nub | Move forward/back and strafe; it is reserved for movement during gameplay |
 | D-pad Up / Down | Look up / down; holding changes pitch continuously |
-| D-pad Left / Right | Turn camera left / right; diagonal directions are normalized |
+| D-pad Left / Right | Turn the camera left / right respectively; diagonal directions are normalized |
 | L trigger / R trigger | Select previous / next hotbar slot, wrapping across nine populated stacks; each press changes one slot |
 | Cross (×) | Place the selected block on the targeted face (gameplay right-click); Creative placement does not consume the 64-item stack |
 | Circle (○) | Attack the selected block (gameplay left-click; one action per press in this test build) |
@@ -28,7 +28,7 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Double forward on the analog nub | Emit a sprint request after returning below the release threshold and pushing forward again within the provisional 350 ms window; sprint acceleration/cancellation are not implemented, so the request is logged only |
 | L + R | Open or close the basic Creative block picker |
 | Inventory: D-pad / analog nub | Move through the nine-column, five-row block catalog; move up from the top row to the category tabs, left/right to change tabs, and down to return. The selection scrolls the catalog and its thumb. |
-| Inventory: Cross (×) | Pick up or deposit one item; incompatible hotbar stacks are left unchanged |
+| Inventory: Cross (×) | Pick up one catalog item, then deposit it one at a time into the selected hotbar slot |
 | Inventory: L trigger | Pick up/deposit a full stack; compatible stacks merge, valid full-stack swaps are allowed, and any remainder stays carried |
 | Inventory: R trigger | Pick up half a stack or deposit one item |
 | Inventory: Square + Cross | Quick-transfer a catalog stack or hotbar stack |
@@ -38,6 +38,13 @@ The build is a user-mode `MEMSIZE=1` EBOOT. Homebrew launch requires a PSP-3000 
 | Start | Open the pause overlay; Start or Circle resumes |
 | Hold Start for about one second | Exit to XMB; HOME also uses the PSP system exit flow |
 | HOME | Use the PSP system exit flow |
+
+To put a catalog block into the hotbar, open the picker with **L + R**, move
+the cursor with the D-pad or analog nub, press **Cross** to pick up one item,
+move down from the catalog's last row into the hotbar, choose a slot, then
+press **Cross** again to place it. **Square + Cross** performs a quick transfer
+without carrying the item manually. The picker now displays these controls
+while it is open.
 
 The default camera rates are 180°/s horizontally and 120°/s vertically at the
 20 TPS simulation rate. The camera orientation is rebuilt from the absolute
