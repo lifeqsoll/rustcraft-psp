@@ -352,9 +352,29 @@ enum StreamFailure {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct MeshUploadMeasurement {
+    elapsed_us: u64,
+    mesh_count: usize,
+    vertex_count: usize,
+}
+
+impl Default for MeshUploadMeasurement {
+    fn default() -> Self {
+        Self {
+            elapsed_us: 0,
+            mesh_count: 0,
+            vertex_count: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum StreamEvent {
     Loaded(ChunkPos),
-    Committed(ChunkPos),
+    Committed {
+        center: ChunkPos,
+        upload: MeshUploadMeasurement,
+    },
     Failed(ChunkPos, StreamFailure),
 }
 
@@ -1238,6 +1258,7 @@ impl InteractiveWorld {
             .first()
             .copied()
             .unwrap_or(old_center);
+        let mut upload_measurement = MeshUploadMeasurement::default();
         let replacement = {
             let transition = &mut self.streaming_transition;
             let chunks = &mut self.chunks;
@@ -1247,18 +1268,16 @@ impl InteractiveWorld {
             let window = self.window;
             transition.execute_mesh_commit(center, blocked_position, current_tick, |stage| {
                 match stage {
-                    MeshReplacementStage::Replace => {
-                        clear_world_meshes(meshes, renderer)?;
-                        upload_window_meshes_from_store(
-                            chunks,
-                            chunk_handles,
-                            window,
-                            meshes,
-                            renderer,
-                            texture,
-                            center,
-                        )
-                    }
+                    MeshReplacementStage::Replace => upload_window_meshes_timed(
+                        chunks,
+                        chunk_handles,
+                        window,
+                        meshes,
+                        renderer,
+                        texture,
+                        center,
+                        &mut upload_measurement,
+                    ),
                     MeshReplacementStage::Commit => chunks
                         .evict_clean_many(&evictions[..evict_count])
                         .map_err(chunk_error),
@@ -1334,7 +1353,10 @@ impl InteractiveWorld {
         }
         Ok(StreamProgress {
             transitioning: false,
-            event: Some(StreamEvent::Committed(center)),
+            event: Some(StreamEvent::Committed {
+                center,
+                upload: upload_measurement,
+            }),
         })
     }
 
@@ -1441,6 +1463,39 @@ fn upload_window_meshes_from_store(
         }
     }
     Ok(())
+}
+
+fn upload_window_meshes_timed(
+    chunks: &ChunkStore,
+    chunk_handles: &[ChunkHandle],
+    window: ChunkWindow,
+    meshes: &mut Vec<WorldMesh>,
+    renderer: &mut HardwareRenderer,
+    texture: rustcraft_platform_api::TextureHandle,
+    center: ChunkPos,
+    measurement: &mut MeshUploadMeasurement,
+) -> PlatformResult<()> {
+    let mut clock = PspClock;
+    let started = clock.now_micros()?;
+    let result = (|| {
+        clear_world_meshes(meshes, renderer)?;
+        upload_window_meshes_from_store(
+            chunks,
+            chunk_handles,
+            window,
+            meshes,
+            renderer,
+            texture,
+            center,
+        )
+    })();
+    let elapsed_us = clock.now_micros()?.saturating_sub(started);
+    *measurement = MeshUploadMeasurement {
+        elapsed_us,
+        mesh_count: meshes.len(),
+        vertex_count: meshes.iter().map(|mesh| mesh.vertices).sum(),
+    };
+    result
 }
 
 fn read_region_file(
@@ -2965,7 +3020,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                         );
                     }
                 }
-                StreamEvent::Committed(center) => {
+                StreamEvent::Committed { center, upload } => {
                     // The streaming transition installs meshes built from the
                     // latest store contents, so queued edits are already represented.
                     dirty_mesh_sections.clear();
@@ -2973,8 +3028,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     log.line(
                         storage,
                         format_args!(
-                            "stream,committed=true,center_x={},center_z={}",
-                            center.x, center.z
+                            "stream,committed=true,center_x={},center_z={},mesh_replace_us={},mesh_count={},mesh_vertices={}",
+                            center.x,
+                            center.z,
+                            upload.elapsed_us,
+                            upload.mesh_count,
+                            upload.vertex_count
                         ),
                     );
                 }
