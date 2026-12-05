@@ -93,6 +93,7 @@ pub enum TextureTile {
     WorkbenchTop = 86,
     WorkbenchFront = 87,
     WorkbenchSide = 88,
+    Sponge = 89,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -162,7 +163,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 89] = [
+    pub const ALL: [Self; 90] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -252,6 +253,7 @@ impl TextureTile {
         Self::WorkbenchTop,
         Self::WorkbenchFront,
         Self::WorkbenchSide,
+        Self::Sponge,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -463,6 +465,7 @@ impl TextureTile {
                 | BlockTextureFace::West
                 | BlockTextureFace::East => Self::BookshelfSide,
             }),
+            19 => Some(Self::Sponge),
             48 => Some(Self::MossyCobblestone),
             49 => Some(Self::Obsidian),
             58 => Some(match face {
@@ -594,6 +597,7 @@ impl TextureTile {
             Self::WorkbenchTop => "workbench_top",
             Self::WorkbenchFront => "workbench_front",
             Self::WorkbenchSide => "workbench_side",
+            Self::Sponge => "sponge",
         }
     }
 

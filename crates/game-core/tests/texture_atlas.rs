@@ -206,6 +206,27 @@ fn crafting_table_faces_match_original_152_sprite_selection() {
 }
 
 #[test]
+fn sponge_faces_select_the_original_sponge_sprite_for_all_metadata() {
+    for metadata in 0_u16..=15 {
+        let state = BlockState::from_raw(19 | (metadata << 12));
+        for face in [
+            BlockTextureFace::Bottom,
+            BlockTextureFace::Top,
+            BlockTextureFace::North,
+            BlockTextureFace::South,
+            BlockTextureFace::West,
+            BlockTextureFace::East,
+        ] {
+            assert_eq!(
+                TextureTile::for_block_state_face(state, face).map(TextureTile::name),
+                Some("sponge"),
+                "metadata {metadata}, face {face:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn grass_and_sandstone_faces_select_their_face_specific_tiles() {
     let (chunks, handle) = ready_chunk_with(BlockState::from_raw(2));
     let grass = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();

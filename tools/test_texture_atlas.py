@@ -38,8 +38,8 @@ def rgba_png(pixel, width=16, height=16):
 class TextureAtlasTests(unittest.TestCase):
     def test_manifest_has_fixed_contiguous_tile_indices(self):
         tiles = texture_atlas.load_manifest()
-        self.assertEqual([tile.index for tile in tiles], list(range(89)))
-        self.assertEqual(len({tile.name for tile in tiles}), 89)
+        self.assertEqual([tile.index for tile in tiles], list(range(90)))
+        self.assertEqual(len({tile.name for tile in tiles}), 90)
 
     def test_cobblestone_resources_match_the_original_block_registry_names(self):
         tiles = texture_atlas.load_manifest()
@@ -74,6 +74,13 @@ class TextureAtlasTests(unittest.TestCase):
                 tiles[index],
                 texture_atlas.Tile(index, name, "copy", (path,)),
             )
+
+    def test_sponge_resource_matches_the_original_block_sprite(self):
+        tiles = texture_atlas.load_manifest()
+        self.assertEqual(
+            tiles[89],
+            texture_atlas.Tile(89, "sponge", "copy", ("textures/blocks/sponge.png",)),
+        )
 
     def test_missing_original_texture_is_an_error(self):
         tile = texture_atlas.Tile(0, "missing", "copy", ("textures/blocks/missing.png",))
