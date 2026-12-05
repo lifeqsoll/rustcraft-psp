@@ -53,7 +53,9 @@ impl LedgerSummary {
 ///
 /// This bootstrap validator checks ledger integrity. It does not prove that
 /// implementation or release evidence is true; release validation is a later
-/// project task with a broader evidence contract.
+/// project task with a broader evidence contract. An `IN_PROGRESS` task may
+/// record explicitly scoped `partial_work` with already-passed prerequisites;
+/// that never waives the parent task's complete dependency gate for `PASS`.
 pub fn validate_ledger(value: &serde_json::Value) -> Result<LedgerSummary, Vec<String>> {
     let mut errors = Vec::new();
     let Some(root) = value.as_object() else {
@@ -90,6 +92,7 @@ pub fn validate_ledger(value: &serde_json::Value) -> Result<LedgerSummary, Vec<S
     let mut acceptance_ids = BTreeSet::new();
     let mut graph = BTreeMap::<String, Vec<String>>::new();
     let mut task_states = BTreeMap::<String, String>::new();
+    let mut task_values = BTreeMap::<String, serde_json::Value>::new();
     let mut edge_count = 0;
 
     for (index, task) in tasks.iter().enumerate() {
@@ -109,6 +112,7 @@ pub fn validate_ledger(value: &serde_json::Value) -> Result<LedgerSummary, Vec<S
         if !ids.insert(id.clone()) {
             errors.push(format!("duplicate task id {id}"));
         }
+        task_values.insert(id.clone(), task.clone());
 
         let state = match object.get("state").and_then(serde_json::Value::as_str) {
             Some(state) if VALID_STATES.contains(&state) => {
@@ -227,24 +231,49 @@ pub fn validate_ledger(value: &serde_json::Value) -> Result<LedgerSummary, Vec<S
         errors.push("task dependency cycle detected".to_owned());
     }
 
+    let mut partial_work_valid = BTreeMap::<String, bool>::new();
     for (id, dependencies) in &graph {
-        if task_states.get(id).is_some_and(|state| {
+        let Some(task) = task_values.get(id) else {
+            continue;
+        };
+        if task.get("partial_work").is_some() {
+            let valid = validate_partial_work(id, task, dependencies, &task_states, &mut errors);
+            partial_work_valid.insert(id.clone(), valid);
+        }
+    }
+
+    for (id, dependencies) in &graph {
+        let Some(state) = task_states.get(id).filter(|state| {
             matches!(
                 state.as_str(),
                 "READY" | "IN_PROGRESS" | "IMPLEMENTED_UNVERIFIED" | "PASS"
             )
-        }) {
-            for dependency in dependencies {
-                if task_states
-                    .get(dependency)
-                    .is_none_or(|state| state != "PASS")
-                {
-                    errors.push(format!(
-                        "{} task {id} has dependency {dependency} that is not PASS",
-                        task_states.get(id).map_or("active", String::as_str)
-                    ));
-                }
-            }
+        }) else {
+            continue;
+        };
+        let unfinished: Vec<&String> = dependencies
+            .iter()
+            .filter(|dependency| {
+                task_states
+                    .get(*dependency)
+                    .is_none_or(|dependency_state| dependency_state != "PASS")
+            })
+            .collect();
+        if unfinished.is_empty() {
+            continue;
+        }
+
+        // A partial child slice can proceed with its own satisfied prerequisites
+        // while the parent task remains IN_PROGRESS. The full parent dependency
+        // gate still applies to READY, IMPLEMENTED_UNVERIFIED, and PASS states.
+        if state == "IN_PROGRESS" && partial_work_valid.get(id).copied() == Some(true) {
+            continue;
+        }
+        for dependency in unfinished {
+            errors.push(format!(
+                "{} task {id} has dependency {dependency} that is not PASS",
+                state
+            ));
         }
     }
 
@@ -258,6 +287,131 @@ pub fn validate_ledger(value: &serde_json::Value) -> Result<LedgerSummary, Vec<S
         errors.sort();
         Err(errors)
     }
+}
+
+fn validate_partial_work(
+    task_id: &str,
+    task: &serde_json::Value,
+    task_dependencies: &[String],
+    task_states: &BTreeMap<String, String>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let Some(slices) = task
+        .get("partial_work")
+        .and_then(serde_json::Value::as_array)
+    else {
+        errors.push(format!("task {task_id} partial_work must be an array"));
+        return false;
+    };
+    if slices.is_empty() {
+        errors.push(format!("task {task_id} partial_work must not be empty"));
+        return false;
+    }
+
+    let declared_dependencies: BTreeSet<&str> =
+        task_dependencies.iter().map(String::as_str).collect();
+    let mut slice_ids = BTreeSet::new();
+    let mut all_valid = true;
+    for (index, slice) in slices.iter().enumerate() {
+        let label = format!("task {task_id} partial_work[{index}]");
+        let mut valid = true;
+        let Some(object) = slice.as_object() else {
+            errors.push(format!("{label} must be an object"));
+            all_valid = false;
+            continue;
+        };
+
+        match object.get("id").and_then(serde_json::Value::as_str) {
+            Some(id) if !id.trim().is_empty() => {
+                if !slice_ids.insert(id.trim().to_owned()) {
+                    errors.push(format!("{label} repeats partial-work id {}", id.trim()));
+                    valid = false;
+                }
+            }
+            _ => {
+                errors.push(format!("{label} has no nonempty id"));
+                valid = false;
+            }
+        }
+        match object.get("scope").and_then(serde_json::Value::as_str) {
+            Some(scope) if !scope.trim().is_empty() => {}
+            _ => {
+                errors.push(format!("{label} has no nonempty scope"));
+                valid = false;
+            }
+        }
+        match object.get("state").and_then(serde_json::Value::as_str) {
+            Some("PASS" | "IMPLEMENTED_UNVERIFIED") => {}
+            Some(state) => {
+                errors.push(format!("{label} has invalid state {state}"));
+                valid = false;
+            }
+            None => {
+                errors.push(format!("{label} has no string state"));
+                valid = false;
+            }
+        }
+        for field in ["acceptance", "evidence"] {
+            match object.get(field).and_then(serde_json::Value::as_array) {
+                Some(items)
+                    if !items.is_empty()
+                        && items.iter().all(|item| {
+                            item.as_str().is_some_and(|text| !text.trim().is_empty())
+                        }) => {}
+                _ => {
+                    errors.push(format!("{label} must have nonempty valid {field}"));
+                    valid = false;
+                }
+            }
+        }
+        if object
+            .get("source_fingerprint")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|fingerprint| fingerprint.trim().is_empty())
+        {
+            errors.push(format!("{label} has no source_fingerprint"));
+            valid = false;
+        }
+
+        let Some(required) = object.get("requires").and_then(serde_json::Value::as_array) else {
+            errors.push(format!("{label} requires must be a nonempty array"));
+            all_valid = false;
+            continue;
+        };
+        if required.is_empty() {
+            errors.push(format!("{label} requires must be a nonempty array"));
+            valid = false;
+        }
+        let mut seen = BTreeSet::new();
+        for dependency in required {
+            let Some(dependency) = dependency.as_str().filter(|value| !value.trim().is_empty())
+            else {
+                errors.push(format!("{label} has an invalid prerequisite"));
+                valid = false;
+                continue;
+            };
+            let dependency = dependency.trim();
+            if !seen.insert(dependency.to_owned()) {
+                errors.push(format!("{label} repeats prerequisite {dependency}"));
+                valid = false;
+            }
+            if !declared_dependencies.contains(dependency) {
+                errors.push(format!(
+                    "{label} requires {dependency} which is not a declared task prerequisite"
+                ));
+                valid = false;
+            }
+            if task_states
+                .get(dependency)
+                .is_none_or(|state| state != "PASS")
+            {
+                errors.push(format!("{label} requires {dependency} which is not PASS"));
+                valid = false;
+            }
+        }
+        all_valid &= valid;
+    }
+    all_valid
 }
 
 /// Checks the bootstrap documents, the local ledger, and Git's private-file boundary.
@@ -488,6 +642,112 @@ mod tests {
         for state in states {
             assert_eq!(summary.count_by_state(state), 1, "{state}");
         }
+    }
+
+    fn partial_child_slice(requires: &[&str]) -> Value {
+        json!({
+            "id": "C02-cache-contract",
+            "scope": "Host-side signed-region cache key and byte replacement only",
+            "state": "IMPLEMENTED_UNVERIFIED",
+            "requires": requires,
+            "acceptance": ["host region-cache fixtures pass"],
+            "evidence": ["runs/cache-key.json", "runs/cache-replacement.json"],
+            "source_fingerprint": "verified-source-commit"
+        })
+    }
+
+    fn partial_dependency_ledger(parent_state: &str, partial_requires: &[&str]) -> Value {
+        let mut prerequisite = task("C01", &[], "PASS", &["c01-run"]);
+        prerequisite["source_fingerprint"] = json!("c01-commit");
+        let unfinished = task("B03", &[], "IN_PROGRESS", &[]);
+        let mut parent = task("C02", &["C01", "B03"], parent_state, &["c02-run"]);
+        parent["partial_work"] = json!([partial_child_slice(partial_requires)]);
+        if parent_state == "PASS" {
+            parent["source_fingerprint"] = json!("c02-commit");
+        }
+        ledger(vec![prerequisite, unfinished, parent])
+    }
+
+    #[test]
+    fn accepts_in_progress_parent_with_explicit_ready_partial_work() {
+        let summary = validate_ledger(&partial_dependency_ledger("IN_PROGRESS", &["C01"]))
+            .expect("eligible partial work should not claim the full parent task");
+        assert_eq!(summary.count_by_state("IN_PROGRESS"), 2);
+        assert_eq!(summary.count_by_state("PASS"), 1);
+    }
+
+    #[test]
+    fn rejects_in_progress_parent_with_unfinished_dependency_without_partial_work() {
+        let mut prerequisite = task("C01", &[], "PASS", &["c01-run"]);
+        prerequisite["source_fingerprint"] = json!("c01-commit");
+        let unfinished = task("B03", &[], "IN_PROGRESS", &[]);
+        let parent = task("C02", &["C01", "B03"], "IN_PROGRESS", &[]);
+        let errors = validate_ledger(&ledger(vec![prerequisite, unfinished, parent]))
+            .expect_err("ordinary in-progress tasks must still honor full dependencies");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error
+                    .contains("IN_PROGRESS task C02 has dependency B03 that is not PASS")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_in_progress_parent_with_partial_work_using_unpassed_dependency() {
+        let result = validate_ledger(&partial_dependency_ledger("IN_PROGRESS", &["B03"]));
+        let errors = result.expect_err("partial work must wait for its own prerequisites");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("partial_work[0] requires B03 which is not PASS")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error
+                    .contains("IN_PROGRESS task C02 has dependency B03 that is not PASS")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_partial_work_without_its_own_evidence() {
+        let mut prerequisite = task("C01", &[], "PASS", &["c01-run"]);
+        prerequisite["source_fingerprint"] = json!("c01-commit");
+        let unfinished = task("B03", &[], "IN_PROGRESS", &[]);
+        let mut parent = task("C02", &["C01", "B03"], "IN_PROGRESS", &[]);
+        let mut slice = partial_child_slice(&["C01"]);
+        slice["evidence"] = json!([]);
+        parent["partial_work"] = json!([slice]);
+        let errors = validate_ledger(&ledger(vec![prerequisite, unfinished, parent]))
+            .expect_err("an unrecorded partial slice must not bypass dependencies");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("partial_work[0] must have nonempty valid evidence")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error
+                    .contains("IN_PROGRESS task C02 has dependency B03 that is not PASS")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn partial_work_never_allows_parent_pass_with_unfinished_dependency() {
+        let errors = validate_ledger(&partial_dependency_ledger("PASS", &["C01"]))
+            .expect_err("a passing parent must satisfy every declared dependency");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("PASS task C02 has dependency B03 that is not PASS")),
+            "{errors:?}"
+        );
     }
 
     #[test]
