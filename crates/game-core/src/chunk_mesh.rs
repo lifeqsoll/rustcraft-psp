@@ -1181,12 +1181,23 @@ fn append_local_aabb_mesh(
         let v_scale = max[v_axis] - min[v_axis];
         for corner_index in [0, 1, 2, 0, 2, 3] {
             let point = points[corner_index];
-            vertices.push(MeshVertex {
-                position: [base[0] + point[0], base[1] + point[1], base[2] + point[2]],
-                uv: [
+            let uv = if texture == TextureTile::Snow {
+                match face {
+                    BlockFace::West => [point[2], 1.0 - point[1]],
+                    BlockFace::East => [1.0 - point[2], point[1]],
+                    BlockFace::Down | BlockFace::Up => [point[0], point[2]],
+                    BlockFace::North => [1.0 - point[0], 1.0 - point[1]],
+                    BlockFace::South => [point[0], 1.0 - point[1]],
+                }
+            } else {
+                [
                     (point[u_axis] - min[u_axis]) / u_scale,
                     1.0 - (point[v_axis] - min[v_axis]) / v_scale,
-                ],
+                ]
+            };
+            vertices.push(MeshVertex {
+                position: [base[0] + point[0], base[1] + point[1], base[2] + point[2]],
+                uv,
                 texture,
                 color: 0xffff_ffff,
             });

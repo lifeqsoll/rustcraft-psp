@@ -876,6 +876,88 @@ fn snow_mesh_skips_side_faces_against_modeled_normal_cubes_only() {
 }
 
 #[test]
+fn snow_layer_uvs_match_legacy_block_renderer_faces_and_height_crop() {
+    let triangle_order = [0, 1, 2, 0, 2, 3];
+
+    for metadata in [0_u16, 3, 7] {
+        let height = f32::from(metadata + 1) / 8.0;
+        let state = BlockState::from_raw(78 | (metadata << 12));
+        let mut chunks = store(1, 1, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks.set_block(BlockPos::new(1, 1, 1), state).unwrap();
+        make_ready(&mut chunks, handle);
+
+        let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+        assert_eq!(mesh.vertices().len(), 36, "metadata {metadata}");
+        let expected_corners = [
+            // BlockFace::ALL: West, East, Down, Up, North, South.
+            [
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [1.0, 1.0 - height],
+                [0.0, 1.0 - height],
+            ],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, height], [0.0, height]],
+            [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            [
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [1.0, 1.0 - height],
+                [0.0, 1.0 - height],
+            ],
+            [
+                [0.0, 1.0],
+                [1.0, 1.0],
+                [1.0, 1.0 - height],
+                [0.0, 1.0 - height],
+            ],
+        ];
+
+        for (face_index, corners) in expected_corners.into_iter().enumerate() {
+            let actual: Vec<_> = mesh.vertices()[face_index * 6..face_index * 6 + 6]
+                .iter()
+                .map(|vertex| vertex.uv)
+                .collect();
+            let expected: Vec<_> = triangle_order
+                .iter()
+                .map(|corner| corners[*corner])
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "metadata {metadata}, face index {face_index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn snow_layer_keeps_shared_faces_against_snow_and_stairs() {
+    let snow = BlockState::from_raw(78 | (3 << 12));
+    for (neighbor, expected_snow_vertices) in [
+        (BlockState::from_raw(78 | (6 << 12)), 72_usize),
+        (BlockState::from_raw(53), 36),
+    ] {
+        let mesh = build_block_scene(&[
+            (BlockPos::new(1, 1, 1), snow.raw()),
+            (BlockPos::new(2, 1, 1), neighbor.raw()),
+        ]);
+        let snow_vertices = mesh
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.texture == TextureTile::Snow)
+            .count();
+
+        assert_eq!(
+            snow_vertices,
+            expected_snow_vertices,
+            "neighbor state {:#06x}",
+            neighbor.raw()
+        );
+    }
+}
+
+#[test]
 fn full_height_snow_culls_its_top_face_against_a_normal_cube_but_short_layers_do_not() {
     for (metadata, expected_snow_vertices) in [(0_u16, 36_usize), (7, 30)] {
         let mesh = build_block_scene(&[
