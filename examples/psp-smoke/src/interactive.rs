@@ -77,9 +77,10 @@ const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
 const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
 const LIGHT_REBUILD_WORK_PER_FRAME: usize = 16_384;
-// A block edit may invalidate the edited section and its neighbors. Spread
-// those uploads over frames so one button press cannot stall the game loop.
+// Nearby sections can have expensive layers. Only let the edited section
+// consume extra work, and cap that extra frame time to keep input responsive.
 const EDIT_MESH_Y_LAYERS_PER_FRAME: u8 = 1;
+const EDIT_MESH_PRIORITY_BUDGET_MICROS: u64 = 4_000;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 3;
@@ -344,6 +345,7 @@ struct DirtyMeshSection {
 struct DirtyMeshQueue {
     sections: [Option<DirtyMeshSection>; RESIDENT_CHUNKS * 16],
     len: usize,
+    priority_section: Option<DirtyMeshSection>,
 }
 
 struct PendingMeshBuild {
@@ -365,6 +367,7 @@ impl DirtyMeshQueue {
         Self {
             sections: [None; RESIDENT_CHUNKS * 16],
             len: 0,
+            priority_section: None,
         }
     }
 
@@ -381,15 +384,27 @@ impl DirtyMeshQueue {
     }
 
     fn prioritize(&mut self, section: DirtyMeshSection) {
+        self.priority_section = Some(section);
         crate::mesh_edit_queue::move_to_front(
             &mut self.sections[..self.len],
             Some(section),
         );
     }
 
+    fn is_priority(&self, section: DirtyMeshSection) -> bool {
+        self.priority_section == Some(section)
+    }
+
+    fn clear_priority(&mut self, section: DirtyMeshSection) {
+        if self.is_priority(section) {
+            self.priority_section = None;
+        }
+    }
+
     fn clear(&mut self) {
         self.sections[..self.len].fill(None);
         self.len = 0;
+        self.priority_section = None;
     }
 
     fn pop_front(&mut self) -> Option<DirtyMeshSection> {
@@ -1282,6 +1297,7 @@ impl InteractiveWorld {
         renderer: &mut HardwareRenderer,
         texture: rustcraft_platform_api::TextureHandle,
         dirty: &mut DirtyMeshQueue,
+        clock: &mut impl Clock,
     ) -> PlatformResult<Option<MeshRefreshProgress>> {
         let center = self.streaming_transition.committed_center();
         if self.pending_mesh_build.is_none() {
@@ -1301,11 +1317,13 @@ impl InteractiveWorld {
             .section;
         if !self.chunk_handles.contains(&section.chunk) {
             self.pending_mesh_build = None;
+            dirty.clear_priority(section);
             return Ok(None);
         }
         let position = self.chunks.position(section.chunk).map_err(chunk_error)?;
         if !self.window.contains(center, position) {
             self.pending_mesh_build = None;
+            dirty.clear_priority(section);
             return Ok(None);
         }
 
@@ -1327,59 +1345,82 @@ impl InteractiveWorld {
                     .mesh = None;
             }
 
-            let start_y = self
+            let mut start_y = self
                 .pending_mesh_build
                 .as_ref()
                 .and_then(|pending| pending.mesh.as_ref())
                 .map(ChunkMesh::next_local_y)
                 .unwrap_or(0);
-            let end_y = start_y
-                .saturating_add(EDIT_MESH_Y_LAYERS_PER_FRAME)
-                .min(16);
-            let part = ChunkMesh::build_in_window_y_range(
-                &self.chunks,
-                section.chunk,
-                section.section_y,
-                CHUNK_MESH_VERTEX_BUDGET,
-                ChunkMeshYRange::new(start_y, end_y),
-                self.window,
-                center,
-            )
-            .map_err(mesh_error)?;
+            let priority_started = dirty
+                .is_priority(section)
+                .then(|| clock.now_micros())
+                .transpose()?;
+            let mut slices_completed = 0_u8;
+            let mut section_mesh = None;
+            loop {
+                let end_y = start_y
+                    .saturating_add(EDIT_MESH_Y_LAYERS_PER_FRAME)
+                    .min(16);
+                let part = ChunkMesh::build_in_window_y_range(
+                    &self.chunks,
+                    section.chunk,
+                    section.section_y,
+                    CHUNK_MESH_VERTEX_BUDGET,
+                    ChunkMeshYRange::new(start_y, end_y),
+                    self.window,
+                    center,
+                )
+                .map_err(mesh_error)?;
 
-            let pending = self
-                .pending_mesh_build
-                .as_mut()
-                .ok_or_else(|| invalid_error(Operation::Render))?;
-            if let Some(mesh) = pending.mesh.as_mut() {
-                if let Err(error) = mesh.append_slice(part, CHUNK_MESH_VERTEX_BUDGET) {
-                    if error == ChunkMeshError::SourceChanged {
-                        pending.mesh = None;
-                        return Ok(Some(MeshRefreshProgress {
-                            section_y: section.section_y,
-                            layer_end: 0,
-                            complete: false,
-                            restarted: true,
-                            pending_sections: dirty.len().saturating_add(1),
-                        }));
+                let pending = self
+                    .pending_mesh_build
+                    .as_mut()
+                    .ok_or_else(|| invalid_error(Operation::Render))?;
+                if let Some(mesh) = pending.mesh.as_mut() {
+                    if let Err(error) = mesh.append_slice(part, CHUNK_MESH_VERTEX_BUDGET) {
+                        if error == ChunkMeshError::SourceChanged {
+                            pending.mesh = None;
+                            return Ok(Some(MeshRefreshProgress {
+                                section_y: section.section_y,
+                                layer_end: 0,
+                                complete: false,
+                                restarted: true,
+                                pending_sections: dirty.len().saturating_add(1),
+                            }));
+                        }
+                        return Err(mesh_error(error));
                     }
-                    return Err(mesh_error(error));
+                } else {
+                    pending.mesh = Some(part);
                 }
-            } else {
-                pending.mesh = Some(part);
+                let mesh = pending
+                    .mesh
+                    .as_ref()
+                    .ok_or_else(|| invalid_error(Operation::Render))?;
+                start_y = mesh.next_local_y();
+                slices_completed = slices_completed.saturating_add(1);
+                if mesh.is_complete() {
+                    section_mesh = pending.mesh.take();
+                    break;
+                }
+
+                let may_batch = if let Some(started) = priority_started {
+                    let elapsed = clock.now_micros()?.saturating_sub(started);
+                    crate::mesh_edit_queue::continue_priority_mesh_batch(
+                        true,
+                        elapsed,
+                        slices_completed,
+                        16,
+                        EDIT_MESH_PRIORITY_BUDGET_MICROS,
+                    )
+                } else {
+                    false
+                };
+                if !may_batch {
+                    break;
+                }
             }
-            let mesh = pending
-                .mesh
-                .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Render))?;
-            let complete = mesh.is_complete();
-            let layer_end = mesh.next_local_y();
-            let section_mesh = if complete {
-                pending.mesh.take()
-            } else {
-                None
-            };
-            (section_mesh, layer_end, stale)
+            (section_mesh, start_y, stale)
         } else {
             (None, 16, false)
         };
@@ -1470,6 +1511,7 @@ impl InteractiveWorld {
         for replacement in replacements.into_iter().flatten() {
             self.meshes.push(replacement);
         }
+        dirty.clear_priority(section);
 
         Ok(Some(MeshRefreshProgress {
             section_y: section.section_y,
@@ -4591,6 +4633,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 &mut renderer,
                 texture,
                 &mut dirty_mesh_sections,
+                &mut clock,
             )?;
             if let Some(progress) = progress {
                 let elapsed_us = clock.now_micros()?.saturating_sub(rebuild_started);
