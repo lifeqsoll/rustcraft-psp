@@ -60,7 +60,7 @@ impl From<ChunkError> for ChunkMeshError {
     }
 }
 
-/// One bounded opaque section mesh and the source block revision it represents.
+/// One bounded section mesh across render passes and its source block revision.
 #[derive(Debug, PartialEq)]
 pub struct ChunkMesh {
     handle: ChunkHandle,
@@ -68,6 +68,7 @@ pub struct ChunkMesh {
     origin: BlockPos,
     vertices: Vec<MeshVertex>,
     cutout_vertices: Vec<MeshVertex>,
+    translucent_vertices: Vec<MeshVertex>,
     source_revision: u64,
     neighbor_tokens: [(ChunkPos, Option<ChunkMeshToken>); 8],
     visible_neighbors: [bool; 8],
@@ -171,6 +172,10 @@ impl ChunkMesh {
         cutout_vertices
             .try_reserve_exact(vertex_budget.min(24))
             .map_err(|_| ChunkMeshError::AllocationFailed)?;
+        let mut translucent_vertices = Vec::new();
+        translucent_vertices
+            .try_reserve_exact(vertex_budget.min(36))
+            .map_err(|_| ChunkMeshError::AllocationFailed)?;
 
         for local_y in 0..16 {
             for local_z in 0..16 {
@@ -184,9 +189,11 @@ impl ChunkMesh {
                         BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
                     };
                     if state.legacy_id().raw() == 50 {
+                        let pass_budget = vertex_budget
+                            .saturating_sub(vertices.len() + translucent_vertices.len());
                         append_torch(
                             &mut cutout_vertices,
-                            vertex_budget,
+                            pass_budget,
                             block,
                             origin,
                             state.metadata(),
@@ -194,9 +201,11 @@ impl ChunkMesh {
                         continue;
                     }
                     if let Some((texture, color)) = crossed_plant_material(state) {
+                        let pass_budget = vertex_budget
+                            .saturating_sub(vertices.len() + translucent_vertices.len());
                         append_crossed_plant(
                             &mut cutout_vertices,
-                            vertex_budget,
+                            pass_budget,
                             block,
                             origin,
                             texture,
@@ -209,6 +218,7 @@ impl ChunkMesh {
                     if shape.is_empty() {
                         continue;
                     }
+                    let is_translucent_glass = state.legacy_id().raw() == 20;
 
                     for face in BlockFace::ALL {
                         for plane in face.planes() {
@@ -218,6 +228,18 @@ impl ChunkMesh {
                                     .offset_checked(dx, dy, dz)
                                     .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
                                 match mesh_world.block(neighbor) {
+                                    BlockQuery::Loaded(neighbor_state)
+                                        if neighbor_state.legacy_id().raw() == 20 =>
+                                    {
+                                        if is_translucent_glass {
+                                            BlockShape::FULL
+                                        } else {
+                                            BlockShape::EMPTY
+                                        }
+                                    }
+                                    BlockQuery::Loaded(_) if is_translucent_glass => {
+                                        BlockShape::EMPTY
+                                    }
                                     BlockQuery::Loaded(neighbor_state) => {
                                         shape_for_mesh_world(&mesh_world, neighbor, neighbor_state)?
                                     }
@@ -251,18 +273,35 @@ impl ChunkMesh {
                                 }
                             }
 
-                            append_visible_rectangles(
-                                &mut vertices,
-                                vertex_budget,
-                                BlockMeshContext {
-                                    block,
-                                    state,
-                                    origin,
-                                },
-                                face,
-                                plane,
-                                visible,
-                            )?;
+                            let context = BlockMeshContext {
+                                block,
+                                state,
+                                origin,
+                            };
+                            if is_translucent_glass {
+                                let pass_budget = vertex_budget
+                                    .saturating_sub(vertices.len() + cutout_vertices.len());
+                                append_visible_rectangles(
+                                    &mut translucent_vertices,
+                                    pass_budget,
+                                    context,
+                                    face,
+                                    plane,
+                                    visible,
+                                )?;
+                            } else {
+                                let pass_budget = vertex_budget.saturating_sub(
+                                    cutout_vertices.len() + translucent_vertices.len(),
+                                );
+                                append_visible_rectangles(
+                                    &mut vertices,
+                                    pass_budget,
+                                    context,
+                                    face,
+                                    plane,
+                                    visible,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -275,6 +314,7 @@ impl ChunkMesh {
             origin,
             vertices,
             cutout_vertices,
+            translucent_vertices,
             source_revision: chunks.revision(handle)?,
             neighbor_tokens,
             visible_neighbors,
@@ -288,6 +328,11 @@ impl ChunkMesh {
     /// Returns crossed plant geometry for the alpha-tested cutout pass.
     pub fn cutout_vertices(&self) -> &[MeshVertex] {
         &self.cutout_vertices
+    }
+
+    /// Returns atlas-textured blocks drawn after opaque and alpha-tested geometry.
+    pub fn translucent_vertices(&self) -> &[MeshVertex] {
+        &self.translucent_vertices
     }
 
     pub const fn section_y(&self) -> u8 {

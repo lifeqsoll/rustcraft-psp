@@ -419,6 +419,9 @@ impl<
             sys::sceGuClearColor(clear_color);
             sys::sceGuClearDepth(0);
             sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
+            // GU render state persists between direct lists; begin every frame
+            // with writable depth so opaque and cutout passes remain authoritative.
+            sys::sceGuDepthMask(0);
             // Fade geometry toward the frame's sky color over the final 35%
             // of the camera range. From a centered player, the radius-two
             // window reaches about 57 blocks at its corners.
@@ -484,10 +487,12 @@ impl<
             if self.last_pass != Some(pass) {
                 match pass {
                     RenderPass::Opaque => {
+                        sys::sceGuDepthMask(0);
                         sys::sceGuDisable(GuState::Blend);
                         sys::sceGuDisable(GuState::AlphaTest);
                     }
                     RenderPass::Cutout => {
+                        sys::sceGuDepthMask(0);
                         sys::sceGuDisable(GuState::Blend);
                         // Java 1.5.2 uses GL_GREATER with an alpha reference of
                         // 0.1. The PSP GU takes an 8-bit reference; 25 keeps
@@ -496,6 +501,9 @@ impl<
                         sys::sceGuEnable(GuState::AlphaTest);
                     }
                     RenderPass::Translucent => {
+                        // Preserve opaque depth while allowing already-sorted
+                        // translucent geometry to blend over it.
+                        sys::sceGuDepthMask(1);
                         sys::sceGuDisable(GuState::AlphaTest);
                         sys::sceGuBlendFunc(
                             BlendOp::Add,

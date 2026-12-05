@@ -240,6 +240,48 @@ fn mesh_tile_faces(mesh: &ChunkMesh) -> BTreeSet<TileFace> {
     faces
 }
 
+fn build_glass_scene(blocks: &[(BlockPos, u16)]) -> ChunkMesh {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for &(position, raw_state) in blocks {
+        chunks
+            .set_block(position, BlockState::from_raw(raw_state))
+            .unwrap();
+    }
+    make_ready(&mut chunks, handle);
+    ChunkMesh::build(&chunks, handle, 0, 4096).unwrap()
+}
+
+#[test]
+fn glass_uses_translucent_pass_instead_of_opaque_geometry() {
+    let mesh = build_glass_scene(&[(BlockPos::new(1, 1, 1), 20)]);
+
+    assert!(mesh.vertices().is_empty());
+    assert!(mesh.cutout_vertices().is_empty());
+    assert_eq!(mesh.translucent_vertices().len(), 36);
+    assert!(
+        mesh.translucent_vertices()
+            .iter()
+            .all(|vertex| vertex.texture == rustcraft_core::texture_atlas::TextureTile::Glass)
+    );
+}
+
+#[test]
+fn adjacent_glass_blocks_cull_their_shared_translucent_face() {
+    let mesh = build_glass_scene(&[(BlockPos::new(1, 1, 1), 20), (BlockPos::new(2, 1, 1), 20)]);
+
+    assert!(mesh.vertices().is_empty());
+    assert_eq!(mesh.translucent_vertices().len(), 60);
+}
+
+#[test]
+fn opaque_face_adjacent_to_glass_remains_visible() {
+    let mesh = build_glass_scene(&[(BlockPos::new(1, 1, 1), 20), (BlockPos::new(2, 1, 1), 1)]);
+
+    assert_eq!(mesh.vertices().len(), 36);
+    assert_eq!(mesh.translucent_vertices().len(), 36);
+}
+
 fn reference_tile_faces(shapes: &HashMap<BlockPos, u8>) -> BTreeSet<TileFace> {
     let mut faces = BTreeSet::new();
     let directions = [

@@ -66,7 +66,7 @@ const CHUNK_WINDOW_SIDE: usize = CHUNK_WINDOW_RADIUS as usize * 2 + 1;
 const CHUNK_WINDOW_CHUNKS: usize = CHUNK_WINDOW_SIDE * CHUNK_WINDOW_SIDE;
 const STREAM_STEP_CHUNKS: usize = CHUNK_WINDOW_SIDE;
 const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
-const SAVED_WORLD_MESHES: usize = 160;
+const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 2;
 const RENDERER_VERTICES: usize = 8192;
@@ -266,6 +266,46 @@ struct WorldMesh {
     section_y: u8,
     vertices: usize,
     pass: RenderPass,
+    sort_center: [f64; 3],
+}
+
+fn section_mesh_center(position: ChunkPos, section_y: u8) -> PlatformResult<[f64; 3]> {
+    let origin = position
+        .block_origin()
+        .map_err(|_| invalid_error(Operation::Render))?;
+    Ok([
+        f64::from(origin.x) + 8.0,
+        f64::from(origin.y) + f64::from(section_y) * 16.0 + 8.0,
+        f64::from(origin.z) + 8.0,
+    ])
+}
+
+fn squared_distance(left: [f64; 3], right: [f64; 3]) -> f64 {
+    let dx = left[0] - right[0];
+    let dy = left[1] - right[1];
+    let dz = left[2] - right[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn draw_world_mesh(
+    chunks: &ChunkStore,
+    renderer: &mut HardwareRenderer,
+    mesh: &WorldMesh,
+    render_origin: BlockPos,
+) -> PlatformResult<()> {
+    let chunk_position = chunks
+        .position(mesh.chunk)
+        .map_err(|_| invalid_error(Operation::Render))?;
+    let chunk_origin = chunk_position
+        .block_origin()
+        .map_err(|_| invalid_error(Operation::Render))?;
+    let transform = Matrix4::translation(
+        (i64::from(chunk_origin.x) - i64::from(render_origin.x)) as f32,
+        (i64::from(chunk_origin.y + i32::from(mesh.section_y) * 16)
+            - i64::from(render_origin.y)) as f32,
+        (i64::from(chunk_origin.z) - i64::from(render_origin.z)) as f32,
+    )?;
+    renderer.draw_mesh(mesh.handle, &transform)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1022,18 +1062,21 @@ impl InteractiveWorld {
                 .map(|mesh| {
                     usize::from(!mesh.vertices().is_empty())
                         + usize::from(!mesh.cutout_vertices().is_empty())
+                        + usize::from(!mesh.translucent_vertices().is_empty())
                 })
                 .unwrap_or(0);
             if self.meshes.len() - old_count + new_count > SAVED_WORLD_MESHES {
                 return Err(allocation_error());
             }
 
-            let mut replacements: [Option<WorldMesh>; 2] = core::array::from_fn(|_| None);
+            let sort_center = section_mesh_center(position, section.section_y)?;
+            let mut replacements: [Option<WorldMesh>; 3] = core::array::from_fn(|_| None);
             let upload_result = (|| {
                 if let Some(mesh) = section_mesh.as_ref() {
                     for (index, source_vertices, pass) in [
                         (0, mesh.vertices(), RenderPass::Opaque),
                         (1, mesh.cutout_vertices(), RenderPass::Cutout),
+                        (2, mesh.translucent_vertices(), RenderPass::Translucent),
                     ] {
                         if source_vertices.is_empty() {
                             continue;
@@ -1058,6 +1101,7 @@ impl InteractiveWorld {
                             section_y: section.section_y,
                             vertices: vertex_count,
                             pass,
+                            sort_center,
                         });
                     }
                 }
@@ -1431,6 +1475,7 @@ fn upload_window_meshes_from_store(
             for (source_vertices, pass) in [
                 (mesh.vertices(), RenderPass::Opaque),
                 (mesh.cutout_vertices(), RenderPass::Cutout),
+                (mesh.translucent_vertices(), RenderPass::Translucent),
             ] {
                 if source_vertices.is_empty() {
                     continue;
@@ -1458,6 +1503,7 @@ fn upload_window_meshes_from_store(
                     section_y,
                     vertices: vertex_count,
                     pass,
+                    sort_center: section_mesh_center(position, section_y)?,
                 });
             }
         }
@@ -1969,6 +2015,7 @@ fn preflight_window_meshes(
             .map_err(mesh_error)?;
             mesh_count += usize::from(!mesh.vertices().is_empty());
             mesh_count += usize::from(!mesh.cutout_vertices().is_empty());
+            mesh_count += usize::from(!mesh.translucent_vertices().is_empty());
             if mesh_count > SAVED_WORLD_MESHES {
                 return Err(allocation_error());
             }
@@ -3547,23 +3594,30 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
         let hud_transform = hud_model(&player_view)?;
         renderer.begin_frame(&camera, rgba(119, 171, 221, 255))?;
-        for pass in [RenderPass::Opaque, RenderPass::Cutout] {
-            for mesh in world.meshes.iter().filter(|mesh| mesh.pass == pass) {
-                let chunk_position = world
-                    .chunks
-                    .position(mesh.chunk)
-                    .map_err(|_| invalid_error(Operation::Render))?;
-                let chunk_origin = chunk_position
-                    .block_origin()
-                    .map_err(|_| invalid_error(Operation::Render))?;
-                let transform = Matrix4::translation(
-                    (i64::from(chunk_origin.x) - i64::from(player_view.render_origin.x)) as f32,
-                    (i64::from(chunk_origin.y + i32::from(mesh.section_y) * 16)
-                        - i64::from(player_view.render_origin.y)) as f32,
-                    (i64::from(chunk_origin.z) - i64::from(player_view.render_origin.z)) as f32,
-                )?;
-                renderer.draw_mesh(mesh.handle, &transform)?;
+        let eye = [
+            f64::from(player_view.render_origin.x) + f64::from(player_view.eye[0]),
+            f64::from(player_view.render_origin.y) + f64::from(player_view.eye[1]),
+            f64::from(player_view.render_origin.z) + f64::from(player_view.eye[2]),
+        ];
+        // Sections are blended far-to-near by their center; ordering of
+        // translucent blocks inside each section remains a known limitation.
+        world.meshes.sort_unstable_by(|left, right| {
+            let pass_order = left.pass.cmp(&right.pass);
+            if pass_order != core::cmp::Ordering::Equal {
+                return pass_order;
             }
+            if left.pass != RenderPass::Translucent {
+                return core::cmp::Ordering::Equal;
+            }
+            squared_distance(right.sort_center, eye)
+                .total_cmp(&squared_distance(left.sort_center, eye))
+        });
+        for mesh in world
+            .meshes
+            .iter()
+            .filter(|mesh| mesh.pass != RenderPass::Translucent)
+        {
+            draw_world_mesh(&world.chunks, &mut renderer, mesh, player_view.render_origin)?;
         }
         if let Some(mesh) = dropped_item_mesh {
             renderer.draw_mesh(mesh, &Matrix4::identity())?;
@@ -3576,6 +3630,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 (i64::from(hit.block.z) - i64::from(origin.z)) as f32,
             )?;
             renderer.draw_mesh(selection_mesh, &transform)?;
+        }
+        for mesh in world
+            .meshes
+            .iter()
+            .filter(|mesh| mesh.pass == RenderPass::Translucent)
+        {
+            draw_world_mesh(&world.chunks, &mut renderer, mesh, player_view.render_origin)?;
         }
         if inventory_open {
             renderer.draw_mesh(inventory_dim_mesh, &hud_transform)?;
