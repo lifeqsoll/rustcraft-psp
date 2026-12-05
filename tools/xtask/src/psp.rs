@@ -13,12 +13,15 @@ pub fn create_param_sfo(title: &str, disc_id: &str) -> Result<Vec<u8>, String> {
     if title.trim().is_empty() || title.contains('\0') || title.len() > 255 {
         return Err("title must be non-empty, contain no NUL, and fit in 255 UTF-8 bytes".into());
     }
-    if disc_id.len() != 9
-        || !disc_id
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    let bytes = disc_id.as_bytes();
+    if bytes.len() != 9
+        || !bytes[..4].iter().all(u8::is_ascii_uppercase)
+        || !bytes[4..].iter().all(u8::is_ascii_digit)
     {
-        return Err("disc ID must be nine uppercase ASCII letters or digits".into());
+        return Err(
+            "disc ID must use the PSP format of four uppercase letters followed by five digits"
+                .into(),
+        );
     }
 
     let mut fields = vec![
@@ -336,6 +339,7 @@ mod tests {
     #[test]
     fn param_sfo_rejects_invalid_disc_ids_and_titles() {
         assert!(create_param_sfo("RustCraft PSP", "bad-id").is_err());
+        assert!(create_param_sfo("RustCraft PSP", "RCFTCR002").is_err());
         assert!(create_param_sfo("\0invalid", "RCPS00001").is_err());
         assert!(create_param_sfo("   ", "RCPS00001").is_err());
     }
