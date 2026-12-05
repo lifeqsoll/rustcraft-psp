@@ -632,6 +632,7 @@ fn shape_for_mesh_world(
         | 57
         | 58
         | 73
+        | 74
         | 79
         | 80
         | 82
@@ -2152,7 +2153,7 @@ fn texture_for_block_face(state: BlockState, face: BlockFace) -> Option<TextureT
         128 => Some(sandstone()),
         43 | 44 | 125 | 126 => slab_texture(state, face),
         56 => Some(TextureTile::DiamondOre),
-        73 => Some(TextureTile::RedstoneOre),
+        73 | 74 => Some(TextureTile::RedstoneOre),
         82 => Some(TextureTile::Clay),
         53 => Some(TextureTile::OakPlanks),
         67 => Some(TextureTile::Cobblestone),

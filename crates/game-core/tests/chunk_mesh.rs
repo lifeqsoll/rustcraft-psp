@@ -1509,6 +1509,23 @@ fn lapis_block_meshes_as_a_full_cube_with_the_legacy_lapis_material() {
 }
 
 #[test]
+fn glowing_redstone_ore_meshes_as_a_full_cube_with_the_original_redstone_material() {
+    let state = BlockState::from_raw(74);
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks.set_block(BlockPos::new(1, 1, 1), state).unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+    assert_eq!(mesh.vertices().len(), 36);
+    assert!(
+        mesh.vertices()
+            .iter()
+            .all(|vertex| vertex.texture.name() == "oreRedstone")
+    );
+}
+
+#[test]
 fn torches_use_the_legacy_cutout_geometry_and_wall_offsets() {
     for metadata in 0_u16..=15 {
         let state = BlockState::from_raw(50 | (metadata << 12));

@@ -522,7 +522,7 @@ impl TextureTile {
             }),
             56 => Some(Self::DiamondOre),
             57 => Some(Self::DiamondBlock),
-            73 => Some(Self::RedstoneOre),
+            73 | 74 => Some(Self::RedstoneOre),
             78 | 80 => Some(Self::Snow),
             79 => Some(Self::Ice),
             82 => Some(Self::Clay),
