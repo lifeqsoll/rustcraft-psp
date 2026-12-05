@@ -1,7 +1,8 @@
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::inventory::{
     CREATIVE_CATALOG, CREATIVE_GRID_COLUMNS, CREATIVE_GRID_ROWS, CREATIVE_SCROLLBAR_TRAVEL,
-    CreativeHotbar, CreativeInventory, CreativeInventorySelection, CreativeInventoryTab,
+    CreativeHotbar, CreativeInventory, CreativeInventoryAction, CreativeInventorySelection,
+    CreativeInventoryTab,
 };
 
 #[test]
@@ -163,6 +164,48 @@ fn mushroom_blocks_are_selectable_from_building_catalog() {
         }
 
         assert_eq!(inventory.selected_block_state(), expected);
+    }
+}
+
+#[test]
+fn iron_bars_and_glass_panes_are_selectable_from_building_catalog() {
+    for expected in [BlockState::from_raw(101), BlockState::from_raw(102)] {
+        let mut inventory = CreativeInventory::default();
+        inventory.move_cursor(0, -1);
+        inventory.move_cursor(1, 0);
+        inventory.move_cursor(0, 1);
+        assert_eq!(inventory.tab(), CreativeInventoryTab::Building);
+
+        let index = (0..inventory.catalog_item_count())
+            .find(|index| inventory.catalog_item(*index as u8) == Some(expected))
+            .expect("pane block should exist in the building tab");
+        for _ in 0..index / CREATIVE_GRID_COLUMNS {
+            inventory.move_cursor(0, 1);
+        }
+        for _ in 0..index % CREATIVE_GRID_COLUMNS {
+            inventory.move_cursor(1, 0);
+        }
+        assert_eq!(inventory.selected_block_state(), expected);
+
+        let mut hotbar = CreativeHotbar::empty();
+        assert_eq!(
+            inventory.click_cross(&mut hotbar),
+            CreativeInventoryAction::Changed
+        );
+        while !matches!(inventory.selection(), CreativeInventorySelection::Hotbar(_)) {
+            inventory.move_cursor(0, 1);
+        }
+        let CreativeInventorySelection::Hotbar(target_slot) = inventory.selection() else {
+            panic!("moving below the final catalog row should focus the hotbar");
+        };
+        assert_eq!(
+            inventory.click_cross(&mut hotbar),
+            CreativeInventoryAction::Changed
+        );
+        let stack = hotbar.slots()[target_slot as usize]
+            .expect("selected pane must be moved into the hotbar");
+        assert_eq!(stack.block_state(), expected);
+        assert_eq!(stack.count(), 1);
     }
 }
 

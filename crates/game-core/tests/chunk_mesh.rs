@@ -457,6 +457,26 @@ fn pane_connects_to_an_opaque_neighbor_across_a_chunk_boundary() {
     );
 }
 
+#[test]
+fn pane_mesh_becomes_stale_when_its_cross_chunk_neighbor_changes() {
+    let mut chunks = store(2, 2, 16 * 1024);
+    let pane_chunk = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east_chunk = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(15, 1, 1), BlockState::from_raw(101))
+        .unwrap();
+    make_ready(&mut chunks, pane_chunk);
+    make_ready(&mut chunks, east_chunk);
+
+    let mesh = ChunkMesh::build(&chunks, pane_chunk, 0, 4096).unwrap();
+    assert!(!mesh.is_stale(&chunks));
+
+    chunks
+        .set_block(BlockPos::new(16, 1, 1), BlockState::from_raw(1))
+        .unwrap();
+    assert!(mesh.is_stale(&chunks));
+}
+
 fn reference_tile_faces(shapes: &HashMap<BlockPos, u8>) -> BTreeSet<TileFace> {
     let mut faces = BTreeSet::new();
     let directions = [

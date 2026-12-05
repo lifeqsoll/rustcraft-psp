@@ -556,6 +556,63 @@ fn all_blocks_in_the_current_creative_catalog_are_placeable() {
 }
 
 #[test]
+fn creative_panes_can_be_placed_targeted_and_mined() {
+    for state in [BlockState::from_raw(101), BlockState::from_raw(102)] {
+        let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
+        let setup_ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
+        let support = ray_trace_chunk_blocks(&chunks, setup_ray, 6.0)
+            .unwrap()
+            .unwrap();
+        let pane_position = place_chunk_block(&mut chunks, support, state).unwrap();
+        assert_eq!(pane_position, BlockPos::new(0, 33, 3));
+        assert_eq!(
+            chunks.block(pane_position),
+            rustcraft_core::chunks::BlockQuery::Loaded(state)
+        );
+
+        let pane_ray = Ray::new(DVec3::new(0.5, 33.5, 5.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
+        let pane_hit = ray_trace_chunk_blocks(&chunks, pane_ray, 6.0)
+            .unwrap()
+            .expect("placed pane should remain targetable beside its support block");
+        assert_eq!(pane_hit.block, pane_position);
+        assert_eq!(pane_hit.state, state);
+        break_chunk_block(&mut chunks, pane_hit).unwrap();
+        assert_eq!(
+            chunks.block(pane_position),
+            rustcraft_core::chunks::BlockQuery::Loaded(SYNTHETIC_AIR)
+        );
+    }
+}
+
+#[test]
+fn creative_panes_can_be_placed_and_mined_across_a_chunk_boundary() {
+    for state in [BlockState::from_raw(101), BlockState::from_raw(102)] {
+        let (mut chunks, _) = ready_oracle_world(&[[15, 33, 0]]);
+        let eastward_ray =
+            Ray::new(DVec3::new(18.5, 33.5, 0.5), DVec3::new(-1.0, 0.0, 0.0)).unwrap();
+        let support = ray_trace_chunk_blocks(&chunks, eastward_ray, 6.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(support.block, BlockPos::new(15, 33, 0));
+
+        let pane_position = place_chunk_block(&mut chunks, support, state).unwrap();
+        assert_eq!(pane_position, BlockPos::new(16, 33, 0));
+        let pane_ray = Ray::new(DVec3::new(18.5, 33.5, 0.5), DVec3::new(-1.0, 0.0, 0.0)).unwrap();
+        let pane_hit = ray_trace_chunk_blocks(&chunks, pane_ray, 6.0)
+            .unwrap()
+            .expect("pane placed over the region edge remains targetable");
+        assert_eq!(pane_hit.block, pane_position);
+        assert_eq!(pane_hit.state, state);
+
+        break_chunk_block(&mut chunks, pane_hit).unwrap();
+        assert_eq!(
+            chunks.block(pane_position),
+            rustcraft_core::chunks::BlockQuery::Loaded(SYNTHETIC_AIR)
+        );
+    }
+}
+
+#[test]
 fn stair_selection_hit_survives_a_visual_corner_neighbor_change() {
     let (mut chunks, _) = ready_oracle_world(&[]);
     let stair = BlockPos::new(15, 33, 0);
