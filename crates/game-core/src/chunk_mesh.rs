@@ -52,6 +52,28 @@ pub enum ChunkMeshError {
     AllocationFailed,
     ArithmeticOverflow,
     StorageError,
+    InvalidLayerRange,
+    SourceChanged,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkMeshYRange {
+    start: u8,
+    end: u8,
+}
+
+impl ChunkMeshYRange {
+    pub const fn new(start: u8, end: u8) -> Self {
+        Self { start, end }
+    }
+
+    pub const fn start(self) -> u8 {
+        self.start
+    }
+
+    pub const fn end(self) -> u8 {
+        self.end
+    }
 }
 
 impl From<ChunkError> for ChunkMeshError {
@@ -65,6 +87,8 @@ impl From<ChunkError> for ChunkMeshError {
 pub struct ChunkMesh {
     handle: ChunkHandle,
     section_y: u8,
+    local_y_start: u8,
+    local_y_end: u8,
     origin: BlockPos,
     vertices: Vec<MeshVertex>,
     cutout_vertices: Vec<MeshVertex>,
@@ -82,7 +106,7 @@ impl ChunkMesh {
         section_y: u8,
         vertex_budget: usize,
     ) -> Result<Self, ChunkMeshError> {
-        Self::build_inner(chunks, handle, section_y, vertex_budget, None)
+        Self::build_inner(chunks, handle, section_y, vertex_budget, None, 0, 16)
     }
 
     /// Builds a section mesh as it will be drawn in `window` after transition.
@@ -102,7 +126,98 @@ impl ChunkMesh {
             section_y,
             vertex_budget,
             Some((window, center)),
+            0,
+            16,
         )
+    }
+
+    /// Builds only a consecutive range of local Y layers in one section.
+    /// Adjacent ranges can be concatenated with [`Self::append_slice`] while
+    /// validating that the source chunk and visible neighbors stayed unchanged.
+    pub fn build_in_window_y_range(
+        chunks: &ChunkStore,
+        handle: ChunkHandle,
+        section_y: u8,
+        vertex_budget: usize,
+        local_y_range: ChunkMeshYRange,
+        window: ChunkWindow,
+        center: ChunkPos,
+    ) -> Result<Self, ChunkMeshError> {
+        Self::build_inner(
+            chunks,
+            handle,
+            section_y,
+            vertex_budget,
+            Some((window, center)),
+            local_y_range.start,
+            local_y_range.end,
+        )
+    }
+
+    /// Appends the next consecutive Y slice to this partial mesh.
+    pub fn append_slice(&mut self, part: Self, vertex_budget: usize) -> Result<(), ChunkMeshError> {
+        if vertex_budget > MAX_SECTION_MESH_VERTICES {
+            return Err(ChunkMeshError::VertexBudgetTooLarge);
+        }
+        if self.local_y_end != part.local_y_start {
+            return Err(ChunkMeshError::InvalidLayerRange);
+        }
+        if self.handle != part.handle
+            || self.section_y != part.section_y
+            || self.origin != part.origin
+            || self.source_revision != part.source_revision
+            || self.source_light_revision != part.source_light_revision
+            || self.neighbor_tokens != part.neighbor_tokens
+            || self.visible_neighbors != part.visible_neighbors
+        {
+            return Err(ChunkMeshError::SourceChanged);
+        }
+
+        let current_vertices = self
+            .vertices
+            .len()
+            .checked_add(self.cutout_vertices.len())
+            .and_then(|count| count.checked_add(self.translucent_vertices.len()))
+            .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+        let part_vertices = part
+            .vertices
+            .len()
+            .checked_add(part.cutout_vertices.len())
+            .and_then(|count| count.checked_add(part.translucent_vertices.len()))
+            .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+        if current_vertices
+            .checked_add(part_vertices)
+            .ok_or(ChunkMeshError::ArithmeticOverflow)?
+            > vertex_budget
+        {
+            return Err(ChunkMeshError::VertexBudgetExceeded);
+        }
+
+        self.vertices
+            .try_reserve(part.vertices.len())
+            .map_err(|_| ChunkMeshError::AllocationFailed)?;
+        self.cutout_vertices
+            .try_reserve(part.cutout_vertices.len())
+            .map_err(|_| ChunkMeshError::AllocationFailed)?;
+        self.translucent_vertices
+            .try_reserve(part.translucent_vertices.len())
+            .map_err(|_| ChunkMeshError::AllocationFailed)?;
+
+        self.vertices.extend_from_slice(&part.vertices);
+        self.cutout_vertices
+            .extend_from_slice(&part.cutout_vertices);
+        self.translucent_vertices
+            .extend_from_slice(&part.translucent_vertices);
+        self.local_y_end = part.local_y_end;
+        Ok(())
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        self.local_y_start == 0 && self.local_y_end == 16
+    }
+
+    pub const fn next_local_y(&self) -> u8 {
+        self.local_y_end
     }
 
     fn build_inner(
@@ -111,12 +226,17 @@ impl ChunkMesh {
         section_y: u8,
         vertex_budget: usize,
         visible_window: Option<(ChunkWindow, ChunkPos)>,
+        local_y_start: u8,
+        local_y_end: u8,
     ) -> Result<Self, ChunkMeshError> {
         if usize::from(section_y) >= 16 {
             return Err(ChunkMeshError::Chunk(ChunkError::InvalidSectionY));
         }
         if vertex_budget > MAX_SECTION_MESH_VERTICES {
             return Err(ChunkMeshError::VertexBudgetTooLarge);
+        }
+        if local_y_start >= local_y_end || local_y_end > 16 {
+            return Err(ChunkMeshError::InvalidLayerRange);
         }
         if chunks.lifecycle(handle)? != ChunkLifecycle::Ready {
             return Err(ChunkMeshError::ChunkNotReady);
@@ -166,8 +286,13 @@ impl ChunkMesh {
             );
         }
         let mut vertices = Vec::new();
+        let reserve_vertices = if local_y_start == 0 && local_y_end == 16 {
+            vertex_budget
+        } else {
+            vertex_budget.min(2048)
+        };
         vertices
-            .try_reserve_exact(vertex_budget)
+            .try_reserve_exact(reserve_vertices)
             .map_err(|_| ChunkMeshError::AllocationFailed)?;
         let mut cutout_vertices = Vec::new();
         cutout_vertices
@@ -178,11 +303,14 @@ impl ChunkMesh {
             .try_reserve_exact(vertex_budget.min(36))
             .map_err(|_| ChunkMeshError::AllocationFailed)?;
 
-        for local_y in 0..16 {
+        for local_y in local_y_start..local_y_end {
             for local_z in 0..16 {
                 for local_x in 0..16 {
-                    let block =
-                        BlockPos::new(origin.x + local_x, origin.y + local_y, origin.z + local_z);
+                    let block = BlockPos::new(
+                        origin.x + local_x,
+                        origin.y + i32::from(local_y),
+                        origin.z + local_z,
+                    );
                     let state = match chunks.block(block) {
                         BlockQuery::Loaded(state) => state,
                         BlockQuery::Unloaded => return Err(ChunkMeshError::ChunkNotReady),
@@ -368,6 +496,8 @@ impl ChunkMesh {
         Ok(Self {
             handle,
             section_y,
+            local_y_start,
+            local_y_end,
             origin,
             vertices,
             cutout_vertices,

@@ -11,7 +11,9 @@ use rustcraft_core::{
         place_chunk_block, player_interaction_tick,
     },
     blocks::{BlockState, LegacyBlockId},
-    chunk_mesh::{ChunkMesh, ChunkMeshError, section_may_depend_on_block_edit},
+    chunk_mesh::{
+        ChunkMesh, ChunkMeshError, ChunkMeshYRange, section_may_depend_on_block_edit,
+    },
     chunks::{
         BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
         DirtyLightScheduler, GenerationOutcome, LightChannel, LightSectionUpdate,
@@ -74,7 +76,7 @@ const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
 // A block edit may invalidate the edited section and its neighbors. Spread
 // those uploads over frames so one button press cannot stall the game loop.
-const EDIT_MESH_REBUILDS_PER_FRAME: usize = 1;
+const EDIT_MESH_Y_LAYERS_PER_FRAME: u8 = 1;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 3;
@@ -328,6 +330,20 @@ struct DirtyMeshQueue {
     len: usize,
 }
 
+struct PendingMeshBuild {
+    section: DirtyMeshSection,
+    mesh: Option<ChunkMesh>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MeshRefreshProgress {
+    section_y: u8,
+    layer_end: u8,
+    complete: bool,
+    restarted: bool,
+    pending_sections: usize,
+}
+
 impl DirtyMeshQueue {
     const fn new() -> Self {
         Self {
@@ -380,6 +396,7 @@ struct InteractiveWorld {
     generator: Option<LegacyOverworldGenerator>,
     generated_seed: Option<i64>,
     generated_paths: Option<LegacyWorldPaths>,
+    pending_mesh_build: Option<PendingMeshBuild>,
     light_scheduler: DirtyLightScheduler,
     failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
 }
@@ -587,6 +604,7 @@ impl InteractiveWorld {
                 generator: None,
                 generated_seed: None,
                 generated_paths: None,
+                pending_mesh_build: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 failed_light_updates: [None; RESIDENT_CHUNKS],
             },
@@ -776,6 +794,7 @@ impl InteractiveWorld {
                 generator: Some(generator),
                 generated_seed: Some(seed),
                 generated_paths: Some(paths),
+                pending_mesh_build: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 failed_light_updates: [None; RESIDENT_CHUNKS],
             },
@@ -1134,6 +1153,7 @@ impl InteractiveWorld {
             generator: None,
             generated_seed: None,
             generated_paths: None,
+            pending_mesh_build: None,
             light_scheduler: DirtyLightScheduler::new(),
             failed_light_updates: [None; RESIDENT_CHUNKS],
         })
@@ -1171,10 +1191,17 @@ impl InteractiveWorld {
             }
             for section_y in 0..16 {
                 if section_may_depend_on_block_edit(edited, position, section_y) {
-                    queue.insert(DirtyMeshSection {
+                    let section = DirtyMeshSection {
                         chunk: handle,
                         section_y,
-                    })?;
+                    };
+                    if self
+                        .pending_mesh_build
+                        .as_ref()
+                        .is_none_or(|pending| pending.section != section)
+                    {
+                        queue.insert(section)?;
+                    }
                 }
             }
         }
@@ -1186,119 +1213,206 @@ impl InteractiveWorld {
         renderer: &mut HardwareRenderer,
         texture: rustcraft_platform_api::TextureHandle,
         dirty: &mut DirtyMeshQueue,
-    ) -> PlatformResult<usize> {
+    ) -> PlatformResult<Option<MeshRefreshProgress>> {
         let center = self.streaming_transition.committed_center();
-        let mut processed = 0;
-        for _ in 0..EDIT_MESH_REBUILDS_PER_FRAME {
+        if self.pending_mesh_build.is_none() {
             let Some(section) = dirty.pop_front() else {
-                break;
+                return Ok(None);
             };
-            processed += 1;
-            if !self.chunk_handles.contains(&section.chunk) {
-                continue;
-            }
-            let position = self.chunks.position(section.chunk).map_err(chunk_error)?;
-            if !self.window.contains(center, position) {
-                continue;
+            self.pending_mesh_build = Some(PendingMeshBuild {
+                section,
+                mesh: None,
+            });
+        }
+
+        let section = self
+            .pending_mesh_build
+            .as_ref()
+            .ok_or_else(|| invalid_error(Operation::Render))?
+            .section;
+        if !self.chunk_handles.contains(&section.chunk) {
+            self.pending_mesh_build = None;
+            return Ok(None);
+        }
+        let position = self.chunks.position(section.chunk).map_err(chunk_error)?;
+        if !self.window.contains(center, position) {
+            self.pending_mesh_build = None;
+            return Ok(None);
+        }
+
+        let has_section_storage = self
+            .chunks
+            .section_storage_kind(section.chunk, section.section_y)
+            .map_err(chunk_error)?
+            .is_some();
+        let (section_mesh, layer_end, restarted) = if has_section_storage {
+            let stale = self
+                .pending_mesh_build
+                .as_ref()
+                .and_then(|pending| pending.mesh.as_ref())
+                .is_some_and(|mesh| mesh.is_stale(&self.chunks));
+            if stale {
+                self.pending_mesh_build
+                    .as_mut()
+                    .ok_or_else(|| invalid_error(Operation::Render))?
+                    .mesh = None;
             }
 
-            let section_mesh = if self
-                .chunks
-                .section_storage_kind(section.chunk, section.section_y)
-                .map_err(chunk_error)?
-                .is_some()
-            {
-                Some(
-                    ChunkMesh::build_in_window(
-                        &self.chunks,
-                        section.chunk,
-                        section.section_y,
-                        CHUNK_MESH_VERTEX_BUDGET,
-                        self.window,
-                        center,
-                    )
-                    .map_err(mesh_error)?,
-                )
+            let start_y = self
+                .pending_mesh_build
+                .as_ref()
+                .and_then(|pending| pending.mesh.as_ref())
+                .map(ChunkMesh::next_local_y)
+                .unwrap_or(0);
+            let end_y = start_y
+                .saturating_add(EDIT_MESH_Y_LAYERS_PER_FRAME)
+                .min(16);
+            let part = ChunkMesh::build_in_window_y_range(
+                &self.chunks,
+                section.chunk,
+                section.section_y,
+                CHUNK_MESH_VERTEX_BUDGET,
+                ChunkMeshYRange::new(start_y, end_y),
+                self.window,
+                center,
+            )
+            .map_err(mesh_error)?;
+
+            let pending = self
+                .pending_mesh_build
+                .as_mut()
+                .ok_or_else(|| invalid_error(Operation::Render))?;
+            if let Some(mesh) = pending.mesh.as_mut() {
+                if let Err(error) = mesh.append_slice(part, CHUNK_MESH_VERTEX_BUDGET) {
+                    if error == ChunkMeshError::SourceChanged {
+                        pending.mesh = None;
+                        return Ok(Some(MeshRefreshProgress {
+                            section_y: section.section_y,
+                            layer_end: 0,
+                            complete: false,
+                            restarted: true,
+                            pending_sections: dirty.len().saturating_add(1),
+                        }));
+                    }
+                    return Err(mesh_error(error));
+                }
+            } else {
+                pending.mesh = Some(part);
+            }
+            let mesh = pending
+                .mesh
+                .as_ref()
+                .ok_or_else(|| invalid_error(Operation::Render))?;
+            let complete = mesh.is_complete();
+            let layer_end = mesh.next_local_y();
+            let section_mesh = if complete {
+                pending.mesh.take()
             } else {
                 None
             };
+            (section_mesh, layer_end, stale)
+        } else {
+            (None, 16, false)
+        };
 
-            let old_count = self
-                .meshes
-                .iter()
-                .filter(|mesh| mesh.chunk == section.chunk && mesh.section_y == section.section_y)
-                .count();
-            let new_count = section_mesh
-                .as_ref()
-                .map(|mesh| {
-                    usize::from(!mesh.vertices().is_empty())
-                        + usize::from(!mesh.cutout_vertices().is_empty())
-                        + usize::from(!mesh.translucent_vertices().is_empty())
-                })
-                .unwrap_or(0);
-            if self.meshes.len() - old_count + new_count > SAVED_WORLD_MESHES {
-                return Err(allocation_error());
-            }
+        let complete = !has_section_storage || section_mesh.is_some();
+        if !complete {
+            return Ok(Some(MeshRefreshProgress {
+                section_y: section.section_y,
+                layer_end,
+                complete: false,
+                restarted,
+                pending_sections: dirty.len().saturating_add(1),
+            }));
+        }
+        self.pending_mesh_build = None;
 
-            let sort_center = section_mesh_center(position, section.section_y)?;
-            let mut replacements: [Option<WorldMesh>; 3] = core::array::from_fn(|_| None);
-            let upload_result = (|| {
-                if let Some(mesh) = section_mesh.as_ref() {
-                    for (index, source_vertices, pass) in [
-                        (0, mesh.vertices(), RenderPass::Opaque),
-                        (1, mesh.cutout_vertices(), RenderPass::Cutout),
-                        (2, mesh.translucent_vertices(), RenderPass::Translucent),
-                    ] {
-                        if source_vertices.is_empty() {
-                            continue;
-                        }
-                        let mut vertices = Vec::new();
-                        vertices
-                            .try_reserve_exact(source_vertices.len())
-                            .map_err(|_| allocation_error())?;
-                        vertices.extend(source_vertices.iter().map(|vertex| {
-                            RenderVertex::new(
-                                vertex.texture.atlas_uv(vertex.uv),
-                                vertex.color,
-                                vertex.position,
-                            )
-                        }));
-                        let vertex_count = vertices.len();
-                        let handle =
-                            renderer.upload_mesh(MeshData::new(&vertices, Some(texture), pass)?)?;
-                        replacements[index] = Some(WorldMesh {
-                            handle,
-                            chunk: section.chunk,
-                            section_y: section.section_y,
-                            vertices: vertex_count,
-                            pass,
-                            sort_center,
-                        });
+        let old_count = self
+            .meshes
+            .iter()
+            .filter(|mesh| mesh.chunk == section.chunk && mesh.section_y == section.section_y)
+            .count();
+        let new_count = section_mesh
+            .as_ref()
+            .map(|mesh| {
+                usize::from(!mesh.vertices().is_empty())
+                    + usize::from(!mesh.cutout_vertices().is_empty())
+                    + usize::from(!mesh.translucent_vertices().is_empty())
+            })
+            .unwrap_or(0);
+        if self.meshes.len() - old_count + new_count > SAVED_WORLD_MESHES {
+            return Err(allocation_error());
+        }
+
+        let sort_center = section_mesh_center(position, section.section_y)?;
+        let mut replacements: [Option<WorldMesh>; 3] = core::array::from_fn(|_| None);
+        let upload_result = (|| {
+            if let Some(mesh) = section_mesh.as_ref() {
+                for (index, source_vertices, pass) in [
+                    (0, mesh.vertices(), RenderPass::Opaque),
+                    (1, mesh.cutout_vertices(), RenderPass::Cutout),
+                    (2, mesh.translucent_vertices(), RenderPass::Translucent),
+                ] {
+                    if source_vertices.is_empty() {
+                        continue;
                     }
+                    let mut vertices = Vec::new();
+                    vertices
+                        .try_reserve_exact(source_vertices.len())
+                        .map_err(|_| allocation_error())?;
+                    vertices.extend(source_vertices.iter().map(|vertex| {
+                        RenderVertex::new(
+                            vertex.texture.atlas_uv(vertex.uv),
+                            vertex.color,
+                            vertex.position,
+                        )
+                    }));
+                    let vertex_count = vertices.len();
+                    let handle =
+                        renderer.upload_mesh(MeshData::new(&vertices, Some(texture), pass)?)?;
+                    replacements[index] = Some(WorldMesh {
+                        handle,
+                        chunk: section.chunk,
+                        section_y: section.section_y,
+                        vertices: vertex_count,
+                        pass,
+                        sort_center,
+                    });
                 }
-                Ok(())
-            })();
-            if let Err(error) = upload_result {
-                for replacement in replacements.into_iter().flatten() {
-                    renderer.release_mesh(replacement.handle)?;
-                }
-                return Err(error);
             }
-
-            let mut index = self.meshes.len();
-            while index > 0 {
-                index -= 1;
-                let old = &self.meshes[index];
-                if old.chunk == section.chunk && old.section_y == section.section_y {
-                    renderer.release_mesh(old.handle)?;
-                    self.meshes.remove(index);
-                }
-            }
+            Ok(())
+        })();
+        if let Err(error) = upload_result {
             for replacement in replacements.into_iter().flatten() {
-                self.meshes.push(replacement);
+                renderer.release_mesh(replacement.handle)?;
+            }
+            return Err(error);
+        }
+
+        let mut index = self.meshes.len();
+        while index > 0 {
+            index -= 1;
+            let old = &self.meshes[index];
+            if old.chunk == section.chunk && old.section_y == section.section_y {
+                renderer.release_mesh(old.handle)?;
+                self.meshes.remove(index);
             }
         }
-        Ok(processed)
+        for replacement in replacements.into_iter().flatten() {
+            self.meshes.push(replacement);
+        }
+
+        Ok(Some(MeshRefreshProgress {
+            section_y: section.section_y,
+            layer_end,
+            complete: true,
+            restarted,
+            pending_sections: dirty.len(),
+        }))
+    }
+
+    fn mesh_refresh_pending(&self) -> bool {
+        self.pending_mesh_build.is_some()
     }
 
     fn advance_streaming(
@@ -3726,6 +3840,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     // The streaming transition installs meshes built from the
                     // latest store contents, so queued edits are already represented.
                     dirty_mesh_sections.clear();
+                    world.pending_mesh_build = None;
                     update_hud = true;
                     log.line(
                         storage,
@@ -4204,20 +4319,25 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if heap.current_bytes() != accounted_before_sync {
             stats.observe_memory(memory_snapshot(&heap)?);
         }
-        if !dirty_mesh_sections.is_empty() {
+        if !dirty_mesh_sections.is_empty() || world.mesh_refresh_pending() {
             let rebuild_started = clock.now_micros()?;
-            let rebuilt = world.refresh_dirty_mesh_sections(
+            let progress = world.refresh_dirty_mesh_sections(
                 &mut renderer,
                 texture,
                 &mut dirty_mesh_sections,
             )?;
-            if rebuilt != 0 {
+            if let Some(progress) = progress {
                 let elapsed_us = clock.now_micros()?.saturating_sub(rebuild_started);
                 log.line(
                     storage,
                     format_args!(
-                        "block_edit_mesh,sections={rebuilt},pending={},elapsed_us={elapsed_us}",
-                        dirty_mesh_sections.len()
+                        "block_edit_mesh,sections={},section_y={},layer_end={},complete={},restarted={},pending={},elapsed_us={elapsed_us}",
+                        usize::from(progress.complete),
+                        progress.section_y,
+                        progress.layer_end,
+                        progress.complete,
+                        progress.restarted,
+                        progress.pending_sections
                     ),
                 );
             }

@@ -2,7 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::{
-    ChunkMesh, ChunkMeshError, MAX_SECTION_MESH_VERTICES, section_may_depend_on_block_edit,
+    ChunkMesh, ChunkMeshError, ChunkMeshYRange, MAX_SECTION_MESH_VERTICES,
+    section_may_depend_on_block_edit,
 };
 use rustcraft_core::chunks::{
     ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
@@ -2137,6 +2138,143 @@ fn chunk_mesh_rejects_invalid_section_and_vertex_budgets() {
         ChunkMesh::build(&chunks, handle, 0, MAX_SECTION_MESH_VERTICES + 1),
         Err(ChunkMeshError::VertexBudgetTooLarge)
     );
+}
+
+#[test]
+fn incremental_chunk_mesh_matches_full_build_across_render_passes_and_chunk_edges() {
+    let mut chunks = store(2, 4, 16_384);
+    let center = ChunkPos::new(0, 0);
+    let handle = chunks.request_chunk(center).unwrap();
+    let east = ChunkPos::new(1, 0);
+    let east_handle = chunks.request_chunk(east).unwrap();
+    for (position, state) in [
+        (BlockPos::new(1, 1, 1), BlockState::from_raw(1)),
+        (BlockPos::new(2, 2, 1), BlockState::from_raw(20)),
+        (BlockPos::new(3, 3, 1), BlockState::from_raw(50)),
+        (BlockPos::new(4, 4, 1), BlockState::from_raw(85)),
+        (BlockPos::new(5, 5, 1), BlockState::from_raw(102)),
+        (BlockPos::new(6, 6, 1), BlockState::from_raw(78)),
+        (BlockPos::new(7, 7, 1), BlockState::from_raw(31)),
+        (BlockPos::new(15, 8, 1), BlockState::from_raw(1)),
+        (BlockPos::new(16, 8, 1), BlockState::from_raw(1)),
+    ] {
+        chunks.set_block(position, state).unwrap();
+    }
+    make_ready(&mut chunks, handle);
+    make_ready(&mut chunks, east_handle);
+
+    let window = rustcraft_core::streaming::ChunkWindow::new(1).unwrap();
+    let expected = ChunkMesh::build_in_window(&chunks, handle, 0, 8192, window, center).unwrap();
+    let mut actual = ChunkMesh::build_in_window_y_range(
+        &chunks,
+        handle,
+        0,
+        8192,
+        ChunkMeshYRange::new(0, 1),
+        window,
+        center,
+    )
+    .unwrap();
+
+    while !actual.is_complete() {
+        let next_y = actual.next_local_y();
+        let part = ChunkMesh::build_in_window_y_range(
+            &chunks,
+            handle,
+            0,
+            8192,
+            ChunkMeshYRange::new(next_y, next_y + 1),
+            window,
+            center,
+        )
+        .unwrap();
+        actual.append_slice(part, 8192).unwrap();
+    }
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn incremental_chunk_mesh_rejects_source_changes_between_slices() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 2, 1), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let window = rustcraft_core::streaming::ChunkWindow::new(0).unwrap();
+    let mut mesh = ChunkMesh::build_in_window_y_range(
+        &chunks,
+        handle,
+        0,
+        8192,
+        ChunkMeshYRange::new(0, 1),
+        window,
+        ChunkPos::new(0, 0),
+    )
+    .unwrap();
+    chunks
+        .set_block(BlockPos::new(2, 2, 1), BlockState::from_raw(1))
+        .unwrap();
+    let stale_part = ChunkMesh::build_in_window_y_range(
+        &chunks,
+        handle,
+        0,
+        8192,
+        ChunkMeshYRange::new(1, 2),
+        window,
+        ChunkPos::new(0, 0),
+    )
+    .unwrap();
+    assert_eq!(
+        mesh.append_slice(stale_part, 8192),
+        Err(ChunkMeshError::SourceChanged)
+    );
+}
+
+#[test]
+fn incremental_chunk_mesh_enforces_total_budget_without_partial_append() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 0, 1), BlockState::from_raw(1))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let window = rustcraft_core::streaming::ChunkWindow::new(0).unwrap();
+    let mut mesh = ChunkMesh::build_in_window_y_range(
+        &chunks,
+        handle,
+        0,
+        8192,
+        ChunkMeshYRange::new(0, 1),
+        window,
+        ChunkPos::new(0, 0),
+    )
+    .unwrap();
+    let next = ChunkMesh::build_in_window_y_range(
+        &chunks,
+        handle,
+        0,
+        8192,
+        ChunkMeshYRange::new(1, 2),
+        window,
+        ChunkPos::new(0, 0),
+    )
+    .unwrap();
+    let previous_vertices = mesh.vertices().to_vec();
+
+    assert_eq!(mesh.vertices().len(), 24);
+    assert_eq!(
+        mesh.append_slice(next, 36),
+        Err(ChunkMeshError::VertexBudgetExceeded)
+    );
+    assert_eq!(mesh.vertices(), previous_vertices);
+    assert_eq!(mesh.next_local_y(), 1);
 }
 
 #[test]
