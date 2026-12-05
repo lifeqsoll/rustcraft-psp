@@ -16,6 +16,7 @@ const AIR_ID: u16 = 0;
 const STONE_ID: u16 = 1;
 const DOUBLE_STONE_SLAB_ID: u16 = 43;
 const STONE_SLAB_ID: u16 = 44;
+const TORCH_ID: u16 = 50;
 const MAX_DDA_STEPS: usize = 200;
 const NO_CROSSING: f64 = 999.0;
 
@@ -182,7 +183,8 @@ pub fn break_chunk_block(
         .map_err(map_chunk_error)
 }
 
-/// Places a currently modeled, non-air block state against the selected face.
+/// Places a modeled, non-air block state against the selected face.
+/// Torch metadata is derived from that face, as in the original 1.5.2 client.
 pub fn place_chunk_block(
     chunks: &mut ChunkStore,
     hit: ChunkBlockHit,
@@ -197,6 +199,7 @@ pub fn place_chunk_block(
         .block
         .offset_checked(dx, dy, dz)
         .map_err(|_| BlockInteractionError::ArithmeticOverflow)?;
+    let state = placement_state(state, hit.face)?;
     let placement_shape =
         selection_shape_for_state(chunks, target, state).map_err(map_shape_error)?;
     if placement_shape.is_empty() {
@@ -209,6 +212,21 @@ pub fn place_chunk_block(
     }
     chunks.set_block(target, state).map_err(map_chunk_error)?;
     Ok(target)
+}
+
+fn placement_state(state: BlockState, face: RayFace) -> Result<BlockState, BlockInteractionError> {
+    if state.legacy_id().raw() != TORCH_ID {
+        return Ok(state);
+    }
+    let metadata: u16 = match face {
+        RayFace::East => 1,
+        RayFace::West => 2,
+        RayFace::South => 3,
+        RayFace::North => 4,
+        RayFace::Up => 5,
+        RayFace::Down => return Err(BlockInteractionError::UnsupportedBlockState),
+    };
+    Ok(BlockState::from_raw(TORCH_ID | (metadata << 12)))
 }
 
 fn validate_hit(chunks: &ChunkStore, hit: ChunkBlockHit) -> Result<(), BlockInteractionError> {

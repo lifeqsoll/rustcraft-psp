@@ -305,7 +305,8 @@ fn torch_can_be_placed_and_broken_using_its_selection_bounds() {
     let stone_hit = ray_trace_chunk_blocks(&chunks, stone_ray, 4.0)
         .unwrap()
         .unwrap();
-    let torch = BlockState::from_raw(50 | (5_u16 << 12));
+    let torch = BlockState::from_raw(50);
+    let placed_torch = BlockState::from_raw(50 | (3_u16 << 12));
 
     assert_eq!(
         place_chunk_block(&mut chunks, stone_hit, torch),
@@ -316,12 +317,73 @@ fn torch_can_be_placed_and_broken_using_its_selection_bounds() {
         .unwrap()
         .unwrap();
     assert_eq!(torch_hit.block, BlockPos::new(0, 33, 3));
-    assert_eq!(torch_hit.state, torch);
+    assert_eq!(torch_hit.state, placed_torch);
     assert_eq!(torch_hit.face, RayFace::South);
     assert_eq!(break_chunk_block(&mut chunks, torch_hit), Ok(()));
     assert_eq!(
         chunks.block(BlockPos::new(0, 33, 3)),
         rustcraft_core::chunks::BlockQuery::Loaded(SYNTHETIC_AIR)
+    );
+}
+
+#[test]
+fn torch_placement_uses_the_legacy_face_metadata() {
+    let cases = [
+        (
+            Ray::new(DVec3::new(0.5, 35.0, 0.5), DVec3::new(0.0, -1.0, 0.0)).unwrap(),
+            RayFace::Up,
+            BlockPos::new(0, 34, 0),
+            5,
+        ),
+        (
+            Ray::new(DVec3::new(0.5, 33.5, -1.0), DVec3::new(0.0, 0.0, 1.0)).unwrap(),
+            RayFace::North,
+            BlockPos::new(0, 33, -1),
+            4,
+        ),
+        (
+            Ray::new(DVec3::new(0.5, 33.5, 2.0), DVec3::new(0.0, 0.0, -1.0)).unwrap(),
+            RayFace::South,
+            BlockPos::new(0, 33, 1),
+            3,
+        ),
+        (
+            Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap(),
+            RayFace::West,
+            BlockPos::new(-1, 33, 0),
+            2,
+        ),
+        (
+            Ray::new(DVec3::new(2.0, 33.5, 0.5), DVec3::new(-1.0, 0.0, 0.0)).unwrap(),
+            RayFace::East,
+            BlockPos::new(1, 33, 0),
+            1,
+        ),
+    ];
+
+    for (ray, face, target, metadata) in cases {
+        let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0]]);
+        let hit = ray_trace_chunk_blocks(&chunks, ray, 4.0).unwrap().unwrap();
+        assert_eq!(hit.face, face);
+        assert_eq!(
+            place_chunk_block(&mut chunks, hit, BlockState::from_raw(50)),
+            Ok(target)
+        );
+        assert_eq!(
+            chunks.block(target),
+            rustcraft_core::chunks::BlockQuery::Loaded(BlockState::from_raw(50 | (metadata << 12)))
+        );
+    }
+
+    let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0]]);
+    let underside_ray = Ray::new(DVec3::new(0.5, 32.0, 0.5), DVec3::new(0.0, 1.0, 0.0)).unwrap();
+    let underside_hit = ray_trace_chunk_blocks(&chunks, underside_ray, 4.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(underside_hit.face, RayFace::Down);
+    assert_eq!(
+        place_chunk_block(&mut chunks, underside_hit, BlockState::from_raw(50)),
+        Err(BlockInteractionError::UnsupportedBlockState)
     );
 }
 
