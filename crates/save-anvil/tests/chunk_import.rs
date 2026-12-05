@@ -35,6 +35,8 @@ fn chunk_document(position: ChunkPos, data_len: usize) -> NamedTag {
         named("Y", Tag::Byte(2)),
         named("Blocks", Tag::ByteArray(blocks)),
         named("Data", Tag::ByteArray(data)),
+        named("BlockLight", Tag::ByteArray(vec![0; 2048])),
+        named("SkyLight", Tag::ByteArray(vec![0; 2048])),
     ];
     if data_len == 2048 {
         section_fields.push(named("Add", Tag::ByteArray(add)));

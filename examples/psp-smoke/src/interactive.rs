@@ -53,13 +53,13 @@ use rustcraft_platform_psp::{
 };
 use rustcraft_save_anvil::{
     CachedRegion, ChunkImportError, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
-    CreativeWorldSlots, LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
+    CreativeWorldSlots, LegacyChunkNbtMetadata, LegacyPlayerInventory, LegacyPlayerItemStack,
     LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths, LegacyWorldData,
     LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
-    ResidentBlockLightError, WorldDirectoryError, build_legacy_generated_chunk_nbt,
-    export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
-    read_region_snapshot_recovering, rebuild_resident_chunks_block_light, region_cache_hit,
-    replace_region_cache,
+    ResidentBlockLightError, WorldDirectoryError, build_legacy_chunk_nbt,
+    export_chunk_block_arrays, export_chunk_light_arrays, import_region_chunk,
+    legacy_152_block_light_properties, read_region_snapshot_recovering, rebuild_legacy_height_map,
+    rebuild_resident_chunks_block_light, region_cache_hit, replace_region_cache,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -761,74 +761,67 @@ impl InteractiveWorld {
             return Ok(());
         }
 
-        let mut source_chunks = Vec::new();
-        source_chunks
-            .try_reserve_exact(CHUNK_WINDOW_CHUNKS)
-            .map_err(|_| allocation_error())?;
-        let generator = self
-            .generator
-            .as_mut()
-            .ok_or_else(|| invalid_error(Operation::Write))?;
+        self.finish_pending_light_before_save()?;
         for &handle in &self.chunk_handles {
             let position = self.chunks.position(handle).map_err(chunk_error)?;
             if !self
                 .window
                 .contains(self.streaming_transition.committed_center(), position)
+                || only.is_some_and(|requested| requested != handle)
+                || !self.chunks.is_dirty(handle).map_err(chunk_error)?
+                || targets.contains(&handle)
             {
                 continue;
             }
-            if source_chunks.len() == CHUNK_WINDOW_CHUNKS {
-                return Err(invalid_error(Operation::Memory));
-            }
-            source_chunks.push((
-                position,
-                LegacyGeneratedChunkData {
-                    blocks: export_chunk_block_arrays(&self.chunks, handle)
-                        .map_err(|_| invalid_error(Operation::Write))?,
-                    biomes: generator
-                        .biome_ids_for_chunk(position.x, position.z)
-                        .map_err(terrain_error)?,
-                },
-            ));
+            targets.push(handle);
         }
-        if source_chunks.len() != CHUNK_WINDOW_CHUNKS {
-            return Err(invalid_error(Operation::Write));
-        }
+
         let mut opacity_by_block_id = [0_u8; 4096];
         for (block_id, opacity) in opacity_by_block_id.iter_mut().enumerate().skip(1) {
             if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
                 *opacity = properties.light_opacity;
             }
         }
-        let mut chunk_positions = Vec::new();
-        chunk_positions
-            .try_reserve_exact(source_chunks.len())
-            .map_err(|_| allocation_error())?;
-        let mut generated_data = Vec::new();
-        generated_data
-            .try_reserve_exact(source_chunks.len())
-            .map_err(|_| allocation_error())?;
-        for (position, data) in source_chunks {
-            chunk_positions.push(position);
-            generated_data.push(data);
-        }
-        let documents = build_legacy_generated_chunk_nbt(
-            generated_data,
-            0,
-            &opacity_by_block_id,
-            NbtLimits::DEFAULT,
-        )
-        .map_err(|_| invalid_error(Operation::Write))?;
-
         let timestamp_millis = wall_clock_unix_millis()?;
         let timestamp =
             u32::try_from(timestamp_millis / 1_000).map_err(|_| invalid_error(Operation::Clock))?;
         for handle in targets {
             let position = self.chunks.position(handle).map_err(chunk_error)?;
-            let document_index = chunk_positions
-                .iter()
-                .position(|chunk_position| *chunk_position == position)
-                .ok_or_else(|| invalid_error(Operation::Write))?;
+            if self
+                .chunks
+                .dirty_light_sections(handle)
+                .map_err(chunk_error)?
+                != 0
+            {
+                return Err(invalid_error(Operation::Write));
+            }
+            let blocks = export_chunk_block_arrays(&self.chunks, handle)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let lighting = export_chunk_light_arrays(&self.chunks, handle, &blocks)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let height_map = rebuild_legacy_height_map(&blocks, &opacity_by_block_id)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let mut height_map_values = Vec::new();
+            height_map_values
+                .try_reserve_exact(height_map.len())
+                .map_err(|_| allocation_error())?;
+            height_map_values.extend_from_slice(&height_map);
+            let metadata = LegacyChunkNbtMetadata {
+                last_update: 0,
+                terrain_populated: false,
+                height_map: height_map_values,
+                biomes: self
+                    .generator
+                    .as_mut()
+                    .ok_or_else(|| invalid_error(Operation::Write))?
+                    .biome_ids_for_chunk(position.x, position.z)
+                    .map_err(terrain_error)?,
+                entities: Vec::new(),
+                tile_entities: Vec::new(),
+                pending_ticks: None,
+            };
+            let document = build_legacy_chunk_nbt(blocks, lighting, metadata, NbtLimits::DEFAULT)
+                .map_err(|_| invalid_error(Operation::Write))?;
             let region_position = position.region_and_local().0;
             let region_paths = paths
                 .ensure_region_file(storage, region_position)
@@ -892,7 +885,7 @@ impl InteractiveWorld {
             let save_result = paths.save_chunk_document_from_snapshot(
                 storage,
                 position,
-                &documents[document_index],
+                &document,
                 timestamp,
                 snapshot,
                 RegionWriteLimits::DEFAULT,
@@ -914,6 +907,53 @@ impl InteractiveWorld {
                         .map_err(chunk_error)?;
                     return Err(world_directory_error(error, Operation::Write));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_pending_light_before_save(&mut self) -> PlatformResult<()> {
+        for _ in 0..RESIDENT_CHUNKS {
+            let mut pending = false;
+            for &handle in &self.chunk_handles {
+                let position = self.chunks.position(handle).map_err(chunk_error)?;
+                if self
+                    .window
+                    .contains(self.streaming_transition.committed_center(), position)
+                    && self
+                        .chunks
+                        .dirty_light_sections(handle)
+                        .map_err(chunk_error)?
+                        != 0
+                {
+                    pending = true;
+                    break;
+                }
+            }
+            if !pending {
+                return Ok(());
+            }
+
+            let Some(report) = self.rebuild_one_dirty_light_chunk() else {
+                return Err(invalid_error(Operation::Write));
+            };
+            if report.result.is_err() {
+                return Err(invalid_error(Operation::Write));
+            }
+        }
+
+        for &handle in &self.chunk_handles {
+            let position = self.chunks.position(handle).map_err(chunk_error)?;
+            if self
+                .window
+                .contains(self.streaming_transition.committed_center(), position)
+                && self
+                    .chunks
+                    .dirty_light_sections(handle)
+                    .map_err(chunk_error)?
+                    != 0
+            {
+                return Err(invalid_error(Operation::Write));
             }
         }
         Ok(())
@@ -1556,9 +1596,9 @@ impl InteractiveWorld {
             }
             let update_count = rebuilt.iter().map(|chunk| chunk.sections.len()).sum();
             let mut updates = Vec::new();
-            updates
-                .try_reserve_exact(update_count)
-                .map_err(|_| RuntimeLightError::Rebuild(ResidentBlockLightError::AllocationFailed))?;
+            updates.try_reserve_exact(update_count).map_err(|_| {
+                RuntimeLightError::Rebuild(ResidentBlockLightError::AllocationFailed)
+            })?;
             for chunk in &rebuilt {
                 for section in &chunk.sections {
                     updates.push(LightSectionUpdate::new(

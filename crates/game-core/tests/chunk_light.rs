@@ -171,6 +171,36 @@ fn batched_light_replacement_advances_each_changed_chunk_once() {
 }
 
 #[test]
+fn runtime_light_replacement_marks_chunks_dirty_until_a_saved_commit() {
+    let mut chunks = store(4, LIGHT_NIBBLE_BYTES * 4);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    make_ready(&mut chunks, handle);
+    assert_eq!(chunks.is_dirty(handle), Ok(false));
+
+    let mut block_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+    set_nibble(&mut block_light, 13, 12);
+    chunks
+        .replace_section_lights_many(&[LightSectionUpdate::new(
+            handle,
+            0,
+            &block_light,
+            &sky_light,
+        )])
+        .unwrap();
+
+    assert_eq!(chunks.is_dirty(handle), Ok(true));
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
+        .unwrap();
+    chunks
+        .advance_lifecycle(handle, ChunkLifecycle::Saving)
+        .unwrap();
+    chunks.mark_saved_after_commit(handle).unwrap();
+    assert_eq!(chunks.is_dirty(handle), Ok(false));
+}
+
+#[test]
 fn light_section_capacity_is_bounded_even_for_uniform_channels() {
     let mut chunks = store(1, 0);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();

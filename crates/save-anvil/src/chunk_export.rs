@@ -7,6 +7,8 @@ use rustcraft_core::chunks::{
 };
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
+use crate::LegacySectionLightArrays;
+
 const NIBBLE_BYTES: usize = SECTION_BLOCK_COUNT / 2;
 
 /// One non-empty legacy section's block ID and metadata arrays.
@@ -38,6 +40,7 @@ pub enum ChunkExportError {
     Chunk(ChunkError),
     ChunkNotReady,
     UnexpectedBlockQuery(BlockQuery),
+    ChunkPositionMismatch,
     AllocationFailed,
 }
 
@@ -121,6 +124,53 @@ pub fn export_chunk_block_arrays(
     }
 
     Ok(LegacyChunkBlockArrays { position, sections })
+}
+
+/// Export the current BlockLight/SkyLight arrays needed by a complete chunk save.
+///
+/// Every section with blocks is paired with its light arrays. Nonzero light-only
+/// sections are retained so propagated light in air survives an Anvil write.
+pub fn export_chunk_light_arrays(
+    chunks: &ChunkStore,
+    handle: ChunkHandle,
+    blocks: &LegacyChunkBlockArrays,
+) -> Result<Vec<LegacySectionLightArrays>, ChunkExportError> {
+    if chunks.lifecycle(handle)? != ChunkLifecycle::Ready {
+        return Err(ChunkExportError::ChunkNotReady);
+    }
+    if chunks.position(handle)? != blocks.position {
+        return Err(ChunkExportError::ChunkPositionMismatch);
+    }
+
+    let mut block_sections = [false; SECTIONS_PER_CHUNK];
+    for section in &blocks.sections {
+        let Some(present) = block_sections.get_mut(usize::from(section.y)) else {
+            return Err(ChunkExportError::Chunk(ChunkError::InvalidSectionY));
+        };
+        *present = true;
+    }
+
+    let mut sections = Vec::new();
+    sections
+        .try_reserve_exact(SECTIONS_PER_CHUNK)
+        .map_err(|_| ChunkExportError::AllocationFailed)?;
+    for (section_y, &has_blocks) in block_sections.iter().enumerate() {
+        let y = section_y as u8;
+        let has_light = chunks.section_has_light_storage(handle, y)?;
+        if !has_blocks && !has_light {
+            continue;
+        }
+
+        let mut block_light = zeroed_bytes(NIBBLE_BYTES)?;
+        let mut sky_light = zeroed_bytes(NIBBLE_BYTES)?;
+        chunks.copy_section_lights(handle, y, &mut block_light, &mut sky_light)?;
+        sections.push(LegacySectionLightArrays {
+            y,
+            block_light,
+            sky_light,
+        });
+    }
+    Ok(sections)
 }
 
 fn zeroed_bytes(length: usize) -> Result<Vec<u8>, ChunkExportError> {

@@ -307,7 +307,9 @@ fn emits_verified_152_fields_and_roundtrips_blocks_through_region_import() {
 
     let region = region_with_chunk(&decoded, CHUNK);
     RegionFile::parse(&region, RegionLimits::DEFAULT).unwrap();
-    let mut imported = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
+    let mut imported =
+        ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1).with_light_budget(2, 2 * 8192))
+            .unwrap();
     let report = import_region_chunk(&region, CHUNK, &mut imported).unwrap();
     assert_eq!(report.section_count, 2);
     assert_eq!(report.non_air_blocks, 2);

@@ -28,7 +28,8 @@ use rustcraft_save_anvil::{
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
 const WINDOW_ORIGIN: ChunkPos = ChunkPos::new(-1, -1);
 const SAVED_CHUNK: ChunkPos = ChunkPos::new(0, 0);
-const WORLD_CONFIG: ChunkStoreConfig = ChunkStoreConfig::new(9, 9 * 16, 9 * 16 * 8192, 0);
+const WORLD_CONFIG: ChunkStoreConfig =
+    ChunkStoreConfig::new(9, 9 * 16, 9 * 16 * 8192, 0).with_light_budget(9 * 16, 9 * 16 * 4096);
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct TempWorld(PathBuf);
@@ -383,7 +384,10 @@ fn generated_world_files_and_anvil_chunk_reload_from_a_host_directory() {
     let region = RegionFile::parse(loaded_region, RegionLimits::DEFAULT).unwrap();
     let (_, local) = SAVED_CHUNK.region_and_local();
     assert!(region.chunk(local.x(), local.z()).unwrap().is_some());
-    let mut reloaded_chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let mut reloaded_chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 16, 16 * 8192, 0).with_light_budget(16, 16 * 4096),
+    )
+    .unwrap();
     let imported = import_region_chunk(loaded_region, SAVED_CHUNK, &mut reloaded_chunks).unwrap();
     assert!(imported.non_air_blocks > 0);
     for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
@@ -789,7 +793,10 @@ fn generated_chunk_document_saves_and_reloads_through_world_directory_paths() {
     paths.create_layout(&mut storage).unwrap();
 
     let mut generator = LegacyOverworldGenerator::new(3, LegacyWorldType::Default).unwrap();
-    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 16, 16 * 8192, 0).with_light_budget(16, 16 * 4096),
+    )
+    .unwrap();
     let handle = chunks.request_chunk(POSITION).unwrap();
     generator
         .populate_chunk_store(&mut chunks, handle, POSITION)
@@ -926,7 +933,10 @@ fn generated_chunk_document_saves_and_reloads_through_world_directory_paths() {
     );
     assert!(temp.0.join(region_paths.file()).is_file());
     assert!(!temp.0.join(region_paths.compaction_backup()).exists());
-    let mut restored = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let mut restored = ChunkStore::new(
+        ChunkStoreConfig::new(1, 16, 16 * 8192, 0).with_light_budget(16, 16 * 4096),
+    )
+    .unwrap();
     let imported = import_region_chunk(&region, POSITION, &mut restored).unwrap();
     for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
         restored.advance_lifecycle(imported.handle, next).unwrap();
@@ -1109,7 +1119,10 @@ fn creative_catalog_creates_selected_slot_and_reopens_it_without_touching_legacy
     let saved_chunk_position = ChunkPos::new(-1, -1);
     let mut generator =
         LegacyOverworldGenerator::new(selected_seed, LegacyWorldType::Default).unwrap();
-    let mut generated_chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let mut generated_chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 16, 16 * 8192, 0).with_light_budget(16, 16 * 4096),
+    )
+    .unwrap();
     let generated_handle = generated_chunks
         .request_chunk(saved_chunk_position)
         .unwrap();
@@ -1199,7 +1212,10 @@ fn creative_catalog_creates_selected_slot_and_reopens_it_without_touching_legacy
         )
         .unwrap()
         .unwrap();
-    let mut reopened_chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 0)).unwrap();
+    let mut reopened_chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 16, 16 * 8192, 0).with_light_budget(16, 16 * 4096),
+    )
+    .unwrap();
     let imported =
         import_region_chunk(&saved_region, saved_chunk_position, &mut reopened_chunks).unwrap();
     for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {

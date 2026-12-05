@@ -20,6 +20,8 @@ pub enum SectionArrayField {
     Blocks,
     Data,
     Add,
+    BlockLight,
+    SkyLight,
 }
 
 /// Invalid fields in the legacy `Level/Sections` chunk schema.
@@ -101,6 +103,8 @@ struct SectionData<'a> {
     blocks: &'a [u8],
     data: &'a [u8],
     add: Option<&'a [u8]>,
+    block_light: &'a [u8],
+    sky_light: &'a [u8],
 }
 
 /// Decodes one 1.5.2 Anvil record and fills its requested `ChunkStore` slot.
@@ -151,6 +155,12 @@ pub fn import_region_chunk(
                 chunks.load_block(handle, block, state)?;
                 non_air_blocks += 1;
             }
+            chunks.replace_section_lights(
+                handle,
+                section.y,
+                section.block_light,
+                section.sky_light,
+            )?;
         }
         Ok::<(), ChunkImportError>(())
     })();
@@ -249,11 +259,21 @@ fn parse_chunk_schema<'a>(
         if let Some(add) = add {
             check_array_length(SectionArrayField::Add, add.len(), NIBBLE_BYTES)?;
         }
+        let block_light = byte_array_field(section_fields, "BlockLight")?;
+        check_array_length(
+            SectionArrayField::BlockLight,
+            block_light.len(),
+            NIBBLE_BYTES,
+        )?;
+        let sky_light = byte_array_field(section_fields, "SkyLight")?;
+        check_array_length(SectionArrayField::SkyLight, sky_light.len(), NIBBLE_BYTES)?;
         parsed.push(SectionData {
             y,
             blocks,
             data,
             add,
+            block_light,
+            sky_light,
         });
     }
     Ok(parsed)

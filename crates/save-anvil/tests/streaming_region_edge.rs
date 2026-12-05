@@ -34,6 +34,8 @@ fn chunk_document(position: ChunkPos) -> NamedTag {
                             named("Y", Tag::Byte(2)),
                             named("Blocks", Tag::ByteArray(blocks)),
                             named("Data", Tag::ByteArray(vec![0; 2048])),
+                            named("BlockLight", Tag::ByteArray(vec![0; 2048])),
+                            named("SkyLight", Tag::ByteArray(vec![0; 2048])),
                         ])],
                     },
                 ),
@@ -108,12 +110,10 @@ fn staged_streaming_load_switches_signed_anvil_region_before_mesh_commit() {
             .collect::<Vec<_>>(),
     );
 
-    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
-        12,
-        12 * 16,
-        12 * 16 * VERTEX_BUDGET,
-        12,
-    ))
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(12, 12 * 16, 12 * 16 * VERTEX_BUDGET, 12)
+            .with_light_budget(12 * 16, 12 * 16 * 4096),
+    )
     .unwrap();
     let mut handles = Vec::with_capacity(12);
     for position in outgoing {
@@ -205,7 +205,7 @@ fn staged_streaming_load_switches_signed_anvil_region_before_mesh_commit() {
     );
     assert!(transition.commit(new_center));
 
-    for handle in handles.iter().copied().collect::<Vec<_>>() {
+    for &handle in &handles {
         if chunks.position(handle).unwrap().x == -3 {
             chunks.evict_clean(handle).unwrap();
         }
@@ -258,7 +258,10 @@ fn replacing_signed_region_cache_loads_chunk_from_new_region_bytes() {
         new_position
     ));
 
-    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * VERTEX_BUDGET, 1)).unwrap();
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 16, 16 * VERTEX_BUDGET, 1).with_light_budget(16, 16 * 4096),
+    )
+    .unwrap();
     chunks.request_chunk(new_chunk).unwrap();
     let report = import_region_chunk(cached.bytes(), new_chunk, &mut chunks).unwrap();
     advance_to_ready(&mut chunks, report.handle);

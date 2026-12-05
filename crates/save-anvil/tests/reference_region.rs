@@ -299,7 +299,10 @@ fn rewrites_a_vanilla_chunk_in_memory_and_preserves_metadata_and_lighting() {
     let (chunk_position, original_document) = selected.expect("vanilla region contains a chunk");
     let original_level_fields = vanilla_level_fields(&original_document);
 
-    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 32, 32 * 8192, 1).with_light_budget(32, 32 * 4096),
+    )
+    .unwrap();
     let imported = import_region_chunk(&region_snapshot, chunk_position, &mut chunks).unwrap();
     for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
         chunks.advance_lifecycle(imported.handle, next).unwrap();
@@ -432,7 +435,10 @@ fn rewrites_a_vanilla_chunk_in_memory_and_preserves_metadata_and_lighting() {
         assert_eq!(rewritten_preserved, original_preserved);
     }
 
-    let mut reloaded = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
+    let mut reloaded = ChunkStore::new(
+        ChunkStoreConfig::new(1, 32, 32 * 8192, 1).with_light_budget(32, 32 * 4096),
+    )
+    .unwrap();
     let reloaded_chunk =
         import_region_chunk(&copied_region, chunk_position, &mut reloaded).unwrap();
     assert_eq!(

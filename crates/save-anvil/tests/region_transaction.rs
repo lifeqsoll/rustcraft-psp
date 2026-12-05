@@ -507,7 +507,10 @@ fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
     assert_eq!(original_copy, initial_region());
     assert!(copied_world.get(JOURNAL_PATH).is_none());
 
-    let mut restored = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
+    let mut restored = ChunkStore::new(
+        ChunkStoreConfig::new(1, 32, 32 * 8192, 1).with_light_budget(32, 32 * 4096),
+    )
+    .unwrap();
     let first_import = import_region_chunk(&first_saved_region, TARGET, &mut restored).unwrap();
     assert_eq!(
         restored
@@ -564,7 +567,10 @@ fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
     .unwrap();
     let edited_region = copied_world.get(REGION_PATH).unwrap().to_vec();
 
-    let mut reloaded = ChunkStore::new(ChunkStoreConfig::new(1, 32, 32 * 8192, 1)).unwrap();
+    let mut reloaded = ChunkStore::new(
+        ChunkStoreConfig::new(1, 32, 32 * 8192, 1).with_light_budget(32, 32 * 4096),
+    )
+    .unwrap();
     let edited_import = import_region_chunk(&edited_region, TARGET, &mut reloaded).unwrap();
     assert_eq!(
         reloaded
@@ -586,7 +592,8 @@ fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
 fn seeded_base_terrain_anvil_records_roundtrip_with_computed_metadata() {
     const SEED: i64 = 3;
     const WINDOW_ORIGIN: ChunkPos = ChunkPos::new(-35, -3);
-    const WORLD_CONFIG: ChunkStoreConfig = ChunkStoreConfig::new(9, 9 * 16, 9 * 16 * 8192, 0);
+    const WORLD_CONFIG: ChunkStoreConfig =
+        ChunkStoreConfig::new(9, 9 * 16, 9 * 16 * 8192, 0).with_light_budget(9 * 16, 9 * 16 * 4096);
 
     let mut generator = LegacyOverworldGenerator::new(SEED, LegacyWorldType::Default).unwrap();
     let mut source = ChunkStore::new(WORLD_CONFIG).unwrap();
@@ -746,7 +753,8 @@ fn seeded_base_terrain_anvil_records_roundtrip_with_computed_metadata() {
 
 #[test]
 fn seeded_window_saves_dirty_chunks_before_reimport_across_signed_cardinal_edges() {
-    const CONFIG: ChunkStoreConfig = ChunkStoreConfig::new(12, 12 * 16, 12 * 16 * 8192, 0);
+    const CONFIG: ChunkStoreConfig = ChunkStoreConfig::new(12, 12 * 16, 12 * 16 * 8192, 0)
+        .with_light_budget(12 * 16, 12 * 16 * 4096);
     let initial_center = ChunkPos::new(-33, -1);
     let window = ChunkWindow::new(1).unwrap();
     let mut chunks = ChunkStore::new(CONFIG).unwrap();

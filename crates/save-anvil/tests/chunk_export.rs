@@ -37,6 +37,14 @@ fn export_document(export: &rustcraft_save_anvil::LegacyChunkBlockArrays) -> Nam
                     NbtString::from_utf8("Data"),
                     Tag::ByteArray(section.data.clone()),
                 ),
+                NamedTag::new(
+                    NbtString::from_utf8("BlockLight"),
+                    Tag::ByteArray(vec![0; 2048]),
+                ),
+                NamedTag::new(
+                    NbtString::from_utf8("SkyLight"),
+                    Tag::ByteArray(vec![0; 2048]),
+                ),
             ];
             if let Some(add) = &section.add {
                 fields.push(NamedTag::new(

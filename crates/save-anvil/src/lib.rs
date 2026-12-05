@@ -33,6 +33,7 @@ pub use block_light::{
 };
 pub use chunk_export::{
     ChunkExportError, LegacyChunkBlockArrays, LegacySectionBlockArrays, export_chunk_block_arrays,
+    export_chunk_light_arrays,
 };
 pub use chunk_import::{
     ChunkImportError, ChunkImportReport, ChunkSchemaError, SectionArrayField, import_region_chunk,

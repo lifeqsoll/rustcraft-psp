@@ -925,9 +925,12 @@ impl ChunkStore {
         self.lights.get(light_handle, channel, index)
     }
 
-    /// Replaces a section's packed BlockLight and SkyLight arrays atomically.
+    /// Loads or replaces a section's packed BlockLight and SkyLight arrays.
     /// Uniform channels are retained as one nibble; nonuniform channels use
     /// the vanilla 2048-byte nibble representation and count against the quota.
+    /// This single-section path does not mark the chunk dirty, so it can hydrate
+    /// arrays from Anvil before the chunk enters normal runtime relighting. Use
+    /// `replace_section_lights_many` for runtime propagation commits.
     pub fn replace_section_lights(
         &mut self,
         handle: ChunkHandle,
@@ -971,8 +974,8 @@ impl ChunkStore {
     /// Atomically replaces several packed light sections across resident chunks.
     ///
     /// Validation, quota checks, and all dense-channel allocations finish
-    /// before any section is changed. Each touched chunk's light revision is
-    /// advanced once after the batch commits.
+    /// before any section is changed. Each changed chunk's light revision is
+    /// advanced once and its persistent dirty flag is set after the batch commits.
     pub fn replace_section_lights_many(
         &mut self,
         updates: &[LightSectionUpdate<'_>],
@@ -1188,6 +1191,7 @@ impl ChunkStore {
                 .chunk_mut(update.chunk)
                 .expect("light batch chunk was prevalidated");
             chunk.light_revision += 1;
+            chunk.dirty = true;
         }
         Ok(())
     }
@@ -1213,6 +1217,18 @@ impl ChunkStore {
             return Ok(());
         };
         self.lights.copy(light_handle, block_light, sky_light)
+    }
+
+    /// Whether a section has any retained nonzero BlockLight or SkyLight.
+    pub fn section_has_light_storage(
+        &self,
+        handle: ChunkHandle,
+        section_y: u8,
+    ) -> Result<bool, ChunkError> {
+        if usize::from(section_y) >= SECTIONS_PER_CHUNK {
+            return Err(ChunkError::InvalidSectionY);
+        }
+        Ok(self.chunk(handle)?.light_sections[usize::from(section_y)].is_some())
     }
 
     /// Number of sections carrying runtime light data, including uniform sections.

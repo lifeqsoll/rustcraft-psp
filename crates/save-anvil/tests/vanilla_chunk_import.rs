@@ -53,8 +53,10 @@ fn imports_a_verified_vanilla_chunk_into_world_ready_chunk_store() {
                     RegionChunkPos::new(local_x, local_z).unwrap(),
                 )
                 .unwrap();
-                let mut chunks =
-                    ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 1)).unwrap();
+                let mut chunks = ChunkStore::new(
+                    ChunkStoreConfig::new(1, 16, 16 * 8192, 1).with_light_budget(16, 16 * 4096),
+                )
+                .unwrap();
                 let report = import_region_chunk(&bytes, position, &mut chunks)
                     .expect("decode actual saved chunk into ChunkStore");
                 assert_eq!(report.position, position);
@@ -112,8 +114,10 @@ fn imports_a_verified_vanilla_chunk_into_world_ready_chunk_store() {
                     report.section_count, report.non_air_blocks, report.sections_with_add,
                 );
 
-                let mut nearby =
-                    ChunkStore::new(ChunkStoreConfig::new(4, 64, 64 * 8192, 4)).unwrap();
+                let mut nearby = ChunkStore::new(
+                    ChunkStoreConfig::new(4, 64, 64 * 8192, 4).with_light_budget(64, 64 * 4096),
+                )
+                .unwrap();
                 let mut nearby_chunks = Vec::new();
                 for dz in 0..2 {
                     for dx in 0..2 {
@@ -176,7 +180,10 @@ fn profiles_a_verified_saved_radius_one_window() {
     };
     let bytes = std::fs::read(&path).expect("read verified region without modifying it");
     let center = ChunkPos::new(-24, -21);
-    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(9, 144, 9 * 16 * 8192, 9)).unwrap();
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(9, 144, 9 * 16 * 8192, 9).with_light_budget(9 * 16, 9 * 16 * 4096),
+    )
+    .unwrap();
     let mut handles = Vec::new();
 
     for z in (center.z - 1)..=(center.z + 1) {
