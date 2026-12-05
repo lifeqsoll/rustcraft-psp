@@ -466,6 +466,7 @@ impl TextureTile {
                 | BlockTextureFace::East => Self::BookshelfSide,
             }),
             19 => Some(Self::Sponge),
+            22 => Some(Self::LapisBlock),
             48 => Some(Self::MossyCobblestone),
             49 => Some(Self::Obsidian),
             58 => Some(match face {
