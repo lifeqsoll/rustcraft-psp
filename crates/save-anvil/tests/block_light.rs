@@ -39,6 +39,7 @@ fn reference_input(
         "torch" => {}
         "glowstone" => {}
         "lava" => {}
+        "redstone_ore" => {}
         "torch_water" => set_block(&mut section, 9, 4, 8, 8),
         "torch_wall" => set_block(&mut section, 9, 4, 8, 1),
         _ => panic!("unknown fixture scenario {scenario}"),
@@ -48,6 +49,7 @@ fn reference_input(
             "torch" | "torch_water" | "torch_wall" => 50,
             "glowstone" => 89,
             "lava" => 10,
+            "redstone_ore" => 74,
             _ => unreachable!(),
         };
         set_block(&mut section, 8, 4, 8, source);
@@ -94,6 +96,36 @@ fn matches_original_1_5_2_block_light_placement_and_removal_samples() {
             assert_eq!(matched_samples, 245, "complete Java fixture set");
             assert!(lighting[0].sky_light.iter().all(|byte| *byte == 0x5a));
         }
+    }
+}
+
+#[test]
+fn matches_original_1_5_2_redstone_ore_block_light_placement_and_removal_samples() {
+    for (placed, stage) in [(true, "placed"), (false, "removed")] {
+        let (blocks, mut lighting) = reference_input("redstone_ore", placed);
+        rebuild_legacy_block_light(&blocks, &mut lighting).expect("valid oracle input");
+
+        let mut matched_samples = 0;
+        for line in FIXTURE.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let scenario = fields.next().unwrap();
+            let fixture_stage = fields.next().unwrap();
+            if scenario != "redstone_ore" || fixture_stage != stage {
+                continue;
+            }
+            let x = fields.next().unwrap().parse::<usize>().unwrap();
+            let y = fields.next().unwrap().parse::<usize>().unwrap();
+            let z = fields.next().unwrap().parse::<usize>().unwrap();
+            let expected = fields.next().unwrap().parse::<u8>().unwrap();
+            let actual = block_light_nibble(&lighting[0].block_light, block_index(y % 16, z, x));
+            assert_eq!(actual, expected, "redstone_ore/{stage} at ({x},{y},{z})");
+            matched_samples += 1;
+        }
+        assert_eq!(matched_samples, 245, "complete Java fixture set");
+        assert!(lighting[0].sky_light.iter().all(|byte| *byte == 0x5a));
     }
 }
 
