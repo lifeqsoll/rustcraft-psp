@@ -8,7 +8,7 @@ use crate::chunks::{
 };
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
 use crate::streaming::ChunkWindow;
-use crate::texture_atlas::TextureTile;
+use crate::texture_atlas::{BlockTextureFace, TextureTile};
 use crate::world::{BlockPos, ChunkPos};
 
 /// Safe upper bound for 24 exposed half-cell faces per block in a 2×2×2 shape.
@@ -461,7 +461,7 @@ fn shape_for_mesh_world(
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
-        0 | 8..=11 | 31 | 37 | 38 | 83 => BlockShape::EMPTY,
+        0 | 6 | 8..=11 | 31 | 37 | 38 | 83 => BlockShape::EMPTY,
         1
         | 2
         | 3
@@ -499,6 +499,10 @@ fn shape_for_mesh_world(
 
 fn crossed_plant_material(state: BlockState) -> Option<(TextureTile, u32)> {
     match state.legacy_id().raw() {
+        6 | 37 | 38 => Some((
+            TextureTile::for_block_state_face(state, BlockTextureFace::Side)?,
+            0xffff_ffff,
+        )),
         31 => {
             // TallPlantBlock stores dead bush, tall grass, then fern. Metadata
             // above the icon list clamps to the first sprite in 1.5.2.
@@ -515,8 +519,6 @@ fn crossed_plant_material(state: BlockState) -> Option<(TextureTile, u32)> {
             Some((texture, color))
         }
         83 => Some((TextureTile::Reeds, 0xffff_ffff)),
-        37 => Some((TextureTile::YellowFlower, 0xffff_ffff)),
-        38 => Some((TextureTile::RedFlower, 0xffff_ffff)),
         _ => None,
     }
 }

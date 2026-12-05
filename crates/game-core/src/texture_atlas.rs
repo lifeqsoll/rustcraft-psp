@@ -72,6 +72,10 @@ pub enum TextureTile {
     Glowstone = 65,
     YellowFlower = 66,
     RedFlower = 67,
+    OakSapling = 68,
+    SpruceSapling = 69,
+    BirchSapling = 70,
+    JungleSapling = 71,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -137,7 +141,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 72] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -206,6 +210,10 @@ impl TextureTile {
         Self::Glowstone,
         Self::YellowFlower,
         Self::RedFlower,
+        Self::OakSapling,
+        Self::SpruceSapling,
+        Self::BirchSapling,
+        Self::JungleSapling,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -273,6 +281,12 @@ impl TextureTile {
                 3 => Some(Self::JunglePlanks),
                 _ => Some(Self::OakPlanks),
             },
+            6 => Some(match metadata & 3 {
+                1 => Self::SpruceSapling,
+                2 => Self::BirchSapling,
+                3 => Self::JungleSapling,
+                _ => Self::OakSapling,
+            }),
             7 => Some(Self::Bedrock),
             12 => Some(Self::Sand),
             13 => Some(Self::Gravel),
@@ -427,6 +441,10 @@ impl TextureTile {
             Self::Glowstone => "lightgem",
             Self::YellowFlower => "yellow_flower",
             Self::RedFlower => "red_flower",
+            Self::OakSapling => "oak_sapling",
+            Self::SpruceSapling => "spruce_sapling",
+            Self::BirchSapling => "birch_sapling",
+            Self::JungleSapling => "jungle_sapling",
         }
     }
 
@@ -514,5 +532,28 @@ mod tests {
             ),
             Some(TextureTile::RedFlower)
         );
+    }
+
+    #[test]
+    fn sapling_metadata_uses_original_species_sprites_and_growth_mask() {
+        use crate::blocks::BlockState;
+
+        for (metadata, tile) in [
+            (0_u16, TextureTile::OakSapling),
+            (1, TextureTile::SpruceSapling),
+            (2, TextureTile::BirchSapling),
+            (3, TextureTile::JungleSapling),
+        ] {
+            let state = BlockState::from_raw(6 | (metadata << 12));
+            let growing_state = BlockState::from_raw(6 | ((metadata | 8) << 12));
+            assert_eq!(
+                TextureTile::for_block_state_face(state, super::BlockTextureFace::Top),
+                Some(tile)
+            );
+            assert_eq!(
+                TextureTile::for_block_state_face(growing_state, super::BlockTextureFace::Top),
+                Some(tile)
+            );
+        }
     }
 }

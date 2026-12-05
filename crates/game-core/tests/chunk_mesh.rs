@@ -973,6 +973,54 @@ fn yellow_and_red_flowers_use_original_cutout_sprites_and_plant_geometry() {
 }
 
 #[test]
+fn sapling_species_use_original_cutout_sprites_and_crossed_planes() {
+    use rustcraft_core::texture_atlas::TextureTile;
+
+    let mut chunks = store(1, 2, 16_384);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let variants = [
+        (0_u16, TextureTile::OakSapling, BlockPos::new(1, 2, 1)),
+        (1, TextureTile::SpruceSapling, BlockPos::new(3, 2, 1)),
+        (2, TextureTile::BirchSapling, BlockPos::new(5, 2, 1)),
+        (3, TextureTile::JungleSapling, BlockPos::new(7, 2, 1)),
+    ];
+    for (metadata, _, position) in variants {
+        chunks
+            .set_block(position, BlockState::from_raw(6 | (metadata << 12)))
+            .unwrap();
+    }
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 8192).unwrap();
+    assert!(mesh.vertices().is_empty());
+    assert_eq!(mesh.cutout_vertices().len(), 96);
+
+    for (_, tile, position) in variants {
+        let vertices: Vec<_> = mesh
+            .cutout_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture == tile)
+            .collect();
+        assert_eq!(vertices.len(), 24);
+        assert!(vertices.iter().all(|vertex| vertex.color == 0xffff_ffff));
+
+        let x = (position.x - mesh.origin().x) as f32;
+        let y = (position.y - mesh.origin().y) as f32;
+        let z = (position.z - mesh.origin().z) as f32;
+        for vertex in vertices {
+            let local_x = vertex.position[0] - x;
+            let local_z = vertex.position[2] - z;
+            assert!(
+                (local_x - local_z).abs() < 1e-6 || (local_x + local_z - 1.0).abs() < 1e-6,
+                "sapling vertex is outside the mapped crossed planes: {:?}",
+                vertex.position
+            );
+            assert!((y..=y + 1.0).contains(&vertex.position[1]));
+        }
+    }
+}
+
+#[test]
 fn negative_chunk_mesh_uses_signed_world_origin_and_local_vertices() {
     let mut chunks = store(1, 1, 8192);
     let handle = chunks.request_chunk(ChunkPos::new(-1, -1)).unwrap();

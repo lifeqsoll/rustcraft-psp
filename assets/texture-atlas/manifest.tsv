@@ -68,3 +68,7 @@
 65	lightgem	copy	textures/blocks/lightgem.png
 66	yellow_flower	copy	textures/blocks/flower.png
 67	red_flower	copy	textures/blocks/rose.png
+68	oak_sapling	copy	textures/blocks/sapling.png
+69	spruce_sapling	copy	textures/blocks/sapling_spruce.png
+70	birch_sapling	copy	textures/blocks/sapling_birch.png
+71	jungle_sapling	copy	textures/blocks/sapling_jungle.png
