@@ -2278,6 +2278,31 @@ fn incremental_chunk_mesh_enforces_total_budget_without_partial_append() {
 }
 
 #[test]
+fn incremental_chunk_mesh_reports_reserved_vertex_capacity_bytes() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+    let window = rustcraft_core::streaming::ChunkWindow::new(0).unwrap();
+
+    let mesh = ChunkMesh::build_in_window_y_range(
+        &chunks,
+        handle,
+        0,
+        8192,
+        ChunkMeshYRange::new(1, 2),
+        window,
+        ChunkPos::new(0, 0),
+    )
+    .unwrap();
+
+    assert!(mesh.memory_bytes() >= core::mem::size_of_val(mesh.vertices()));
+    assert!(mesh.memory_bytes() > core::mem::size_of_val(mesh.vertices()));
+}
+
+#[test]
 fn isolated_wood_fence_uses_reserved_cutout_tile_and_center_post() {
     let mesh = build_fence_scene(&[(BlockPos::new(1, 1, 1), 85)])
         .expect("legacy wood fence must produce connected fence geometry");

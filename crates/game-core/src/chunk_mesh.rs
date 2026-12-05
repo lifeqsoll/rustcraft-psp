@@ -220,6 +220,15 @@ impl ChunkMesh {
         self.local_y_end
     }
 
+    /// Heap bytes reserved by the three render-pass vertex vectors.
+    pub fn memory_bytes(&self) -> usize {
+        self.vertices
+            .capacity()
+            .saturating_add(self.cutout_vertices.capacity())
+            .saturating_add(self.translucent_vertices.capacity())
+            .saturating_mul(core::mem::size_of::<MeshVertex>())
+    }
+
     fn build_inner(
         chunks: &ChunkStore,
         handle: ChunkHandle,

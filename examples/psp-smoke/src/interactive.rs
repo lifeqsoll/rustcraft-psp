@@ -2324,10 +2324,16 @@ fn sync_heap_usage(
         .region_cache
         .as_ref()
         .map_or(0, |cache| cache.bytes().len() as u64);
+    let pending_mesh_bytes = world
+        .pending_mesh_build
+        .as_ref()
+        .and_then(|pending| pending.mesh.as_ref())
+        .map_or(0, |mesh| mesh.memory_bytes() as u64);
     let expected = renderer_bytes
         .checked_add(world.chunks.section_bytes() as u64)
         .and_then(|bytes| bytes.checked_add(world.chunks.light_bytes() as u64))
         .and_then(|bytes| bytes.checked_add(region_bytes))
+        .and_then(|bytes| bytes.checked_add(pending_mesh_bytes))
         .ok_or_else(|| invalid_error(Operation::Heap))?;
     let accounted = heap.current_bytes();
     if expected > accounted {
