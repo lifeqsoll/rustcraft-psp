@@ -30,6 +30,7 @@ pub enum LegacyBlockLightError {
     UnregisteredBlockId { section_y: u8, block_id: u16 },
     TooManyChunks,
     DuplicateChunkPosition(ChunkPos),
+    InvalidSectionSet,
     AllocationFailed,
 }
 
@@ -48,10 +49,472 @@ impl<'a> LegacyBlockLightChunk<'a> {
     }
 }
 
-struct ValidatedBlockLightChunk<'a> {
+struct ValidatedBlockLightChunk {
     position: ChunkPos,
-    block_sections: [Option<&'a LegacySectionBlockArrays>; SECTION_COUNT],
+    block_sections: [Option<usize>; SECTION_COUNT],
     lighting_indices: [Option<usize>; SECTION_COUNT],
+}
+
+/// Read/write access to a stable set of block and light arrays during a rebuild.
+///
+/// Implementations must keep block contents, chunk positions, and section
+/// layout unchanged until the rebuild completes. Runtime callers should check
+/// their chunk revisions before publishing the result.
+pub trait LegacyBlockLightChunkAccess {
+    fn chunk_count(&self) -> usize;
+    fn block_arrays(&self, chunk_index: usize) -> &LegacyChunkBlockArrays;
+    fn lighting_arrays(&self, chunk_index: usize) -> &[LegacySectionLightArrays];
+    fn lighting_arrays_mut(&mut self, chunk_index: usize) -> &mut [LegacySectionLightArrays];
+}
+
+impl LegacyBlockLightChunkAccess for [LegacyBlockLightChunk<'_>] {
+    fn chunk_count(&self) -> usize {
+        self.len()
+    }
+
+    fn block_arrays(&self, chunk_index: usize) -> &LegacyChunkBlockArrays {
+        self[chunk_index].blocks
+    }
+
+    fn lighting_arrays(&self, chunk_index: usize) -> &[LegacySectionLightArrays] {
+        self[chunk_index].lighting
+    }
+
+    fn lighting_arrays_mut(&mut self, chunk_index: usize) -> &mut [LegacySectionLightArrays] {
+        self[chunk_index].lighting
+    }
+}
+
+/// Current work phase of a cooperative block-light rebuild.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyBlockLightPhase {
+    SnapshotBlocks,
+    SnapshotLight,
+    ValidateBlocks,
+    ClearLight,
+    SeedEmitters,
+    Propagate,
+    Complete,
+}
+
+/// Progress made by one bounded call to [`LegacyBlockLightRebuild::step`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LegacyBlockLightProgress {
+    pub phase: LegacyBlockLightPhase,
+    pub processed_operations: usize,
+    pub complete: bool,
+}
+
+/// Resumable exact 1.5.2 block-light rebuild state.
+///
+/// A work operation is one validated block cell, one cleared light byte, one
+/// seeded emitter, or one propagated queue position. Queue allocation and
+/// structural validation happen before the first call can mutate light data.
+pub struct LegacyBlockLightRebuild {
+    chunks: Vec<ValidatedBlockLightChunk>,
+    queue: VecDeque<u32>,
+    queued: Vec<u8>,
+    phase: LegacyBlockLightPhase,
+    scan_chunk: usize,
+    scan_section_y: usize,
+    scan_cell: usize,
+    clear_chunk: usize,
+    clear_section_y: usize,
+    clear_byte: usize,
+    seeds_remaining: usize,
+}
+
+impl LegacyBlockLightRebuild {
+    /// Validates array shape and allocates all bounded scratch before mutation.
+    /// Block IDs are validated incrementally by [`Self::step`].
+    pub fn new<C: LegacyBlockLightChunkAccess + ?Sized>(
+        chunks: &C,
+    ) -> Result<Self, LegacyBlockLightError> {
+        let chunk_count = chunks.chunk_count();
+        if chunk_count > MAX_LOADED_CHUNKS {
+            return Err(LegacyBlockLightError::TooManyChunks);
+        }
+
+        let mut validated = Vec::<ValidatedBlockLightChunk>::new();
+        validated
+            .try_reserve_exact(chunk_count)
+            .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
+        let mut queue_capacity = 0_usize;
+        for chunk_index in 0..chunk_count {
+            let blocks = chunks.block_arrays(chunk_index);
+            let position = blocks.position;
+            if validated.iter().any(|prior| prior.position == position) {
+                return Err(LegacyBlockLightError::DuplicateChunkPosition(position));
+            }
+            let mut block_sections = [None; SECTION_COUNT];
+            for (index, section) in blocks.sections.iter().enumerate() {
+                let section_y = usize::from(section.y);
+                if section_y >= SECTION_COUNT {
+                    return Err(LegacyBlockLightError::InvalidBlockSectionY(section.y));
+                }
+                if block_sections[section_y].is_some() {
+                    return Err(LegacyBlockLightError::DuplicateBlockSection(section.y));
+                }
+                if section.blocks.len() != SECTION_BLOCK_COUNT
+                    || section.data.len() != NIBBLE_BYTES
+                    || section
+                        .add
+                        .as_ref()
+                        .is_some_and(|array| array.len() != NIBBLE_BYTES)
+                {
+                    return Err(LegacyBlockLightError::InvalidBlockArrayLength(section.y));
+                }
+                block_sections[section_y] = Some(index);
+            }
+
+            let lighting = chunks.lighting_arrays(chunk_index);
+            let mut lighting_indices = [None; SECTION_COUNT];
+            for (index, section) in lighting.iter().enumerate() {
+                let section_y = usize::from(section.y);
+                if section_y >= SECTION_COUNT {
+                    return Err(LegacyBlockLightError::InvalidLightingSectionY(section.y));
+                }
+                if lighting_indices[section_y].is_some() {
+                    return Err(LegacyBlockLightError::DuplicateLightingSection(section.y));
+                }
+                if block_sections[section_y].is_none() {
+                    return Err(LegacyBlockLightError::UnexpectedLightingSection(section.y));
+                }
+                if section.block_light.len() != NIBBLE_BYTES
+                    || section.sky_light.len() != NIBBLE_BYTES
+                {
+                    return Err(LegacyBlockLightError::InvalidLightingArrayLength(section.y));
+                }
+                lighting_indices[section_y] = Some(index);
+            }
+            for (section_y, section) in block_sections.iter().enumerate() {
+                if section.is_some() && lighting_indices[section_y].is_none() {
+                    return Err(LegacyBlockLightError::MissingLightingSection(
+                        section_y as u8,
+                    ));
+                }
+            }
+            queue_capacity = queue_capacity
+                .checked_add(
+                    blocks
+                        .sections
+                        .len()
+                        .checked_mul(SECTION_BLOCK_COUNT)
+                        .ok_or(LegacyBlockLightError::AllocationFailed)?,
+                )
+                .ok_or(LegacyBlockLightError::AllocationFailed)?;
+            validated.push(ValidatedBlockLightChunk {
+                position,
+                block_sections,
+                lighting_indices,
+            });
+        }
+
+        let max_positions = chunk_count
+            .checked_mul(CELLS_PER_CHUNK)
+            .ok_or(LegacyBlockLightError::AllocationFailed)?;
+        let mut queue = VecDeque::<u32>::new();
+        queue
+            .try_reserve(queue_capacity)
+            .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
+        let queued_bytes = max_positions.div_ceil(8);
+        let mut queued = Vec::new();
+        queued
+            .try_reserve_exact(queued_bytes)
+            .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
+        queued.resize(queued_bytes, 0_u8);
+
+        Ok(Self {
+            chunks: validated,
+            queue,
+            queued,
+            phase: if chunk_count == 0 {
+                LegacyBlockLightPhase::Complete
+            } else {
+                LegacyBlockLightPhase::ValidateBlocks
+            },
+            scan_chunk: 0,
+            scan_section_y: 0,
+            scan_cell: 0,
+            clear_chunk: 0,
+            clear_section_y: 0,
+            clear_byte: 0,
+            seeds_remaining: 0,
+        })
+    }
+
+    pub const fn phase(&self) -> LegacyBlockLightPhase {
+        self.phase
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        matches!(self.phase, LegacyBlockLightPhase::Complete)
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.chunks
+            .capacity()
+            .saturating_mul(core::mem::size_of::<ValidatedBlockLightChunk>())
+            .saturating_add(
+                self.queue
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<u32>()),
+            )
+            .saturating_add(self.queued.capacity())
+    }
+
+    /// Advances at most `operation_budget` deterministic work operations.
+    pub fn step<C: LegacyBlockLightChunkAccess + ?Sized>(
+        &mut self,
+        chunks: &mut C,
+        operation_budget: usize,
+    ) -> Result<LegacyBlockLightProgress, LegacyBlockLightError> {
+        self.ensure_layout(chunks)?;
+        let mut processed_operations = 0;
+        while processed_operations < operation_budget && !self.is_complete() {
+            match self.phase {
+                LegacyBlockLightPhase::SnapshotBlocks | LegacyBlockLightPhase::SnapshotLight => {
+                    return Err(LegacyBlockLightError::InvalidSectionSet);
+                }
+                LegacyBlockLightPhase::ValidateBlocks => {
+                    if self.scan_chunk == self.chunks.len() {
+                        self.seeds_remaining = self.queue.len();
+                        self.phase = LegacyBlockLightPhase::ClearLight;
+                        continue;
+                    }
+                    while self.scan_section_y < SECTION_COUNT
+                        && self.chunks[self.scan_chunk].block_sections[self.scan_section_y]
+                            .is_none()
+                    {
+                        self.scan_section_y += 1;
+                        self.scan_cell = 0;
+                    }
+                    if self.scan_section_y == SECTION_COUNT {
+                        self.scan_chunk += 1;
+                        self.scan_section_y = 0;
+                        self.scan_cell = 0;
+                        continue;
+                    }
+                    let section_y = self.scan_section_y;
+                    let section_index = self.chunks[self.scan_chunk].block_sections[section_y]
+                        .expect("present block section checked above");
+                    let section = &chunks.block_arrays(self.scan_chunk).sections[section_index];
+                    let block_id = block_id_at(section, self.scan_cell);
+                    let properties = properties_for(block_id, section.y)?;
+                    if properties.light_emission != 0 {
+                        let encoded = self.scan_chunk * CELLS_PER_CHUNK
+                            + section_y * SECTION_BLOCK_COUNT
+                            + self.scan_cell;
+                        self.queue.push_back(encoded as u32);
+                        set_queued(&mut self.queued, encoded, true);
+                    }
+                    self.scan_cell += 1;
+                    if self.scan_cell == SECTION_BLOCK_COUNT {
+                        self.scan_cell = 0;
+                        self.scan_section_y += 1;
+                    }
+                    processed_operations += 1;
+                }
+                LegacyBlockLightPhase::ClearLight => {
+                    if self.clear_chunk == self.chunks.len() {
+                        self.phase = LegacyBlockLightPhase::SeedEmitters;
+                        continue;
+                    }
+                    while self.clear_section_y < SECTION_COUNT
+                        && self.chunks[self.clear_chunk].lighting_indices[self.clear_section_y]
+                            .is_none()
+                    {
+                        self.clear_section_y += 1;
+                        self.clear_byte = 0;
+                    }
+                    if self.clear_section_y == SECTION_COUNT {
+                        self.clear_chunk += 1;
+                        self.clear_section_y = 0;
+                        self.clear_byte = 0;
+                        continue;
+                    }
+                    let light_index = self.chunks[self.clear_chunk].lighting_indices
+                        [self.clear_section_y]
+                        .expect("present light section checked above");
+                    chunks.lighting_arrays_mut(self.clear_chunk)[light_index].block_light
+                        [self.clear_byte] = 0;
+                    self.clear_byte += 1;
+                    if self.clear_byte == NIBBLE_BYTES {
+                        self.clear_byte = 0;
+                        self.clear_section_y += 1;
+                    }
+                    processed_operations += 1;
+                }
+                LegacyBlockLightPhase::SeedEmitters => {
+                    if self.seeds_remaining == 0 {
+                        self.phase = LegacyBlockLightPhase::Propagate;
+                        continue;
+                    }
+                    let encoded =
+                        self.queue.pop_front().expect("seed count matches queue") as usize;
+                    let (chunk_index, section_y, local_index) = decode_position(encoded);
+                    let block_section_index = self.chunks[chunk_index].block_sections[section_y]
+                        .expect("queued emitter belongs to a loaded section");
+                    let block_section =
+                        &chunks.block_arrays(chunk_index).sections[block_section_index];
+                    let emission =
+                        properties_for(block_id_at(block_section, local_index), block_section.y)?
+                            .light_emission;
+                    let light_index = self.chunks[chunk_index].lighting_indices[section_y]
+                        .expect("block/light section pair validated");
+                    set_nibble(
+                        &mut chunks.lighting_arrays_mut(chunk_index)[light_index].block_light,
+                        local_index,
+                        emission,
+                    );
+                    self.queue.push_back(encoded as u32);
+                    self.seeds_remaining -= 1;
+                    processed_operations += 1;
+                }
+                LegacyBlockLightPhase::Propagate => {
+                    let Some(encoded_position) = self.queue.pop_front() else {
+                        self.phase = LegacyBlockLightPhase::Complete;
+                        continue;
+                    };
+                    let encoded_position = encoded_position as usize;
+                    set_queued(&mut self.queued, encoded_position, false);
+                    let (chunk_index, section_y, block_index) = decode_position(encoded_position);
+                    let y = section_y * 16 + block_index / COLUMN_SIZE;
+                    let local_column = block_index % COLUMN_SIZE;
+                    let z = local_column / 16;
+                    let x = local_column % 16;
+                    let light_index = self.chunks[chunk_index].lighting_indices[section_y]
+                        .expect("queued light position belongs to a supplied section");
+                    let local_index = block_index;
+                    let light = get_nibble(
+                        &chunks.lighting_arrays(chunk_index)[light_index].block_light,
+                        local_index,
+                    );
+                    if light > 1 {
+                        for (next_x, next_y, next_z) in neighbors(x, y, z) {
+                            let Some((target_chunk, target_x, target_y, target_z)) =
+                                locate_neighbor(
+                                    self.chunks[chunk_index].position,
+                                    next_x,
+                                    next_y,
+                                    next_z,
+                                    &self.chunks,
+                                )
+                            else {
+                                continue;
+                            };
+                            let target_section_y = target_y / 16;
+                            let Some(target_block_index) =
+                                self.chunks[target_chunk].block_sections[target_section_y]
+                            else {
+                                continue;
+                            };
+                            let Some(target_light_index) =
+                                self.chunks[target_chunk].lighting_indices[target_section_y]
+                            else {
+                                continue;
+                            };
+                            let target_section =
+                                &chunks.block_arrays(target_chunk).sections[target_block_index];
+                            let target_index =
+                                (target_y % 16) * COLUMN_SIZE + target_z * 16 + target_x;
+                            let properties = properties_for(
+                                block_id_at(target_section, target_index),
+                                target_section.y,
+                            )?;
+                            if properties.light_opacity >= 15 && properties.light_emission == 0 {
+                                continue;
+                            }
+                            let attenuation = if properties.light_opacity >= 15 {
+                                1
+                            } else {
+                                properties.light_opacity.max(1)
+                            };
+                            let candidate = light.saturating_sub(attenuation);
+                            let target_light = get_nibble(
+                                &chunks.lighting_arrays(target_chunk)[target_light_index]
+                                    .block_light,
+                                target_index,
+                            );
+                            if candidate > target_light {
+                                set_nibble(
+                                    &mut chunks.lighting_arrays_mut(target_chunk)
+                                        [target_light_index]
+                                        .block_light,
+                                    target_index,
+                                    candidate,
+                                );
+                                let target_position = target_chunk * CELLS_PER_CHUNK
+                                    + target_y * COLUMN_SIZE
+                                    + target_z * 16
+                                    + target_x;
+                                if !is_queued(&self.queued, target_position) {
+                                    self.queue.push_back(target_position as u32);
+                                    set_queued(&mut self.queued, target_position, true);
+                                }
+                            }
+                        }
+                    }
+                    processed_operations += 1;
+                }
+                LegacyBlockLightPhase::Complete => {}
+            }
+        }
+
+        Ok(LegacyBlockLightProgress {
+            phase: self.phase,
+            processed_operations,
+            complete: self.is_complete(),
+        })
+    }
+
+    fn ensure_layout<C: LegacyBlockLightChunkAccess + ?Sized>(
+        &self,
+        chunks: &C,
+    ) -> Result<(), LegacyBlockLightError> {
+        if chunks.chunk_count() != self.chunks.len() {
+            return Err(LegacyBlockLightError::InvalidSectionSet);
+        }
+        for (chunk_index, expected) in self.chunks.iter().enumerate() {
+            let blocks = chunks.block_arrays(chunk_index);
+            if blocks.position != expected.position
+                || blocks.sections.len() != expected.block_sections.iter().flatten().count()
+            {
+                return Err(LegacyBlockLightError::InvalidSectionSet);
+            }
+            for (section_y, section_index) in expected.block_sections.iter().enumerate() {
+                if let Some(section_index) = section_index
+                    && blocks.sections.get(*section_index).is_none_or(|section| {
+                        usize::from(section.y) != section_y
+                            || section.blocks.len() != SECTION_BLOCK_COUNT
+                            || section.data.len() != NIBBLE_BYTES
+                            || section
+                                .add
+                                .as_ref()
+                                .is_some_and(|array| array.len() != NIBBLE_BYTES)
+                    })
+                {
+                    return Err(LegacyBlockLightError::InvalidSectionSet);
+                }
+            }
+            let lighting = chunks.lighting_arrays(chunk_index);
+            if lighting.len() != expected.lighting_indices.iter().flatten().count() {
+                return Err(LegacyBlockLightError::InvalidSectionSet);
+            }
+            for (section_y, section_index) in expected.lighting_indices.iter().enumerate() {
+                if let Some(section_index) = section_index
+                    && lighting.get(*section_index).is_none_or(|section| {
+                        usize::from(section.y) != section_y
+                            || section.block_light.len() != NIBBLE_BYTES
+                            || section.sky_light.len() != NIBBLE_BYTES
+                    })
+                {
+                    return Err(LegacyBlockLightError::InvalidSectionSet);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Rebuild BlockLight from the original 1.5.2 registry properties in one chunk.
@@ -78,212 +541,19 @@ pub fn rebuild_legacy_block_light(
 pub fn rebuild_legacy_block_light_chunks(
     chunks: &mut [LegacyBlockLightChunk<'_>],
 ) -> Result<(), LegacyBlockLightError> {
-    if chunks.len() > MAX_LOADED_CHUNKS {
-        return Err(LegacyBlockLightError::TooManyChunks);
+    let mut rebuild = LegacyBlockLightRebuild::new(chunks)?;
+    while !rebuild.is_complete() {
+        rebuild.step(chunks, usize::MAX)?;
     }
-    if chunks.is_empty() {
-        return Ok(());
-    }
-
-    let mut validated = Vec::<ValidatedBlockLightChunk<'_>>::new();
-    validated
-        .try_reserve_exact(chunks.len())
-        .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
-    let mut queue_capacity = 0_usize;
-    for chunk in chunks.iter() {
-        let position = chunk.blocks.position;
-        if validated.iter().any(|prior| prior.position == position) {
-            return Err(LegacyBlockLightError::DuplicateChunkPosition(position));
-        }
-        let mut block_sections: [Option<&LegacySectionBlockArrays>; SECTION_COUNT] =
-            [None; SECTION_COUNT];
-        for section in &chunk.blocks.sections {
-            let section_y = usize::from(section.y);
-            if section_y >= SECTION_COUNT {
-                return Err(LegacyBlockLightError::InvalidBlockSectionY(section.y));
-            }
-            if block_sections[section_y].is_some() {
-                return Err(LegacyBlockLightError::DuplicateBlockSection(section.y));
-            }
-            if section.blocks.len() != SECTION_BLOCK_COUNT
-                || section.data.len() != NIBBLE_BYTES
-                || section
-                    .add
-                    .as_ref()
-                    .is_some_and(|array| array.len() != NIBBLE_BYTES)
-            {
-                return Err(LegacyBlockLightError::InvalidBlockArrayLength(section.y));
-            }
-            for index in 0..SECTION_BLOCK_COUNT {
-                properties_for(block_id_at(section, index), section.y)?;
-            }
-            block_sections[section_y] = Some(section);
-        }
-
-        let mut lighting_indices = [None; SECTION_COUNT];
-        for (index, section) in chunk.lighting.iter().enumerate() {
-            let section_y = usize::from(section.y);
-            if section_y >= SECTION_COUNT {
-                return Err(LegacyBlockLightError::InvalidLightingSectionY(section.y));
-            }
-            if lighting_indices[section_y].is_some() {
-                return Err(LegacyBlockLightError::DuplicateLightingSection(section.y));
-            }
-            if block_sections[section_y].is_none() {
-                return Err(LegacyBlockLightError::UnexpectedLightingSection(section.y));
-            }
-            if section.block_light.len() != NIBBLE_BYTES || section.sky_light.len() != NIBBLE_BYTES
-            {
-                return Err(LegacyBlockLightError::InvalidLightingArrayLength(section.y));
-            }
-            lighting_indices[section_y] = Some(index);
-        }
-        for (section_y, section) in block_sections.iter().enumerate() {
-            if section.is_some() && lighting_indices[section_y].is_none() {
-                return Err(LegacyBlockLightError::MissingLightingSection(
-                    section_y as u8,
-                ));
-            }
-        }
-        queue_capacity = queue_capacity
-            .checked_add(
-                chunk
-                    .blocks
-                    .sections
-                    .len()
-                    .checked_mul(SECTION_BLOCK_COUNT)
-                    .ok_or(LegacyBlockLightError::AllocationFailed)?,
-            )
-            .ok_or(LegacyBlockLightError::AllocationFailed)?;
-        validated.push(ValidatedBlockLightChunk {
-            position,
-            block_sections,
-            lighting_indices,
-        });
-    }
-
-    let max_positions = chunks
-        .len()
-        .checked_mul(CELLS_PER_CHUNK)
-        .ok_or(LegacyBlockLightError::AllocationFailed)?;
-    let mut queue = VecDeque::<u32>::new();
-    queue
-        .try_reserve_exact(queue_capacity)
-        .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
-    let queued_bytes = max_positions.div_ceil(8);
-    let mut queued = Vec::new();
-    queued
-        .try_reserve_exact(queued_bytes)
-        .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
-    queued.resize(queued_bytes, 0_u8);
-
-    for chunk in chunks.iter_mut() {
-        for section in chunk.lighting.iter_mut() {
-            section.block_light.fill(0);
-        }
-    }
-    for (chunk_index, chunk) in chunks.iter_mut().enumerate() {
-        for (section_y, section) in validated[chunk_index].block_sections.iter().enumerate() {
-            let Some(section) = section else {
-                continue;
-            };
-            let light_index = validated[chunk_index].lighting_indices[section_y]
-                .expect("validated block/light section pairing");
-            for index in 0..SECTION_BLOCK_COUNT {
-                let properties = properties_for(block_id_at(section, index), section.y)?;
-                if properties.light_emission == 0 {
-                    continue;
-                }
-                set_nibble(
-                    &mut chunk.lighting[light_index].block_light,
-                    index,
-                    properties.light_emission,
-                );
-                let local_position = section_y * SECTION_BLOCK_COUNT + index;
-                let position = chunk_index * CELLS_PER_CHUNK + local_position;
-                queue.push_back(position as u32);
-                set_queued(&mut queued, position, true);
-            }
-        }
-    }
-
-    while let Some(encoded_position) = queue.pop_front() {
-        let encoded_position = encoded_position as usize;
-        set_queued(&mut queued, encoded_position, false);
-        let chunk_index = encoded_position / CELLS_PER_CHUNK;
-        let position = encoded_position % CELLS_PER_CHUNK;
-        let y = position / COLUMN_SIZE;
-        let column = position % COLUMN_SIZE;
-        let z = column / 16;
-        let x = column % 16;
-        let section_y = y / 16;
-        let light_index = validated[chunk_index].lighting_indices[section_y]
-            .expect("queued light position belongs to a supplied section");
-        let local_index = (y % 16) * COLUMN_SIZE + column;
-        let light = get_nibble(
-            &chunks[chunk_index].lighting[light_index].block_light,
-            local_index,
-        );
-        if light <= 1 {
-            continue;
-        }
-
-        for (next_x, next_y, next_z) in neighbors(x, y, z) {
-            let Some((target_chunk, target_x, target_y, target_z)) = locate_neighbor(
-                validated[chunk_index].position,
-                next_x,
-                next_y,
-                next_z,
-                &validated,
-            ) else {
-                continue;
-            };
-            let target_section_y = target_y / 16;
-            let Some(target_section) = validated[target_chunk].block_sections[target_section_y]
-            else {
-                continue;
-            };
-            let Some(target_light_index) =
-                validated[target_chunk].lighting_indices[target_section_y]
-            else {
-                continue;
-            };
-            let target_index = (target_y % 16) * COLUMN_SIZE + target_z * 16 + target_x;
-            let properties =
-                properties_for(block_id_at(target_section, target_index), target_section.y)?;
-            if properties.light_opacity >= 15 && properties.light_emission == 0 {
-                continue;
-            }
-            let attenuation = if properties.light_opacity >= 15 {
-                1
-            } else {
-                properties.light_opacity.max(1)
-            };
-            let candidate = light.saturating_sub(attenuation);
-            if candidate
-                > get_nibble(
-                    &chunks[target_chunk].lighting[target_light_index].block_light,
-                    target_index,
-                )
-            {
-                set_nibble(
-                    &mut chunks[target_chunk].lighting[target_light_index].block_light,
-                    target_index,
-                    candidate,
-                );
-                let target_position = target_chunk * CELLS_PER_CHUNK
-                    + target_y * COLUMN_SIZE
-                    + target_z * 16
-                    + target_x;
-                if !is_queued(&queued, target_position) {
-                    queue.push_back(target_position as u32);
-                    set_queued(&mut queued, target_position, true);
-                }
-            }
-        }
-    }
-
     Ok(())
+}
+
+fn decode_position(encoded: usize) -> (usize, usize, usize) {
+    let chunk_index = encoded / CELLS_PER_CHUNK;
+    let local_position = encoded % CELLS_PER_CHUNK;
+    let section_y = local_position / SECTION_BLOCK_COUNT;
+    let block_index = local_position % SECTION_BLOCK_COUNT;
+    (chunk_index, section_y, block_index)
 }
 
 fn locate_neighbor(
@@ -291,7 +561,7 @@ fn locate_neighbor(
     x: usize,
     y: usize,
     z: usize,
-    loaded: &[ValidatedBlockLightChunk<'_>],
+    loaded: &[ValidatedBlockLightChunk],
 ) -> Option<(usize, usize, usize, usize)> {
     if y >= SECTION_COUNT * 16 {
         return None;

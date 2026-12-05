@@ -61,10 +61,11 @@ use rustcraft_save_anvil::{
     CreativeWorldSlots, LegacyChunkNbtMetadata, LegacyPlayerInventory, LegacyPlayerItemStack,
     LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths, LegacyWorldData,
     LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
-    ResidentBlockLightError, WorldDirectoryError, build_legacy_chunk_nbt,
+    ResidentBlockLightError, ResidentBlockLightRebuild, WorldDirectoryError,
+    build_legacy_chunk_nbt,
     export_chunk_block_arrays, export_chunk_light_arrays, import_region_chunk,
     legacy_152_block_light_properties, read_region_snapshot_recovering, rebuild_legacy_height_map,
-    rebuild_resident_chunks_block_light, region_cache_hit, replace_region_cache,
+    region_cache_hit, replace_region_cache,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -75,6 +76,7 @@ const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
 const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
 const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
+const LIGHT_REBUILD_WORK_PER_FRAME: usize = 16_384;
 // A block edit may invalidate the edited section and its neighbors. Spread
 // those uploads over frames so one button press cannot stall the game loop.
 const EDIT_MESH_Y_LAYERS_PER_FRAME: u8 = 1;
@@ -399,6 +401,7 @@ struct InteractiveWorld {
     generated_seed: Option<i64>,
     generated_paths: Option<LegacyWorldPaths>,
     pending_mesh_build: Option<PendingMeshBuild>,
+    pending_light_rebuild: Option<PendingLightRebuild>,
     light_scheduler: DirtyLightScheduler,
     failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
 }
@@ -423,7 +426,24 @@ struct RuntimeLightReport {
     dirty_sections: u16,
     chunks_rebuilt: usize,
     skipped_unlit_edit: bool,
+    elapsed_us: Option<u64>,
+    operations: usize,
     result: Result<(), RuntimeLightError>,
+}
+
+struct PendingLightRebuild {
+    job: ResidentBlockLightRebuild,
+    position: ChunkPos,
+    dirty_sections: u16,
+    neighborhood: [ChunkHandle; 9],
+    positions: [ChunkPos; 9],
+    revisions: [u64; 9],
+    light_revisions: [u64; 9],
+    captured_dirty: [(ChunkHandle, u16); 9],
+    count: usize,
+    target_revision: u64,
+    started_at_us: u64,
+    operations: usize,
 }
 
 struct GeneratedWorldSession {
@@ -607,6 +627,7 @@ impl InteractiveWorld {
                 generated_seed: None,
                 generated_paths: None,
                 pending_mesh_build: None,
+                pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 failed_light_updates: [None; RESIDENT_CHUNKS],
             },
@@ -797,6 +818,7 @@ impl InteractiveWorld {
                 generated_seed: Some(seed),
                 generated_paths: Some(paths),
                 pending_mesh_build: None,
+                pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 failed_light_updates: [None; RESIDENT_CHUNKS],
             },
@@ -1007,8 +1029,10 @@ impl InteractiveWorld {
                 return Ok(());
             }
 
-            let Some(report) = self.rebuild_one_dirty_light_chunk(true, false) else {
-                return Err(invalid_error(Operation::Write));
+            let Some(report) =
+                self.rebuild_one_dirty_light_chunk(true, false, usize::MAX, 0)
+            else {
+                continue;
             };
             if report.result.is_err() {
                 return Err(invalid_error(Operation::Write));
@@ -1156,6 +1180,7 @@ impl InteractiveWorld {
             generated_seed: None,
             generated_paths: None,
             pending_mesh_build: None,
+            pending_light_rebuild: None,
             light_scheduler: DirtyLightScheduler::new(),
             failed_light_updates: [None; RESIDENT_CHUNKS],
         })
@@ -1698,6 +1723,8 @@ impl InteractiveWorld {
         &mut self,
         force_rebuild: bool,
         skip_if_unlit_edit: bool,
+        operation_budget: usize,
+        now_us: u64,
     ) -> Option<RuntimeLightReport> {
         let count = self.chunk_handles.len().min(RESIDENT_CHUNKS);
         if count == 0 {
@@ -1721,6 +1748,15 @@ impl InteractiveWorld {
             }) {
                 *failed = None;
             }
+        }
+
+        let mut canceled_pending_rebuild = false;
+        if let Some(pending) = self.pending_light_rebuild.take() {
+            if self.light_rebuild_snapshot_is_current(&pending) {
+                self.pending_light_rebuild = Some(pending);
+                return self.advance_pending_light_rebuild(operation_budget, now_us);
+            }
+            canceled_pending_rebuild = true;
         }
 
         let mut first_dirty = None;
@@ -1762,8 +1798,14 @@ impl InteractiveWorld {
                 dirty_sections,
                 chunks_rebuilt: 0,
                 skipped_unlit_edit: true,
+                elapsed_us: None,
+                operations: 0,
                 result: Ok(()),
             });
+        }
+
+        if canceled_pending_rebuild && operation_budget != usize::MAX {
+            return None;
         }
 
         let (handle, dirty_sections) = self
@@ -1778,6 +1820,9 @@ impl InteractiveWorld {
         }
 
         let mut neighborhood = [handle; 9];
+        let mut positions = [position; 9];
+        let mut revisions = [block_revision; 9];
+        let mut light_revisions = [self.chunks.light_revision(handle).ok()?; 9];
         let mut captured_dirty = [(handle, 0_u16); 9];
         let mut neighborhood_count = 0;
         for &candidate in self.chunk_handles.iter().take(count) {
@@ -1799,6 +1844,9 @@ impl InteractiveWorld {
                 continue;
             };
             neighborhood[neighborhood_count] = candidate;
+            positions[neighborhood_count] = candidate_position;
+            revisions[neighborhood_count] = self.chunks.revision(candidate).ok()?;
+            light_revisions[neighborhood_count] = self.chunks.light_revision(candidate).ok()?;
             captured_dirty[neighborhood_count] = (candidate, candidate_dirty);
             neighborhood_count += 1;
         }
@@ -1806,12 +1854,147 @@ impl InteractiveWorld {
             return None;
         }
 
+        let job = match ResidentBlockLightRebuild::new(
+            &self.chunks,
+            &neighborhood[..neighborhood_count],
+        ) {
+            Ok(job) => job,
+            Err(error) => {
+                self.remember_light_failure(
+                    position,
+                    block_revision,
+                    self.chunks.light_bytes(),
+                    self.chunks.light_section_count(),
+                );
+                return Some(RuntimeLightReport {
+                    position,
+                    dirty_sections,
+                    chunks_rebuilt: 0,
+                    skipped_unlit_edit: false,
+                    elapsed_us: None,
+                    operations: 0,
+                    result: Err(RuntimeLightError::Rebuild(error)),
+                });
+            }
+        };
+        self.pending_light_rebuild = Some(PendingLightRebuild {
+            job,
+            position,
+            dirty_sections,
+            neighborhood,
+            positions,
+            revisions,
+            light_revisions,
+            captured_dirty,
+            count: neighborhood_count,
+            target_revision: block_revision,
+            started_at_us: now_us,
+            operations: 0,
+        });
+        self.advance_pending_light_rebuild(operation_budget, now_us)
+    }
+
+    fn light_rebuild_snapshot_is_current(&self, pending: &PendingLightRebuild) -> bool {
+        for index in 0..pending.count {
+            let handle = pending.neighborhood[index];
+            if self.chunks.position(handle) != Ok(pending.positions[index])
+                || self.chunks.lifecycle(handle) != Ok(ChunkLifecycle::Ready)
+                || self.chunks.revision(handle) != Ok(pending.revisions[index])
+                || self.chunks.light_revision(handle) != Ok(pending.light_revisions[index])
+                || self.chunks.dirty_light_sections(handle)
+                    != Ok(pending.captured_dirty[index].1)
+            {
+                return false;
+            }
+        }
+
+        let mut ready_neighbor_count = 0;
+        for &handle in &self.chunk_handles {
+            if self.chunks.lifecycle(handle) != Ok(ChunkLifecycle::Ready) {
+                continue;
+            }
+            let Ok(position) = self.chunks.position(handle) else {
+                return false;
+            };
+            if position.x.abs_diff(pending.position.x) <= 1
+                && position.z.abs_diff(pending.position.z) <= 1
+            {
+                ready_neighbor_count += 1;
+                if !pending.neighborhood[..pending.count].contains(&handle) {
+                    return false;
+                }
+            }
+        }
+        ready_neighbor_count == pending.count
+    }
+
+    fn advance_pending_light_rebuild(
+        &mut self,
+        operation_budget: usize,
+        now_us: u64,
+    ) -> Option<RuntimeLightReport> {
+        let mut pending = self.pending_light_rebuild.take()?;
+        let progress = match pending.job.step(&self.chunks, operation_budget) {
+            Ok(progress) => progress,
+            Err(ResidentBlockLightError::SourceChanged) => return None,
+            Err(error) => {
+                let elapsed_us = Some(now_us.saturating_sub(pending.started_at_us));
+                let operations = pending.operations;
+                let report = RuntimeLightReport {
+                    position: pending.position,
+                    dirty_sections: pending.dirty_sections,
+                    chunks_rebuilt: 0,
+                    skipped_unlit_edit: false,
+                    elapsed_us,
+                    operations,
+                    result: Err(RuntimeLightError::Rebuild(error)),
+                };
+                self.remember_light_failure(
+                    pending.position,
+                    pending.target_revision,
+                    self.chunks.light_bytes(),
+                    self.chunks.light_section_count(),
+                );
+                return Some(report);
+            }
+        };
+        pending.operations = pending
+            .operations
+            .saturating_add(progress.processed_operations);
+        if !progress.complete {
+            self.pending_light_rebuild = Some(pending);
+            return None;
+        }
+
+        let elapsed_us = Some(now_us.saturating_sub(pending.started_at_us));
+        let operations = pending.operations;
+        let position = pending.position;
+        let dirty_sections = pending.dirty_sections;
+        let neighborhood = pending.neighborhood;
+        let captured_dirty = pending.captured_dirty;
+        let neighborhood_count = pending.count;
+        let rebuilt = match pending.job.finish() {
+            Ok(rebuilt) => rebuilt,
+            Err(error) => {
+                let report = RuntimeLightReport {
+                    position,
+                    dirty_sections,
+                    chunks_rebuilt: 0,
+                    skipped_unlit_edit: false,
+                    elapsed_us,
+                    operations,
+                    result: Err(RuntimeLightError::Rebuild(error)),
+                };
+                self.remember_light_failure(
+                    position,
+                    pending.target_revision,
+                    self.chunks.light_bytes(),
+                    self.chunks.light_section_count(),
+                );
+                return Some(report);
+            }
+        };
         let rebuild_result = (|| {
-            let rebuilt = rebuild_resident_chunks_block_light(
-                &self.chunks,
-                &neighborhood[..neighborhood_count],
-            )
-            .map_err(RuntimeLightError::Rebuild)?;
             if rebuilt.len() != neighborhood_count {
                 return Err(RuntimeLightError::Rebuild(
                     ResidentBlockLightError::InvalidSectionSet,
@@ -1848,9 +2031,12 @@ impl InteractiveWorld {
         let chunks_rebuilt = rebuild_result.as_ref().copied().unwrap_or(0);
         let result = rebuild_result.map(|_| ());
         if result.is_err() {
-            let light_bytes = self.chunks.light_bytes();
-            let light_sections = self.chunks.light_section_count();
-            self.remember_light_failure(position, block_revision, light_bytes, light_sections);
+            self.remember_light_failure(
+                position,
+                pending.target_revision,
+                self.chunks.light_bytes(),
+                self.chunks.light_section_count(),
+            );
         } else {
             for &chunk_handle in &neighborhood[..neighborhood_count] {
                 if let Ok(chunk_position) = self.chunks.position(chunk_handle) {
@@ -1863,6 +2049,8 @@ impl InteractiveWorld {
             dirty_sections,
             chunks_rebuilt,
             skipped_unlit_edit: false,
+            elapsed_us,
+            operations,
             result,
         })
     }
@@ -2331,11 +2519,16 @@ fn sync_heap_usage(
         .as_ref()
         .and_then(|pending| pending.mesh.as_ref())
         .map_or(0, |mesh| mesh.memory_bytes() as u64);
+    let pending_light_bytes = world
+        .pending_light_rebuild
+        .as_ref()
+        .map_or(0, |pending| pending.job.memory_bytes() as u64);
     let expected = renderer_bytes
         .checked_add(world.chunks.section_bytes() as u64)
         .and_then(|bytes| bytes.checked_add(world.chunks.light_bytes() as u64))
         .and_then(|bytes| bytes.checked_add(region_bytes))
         .and_then(|bytes| bytes.checked_add(pending_mesh_bytes))
+        .and_then(|bytes| bytes.checked_add(pending_light_bytes))
         .ok_or_else(|| invalid_error(Operation::Heap))?;
     let accounted = heap.current_bytes();
     if expected > accounted {
@@ -4285,10 +4478,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             let Some(report) = world.rebuild_one_dirty_light_chunk(
                 block_light_edit_requires_rebuild,
                 skip_unlit_block_light_edit,
+                LIGHT_REBUILD_WORK_PER_FRAME,
+                lighting_started,
             ) else {
                 break;
             };
-            let elapsed_us = clock.now_micros()?.saturating_sub(lighting_started);
+            let frame_elapsed_us = clock.now_micros()?.saturating_sub(lighting_started);
+            let elapsed_us = report.elapsed_us.unwrap_or(frame_elapsed_us);
             match (report.skipped_unlit_edit, report.result) {
                 (true, Ok(())) => log.line(
                     storage,
@@ -4302,22 +4498,24 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 (false, Ok(())) => log.line(
                     storage,
                     format_args!(
-                        "lighting,rebuild=complete,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},dirty_sections_count={},elapsed_us={elapsed_us}",
+                        "lighting,rebuild=complete,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},dirty_sections_count={},operations={},elapsed_us={elapsed_us}",
                         report.position.x,
                         report.position.z,
                         report.chunks_rebuilt,
                         report.dirty_sections,
-                        report.dirty_sections.count_ones()
+                        report.dirty_sections.count_ones(),
+                        report.operations
                     ),
                 ),
                 (_, Err(error)) => log.line(
                     storage,
                     format_args!(
-                        "lighting,rebuild=deferred,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},elapsed_us={elapsed_us},error={error:?}",
+                        "lighting,rebuild=deferred,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},operations={},elapsed_us={elapsed_us},error={error:?}",
                         report.position.x,
                         report.position.z,
                         report.chunks_rebuilt,
-                        report.dirty_sections
+                        report.dirty_sections,
+                        report.operations
                     ),
                 ),
             }

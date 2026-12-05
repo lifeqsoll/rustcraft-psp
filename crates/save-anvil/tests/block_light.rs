@@ -1,8 +1,8 @@
 use rustcraft_core::chunks::SECTION_BLOCK_COUNT;
 use rustcraft_core::world::ChunkPos;
 use rustcraft_save_anvil::{
-    LegacyBlockLightError, LegacyChunkBlockArrays, LegacySectionBlockArrays,
-    LegacySectionLightArrays, rebuild_legacy_block_light,
+    LegacyBlockLightError, LegacyBlockLightRebuild, LegacyChunkBlockArrays,
+    LegacySectionBlockArrays, LegacySectionLightArrays, rebuild_legacy_block_light,
 };
 
 const FIXTURE: &str = include_str!("fixtures/mc152-block-light-edits-v1.tsv");
@@ -156,4 +156,77 @@ fn rejects_malformed_light_arrays_without_mutating_them() {
         Err(LegacyBlockLightError::InvalidLightingArrayLength(1))
     );
     assert_eq!(lighting, before);
+}
+
+#[test]
+fn resumable_rebuild_respects_each_budget_and_matches_synchronous_output() {
+    for scenario in ["torch", "glowstone", "lava", "torch_water", "torch_wall"] {
+        for placed in [false, true] {
+            let (blocks, mut incremental_lighting) = reference_input(scenario, placed);
+            let mut synchronous_lighting = incremental_lighting.clone();
+            rebuild_legacy_block_light(&blocks, &mut synchronous_lighting).unwrap();
+
+            let mut chunks = [rustcraft_save_anvil::LegacyBlockLightChunk::new(
+                &blocks,
+                &mut incremental_lighting,
+            )];
+            let before = chunks[0].lighting[0].block_light.clone();
+            let mut rebuild = LegacyBlockLightRebuild::new(chunks.as_slice()).unwrap();
+            let first = rebuild.step(chunks.as_mut_slice(), 97).unwrap();
+            assert_eq!(first.processed_operations, 97);
+            assert!(!first.complete);
+            assert_eq!(
+                rebuild.phase(),
+                rustcraft_save_anvil::LegacyBlockLightPhase::ValidateBlocks
+            );
+            assert_eq!(chunks[0].lighting[0].block_light, before);
+
+            let mut steps = 1;
+            while !rebuild.is_complete() {
+                let progress = rebuild.step(chunks.as_mut_slice(), 97).unwrap();
+                assert!(progress.processed_operations <= 97);
+                steps += 1;
+                assert!(steps < 2_000, "the bounded job must make forward progress");
+            }
+
+            assert!(steps > 1);
+            assert_eq!(
+                chunks[0].lighting[0].block_light, synchronous_lighting[0].block_light,
+                "{scenario}, placed={placed}"
+            );
+            assert_eq!(
+                chunks[0].lighting[0].sky_light,
+                synchronous_lighting[0].sky_light
+            );
+        }
+    }
+}
+
+#[test]
+fn resumable_rebuild_validates_late_bad_ids_before_mutating_light() {
+    let (mut blocks, mut lighting) = reference_input("torch", true);
+    blocks.sections[0].blocks[SECTION_BLOCK_COUNT - 1] = 173;
+    let before = lighting.clone();
+    let mut chunks = [rustcraft_save_anvil::LegacyBlockLightChunk::new(
+        &blocks,
+        &mut lighting,
+    )];
+    let mut rebuild = LegacyBlockLightRebuild::new(chunks.as_slice()).unwrap();
+
+    loop {
+        match rebuild.step(chunks.as_mut_slice(), 257) {
+            Ok(progress) => assert!(!progress.complete),
+            Err(error) => {
+                assert_eq!(
+                    error,
+                    LegacyBlockLightError::UnregisteredBlockId {
+                        section_y: 1,
+                        block_id: 173,
+                    }
+                );
+                break;
+            }
+        }
+    }
+    assert_eq!(chunks[0].lighting, before);
 }

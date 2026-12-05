@@ -28,8 +28,9 @@ mod world_directory;
 mod world_metadata;
 
 pub use block_light::{
-    LegacyBlockLightChunk, LegacyBlockLightError, rebuild_legacy_block_light,
-    rebuild_legacy_block_light_chunks,
+    LegacyBlockLightChunk, LegacyBlockLightChunkAccess, LegacyBlockLightError,
+    LegacyBlockLightPhase, LegacyBlockLightProgress, LegacyBlockLightRebuild,
+    rebuild_legacy_block_light, rebuild_legacy_block_light_chunks,
 };
 pub use chunk_export::{
     ChunkExportError, LegacyChunkBlockArrays, LegacySectionBlockArrays, export_chunk_block_arrays,
@@ -70,7 +71,8 @@ pub use region::{
     region_cache_hit, replace_region_cache,
 };
 pub use runtime_block_light::{
-    ResidentBlockLightError, ResidentChunkBlockLight, rebuild_resident_chunk_block_light,
+    ResidentBlockLightError, ResidentBlockLightRebuild, ResidentBlockLightWorkspace,
+    ResidentChunkBlockLight, rebuild_resident_chunk_block_light,
     rebuild_resident_chunks_block_light,
 };
 pub use sky_light::{
