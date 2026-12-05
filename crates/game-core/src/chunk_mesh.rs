@@ -480,6 +480,7 @@ fn shape_for_mesh_world(
         | 43
         | 45
         | 46
+        | 47
         | 49
         | 56
         | 57

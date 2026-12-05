@@ -325,6 +325,30 @@ fn tnt_faces_match_legacy_152_top_bottom_and_side_textures() {
 }
 
 #[test]
+fn bookshelf_faces_match_legacy_152_plank_ends_and_book_spines() {
+    use rustcraft_core::texture_atlas::BlockTextureFace::{Bottom, East, North, South, Top, West};
+
+    for metadata in 0_u16..=15 {
+        let state = BlockState::from_raw(47 | (metadata << 12));
+        assert_eq!(
+            TextureTile::for_block_state_face(state, Top),
+            Some(TextureTile::OakPlanks)
+        );
+        assert_eq!(
+            TextureTile::for_block_state_face(state, Bottom),
+            Some(TextureTile::OakPlanks)
+        );
+        for face in [North, South, West, East] {
+            assert_eq!(
+                TextureTile::for_block_state_face(state, face),
+                Some(TextureTile::BookshelfSide),
+                "metadata {metadata}, face {face:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn grass_side_top_of_texture_maps_to_top_of_block() {
     let (chunks, handle) = ready_chunk_with(BlockState::from_raw(2));
     let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
