@@ -103,6 +103,42 @@ fn torch_is_selectable_from_the_decoration_catalog() {
 }
 
 #[test]
+fn already_supported_cube_blocks_are_selectable_from_building_catalog() {
+    let expected = [19, 22, 48, 58].map(BlockState::from_raw);
+    let mut inventory = CreativeInventory::default();
+    inventory.move_cursor(0, -1);
+    inventory.move_cursor(1, 0);
+    inventory.move_cursor(0, 1);
+
+    assert_eq!(inventory.tab(), CreativeInventoryTab::Building);
+    let mut found = [false; 4];
+    let rows = inventory
+        .catalog_item_count()
+        .div_ceil(CREATIVE_GRID_COLUMNS);
+    for row in 0..rows {
+        let items_in_row = (inventory.catalog_item_count() - row * CREATIVE_GRID_COLUMNS)
+            .min(CREATIVE_GRID_COLUMNS);
+        for column in 0..items_in_row {
+            let selected = inventory.selected_block_state();
+            for (index, state) in expected.iter().enumerate() {
+                found[index] |= selected == *state;
+            }
+            if column + 1 < items_in_row {
+                inventory.move_cursor(1, 0);
+            }
+        }
+        if row + 1 < rows {
+            for _ in 1..CREATIVE_GRID_COLUMNS {
+                inventory.move_cursor(-1, 0);
+            }
+            inventory.move_cursor(0, 1);
+        }
+    }
+
+    assert_eq!(found, [true; 4]);
+}
+
+#[test]
 fn full_stack_catalog_items_can_be_placed_into_all_nine_hotbar_slots() {
     let mut hotbar = CreativeHotbar::empty();
 

@@ -27,7 +27,7 @@ const STARTER_HOTBAR_STATES: [BlockState; HOTBAR_SLOT_COUNT] = [
 
 /// One canonical source list for the catalog, category filters and inventory.
 /// States use the Java 1.5.2 block ID/metadata encoding.
-pub const CREATIVE_CATALOG: [BlockState; 63] = [
+pub const CREATIVE_CATALOG: [BlockState; 67] = [
     BlockState::from_raw(1),
     BlockState::from_raw(2),
     BlockState::from_raw(3),
@@ -90,6 +90,10 @@ pub const CREATIVE_CATALOG: [BlockState; 63] = [
     BlockState::from_raw(73),
     BlockState::from_raw(133),
     BlockState::from_raw(152),
+    BlockState::from_raw(19),
+    BlockState::from_raw(22),
+    BlockState::from_raw(48),
+    BlockState::from_raw(58),
     BlockState::from_raw(50),
 ];
 
