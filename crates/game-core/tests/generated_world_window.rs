@@ -1,7 +1,7 @@
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::ChunkMesh;
 use rustcraft_core::chunks::{
-    BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
+    BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
 };
 use rustcraft_core::streaming::{
     ChunkWindow, MeshReplacementError, MeshReplacementStage, StreamingStep, StreamingTransition,
@@ -975,4 +975,218 @@ fn find_safe_spawn(
         }
     }
     None
+}
+
+#[test]
+fn streaming_shift_reuses_evicted_slots_without_accepting_stale_jobs_and_refreshes_neighbor_meshes()
+{
+    const RESIDENT_CAPACITY: usize = 12;
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
+        RESIDENT_CAPACITY,
+        RESIDENT_CAPACITY,
+        RESIDENT_CAPACITY * 8192,
+        1,
+    ))
+    .unwrap();
+    let window = ChunkWindow::new(1).unwrap();
+    let outgoing_position = ChunkPos::new(-1, -1);
+    let outgoing = chunks.request_chunk(outgoing_position).unwrap();
+    chunks
+        .set_block(BlockPos::new(-16, 1, -16), BlockState::from_raw(1))
+        .unwrap();
+    chunks.enqueue_generation(outgoing).unwrap();
+    let stale_job = chunks.take_generation_job().unwrap();
+    chunks
+        .finish_generation_job(stale_job, GenerationOutcome::Succeeded)
+        .unwrap();
+    for state in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(outgoing, state).unwrap();
+    }
+
+    let mut handles = vec![outgoing];
+    for z in -1..=1 {
+        for x in -1..=1 {
+            let position = ChunkPos::new(x, z);
+            if position == outgoing_position {
+                continue;
+            }
+            let block = (position == ChunkPos::new(1, 0))
+                .then_some((BlockPos::new(31, 1, 0), BlockState::from_raw(1)));
+            handles.push(load_stream_test_chunk(&mut chunks, position, block));
+        }
+    }
+    assert_eq!(chunks.resident_chunk_count(), 9);
+
+    let boundary_position = ChunkPos::new(1, 0);
+    let boundary_handle = handles
+        .iter()
+        .copied()
+        .find(|&handle| chunks.position(handle).ok() == Some(boundary_position))
+        .unwrap();
+    let mut boundary_mesh = ChunkMesh::build(&chunks, boundary_handle, 0, 36).unwrap();
+    assert_eq!(boundary_mesh.vertices().len(), 36);
+    assert!(!boundary_mesh.is_stale(&chunks));
+
+    let mut transition = StreamingTransition::new(ChunkPos::new(0, 0));
+    for (target, tick) in [(ChunkPos::new(1, 0), 1), (ChunkPos::new(2, 0), 2)] {
+        transition.begin(target);
+        let mut loads = [ChunkPos::new(0, 0); 3];
+        let mut evictions = [ChunkPos::new(0, 0); 3];
+        let mut reused_handle = None;
+        let evict_count = loop {
+            let current: Vec<_> = handles
+                .iter()
+                .map(|&handle| chunks.position(handle).unwrap())
+                .collect();
+            match transition
+                .plan_step(window, &current, &mut loads, &mut evictions, tick)
+                .unwrap()
+            {
+                StreamingStep::LoadChunk {
+                    center,
+                    position,
+                    evict_count,
+                } => {
+                    assert_eq!(center, target);
+                    assert_eq!(evict_count, 3);
+                    assert!(
+                        transition
+                            .execute_load(center, position, tick, || {
+                                let extra_block = (position == ChunkPos::new(2, 0))
+                                    .then_some((BlockPos::new(32, 1, 0), BlockState::from_raw(1)));
+                                handles.push(load_stream_test_chunk(
+                                    &mut chunks,
+                                    position,
+                                    extra_block,
+                                ));
+                                Ok::<(), &'static str>(())
+                            })
+                            .unwrap()
+                    );
+
+                    if target == ChunkPos::new(1, 0) && position.x == 2 {
+                        assert!(boundary_mesh.is_stale(&chunks));
+                        boundary_mesh = ChunkMesh::build(&chunks, boundary_handle, 0, 36).unwrap();
+                        if position == ChunkPos::new(2, 0) {
+                            assert_eq!(boundary_mesh.vertices().len(), 30);
+                        }
+                    }
+                    if target == ChunkPos::new(2, 0) && position == ChunkPos::new(3, -1) {
+                        reused_handle = Some(
+                            handles
+                                .iter()
+                                .copied()
+                                .find(|&handle| chunks.position(handle).ok() == Some(position))
+                                .unwrap(),
+                        );
+                    }
+                }
+                StreamingStep::ReadyToCommit {
+                    center,
+                    evict_count,
+                } => {
+                    assert_eq!(center, target);
+                    break evict_count;
+                }
+                other => panic!("unexpected streaming step: {other:?}"),
+            }
+        };
+        assert_eq!(evict_count, 3);
+        if target == ChunkPos::new(2, 0) {
+            assert_eq!(chunks.resident_chunk_count(), RESIDENT_CAPACITY);
+            assert_eq!(
+                chunks.position(outgoing),
+                Err(rustcraft_core::chunks::ChunkError::StaleChunkHandle)
+            );
+            let reused_position = reused_handle.unwrap();
+            assert_eq!(chunks.lifecycle(reused_position), Ok(ChunkLifecycle::Ready));
+            assert_eq!(
+                chunks.finish_generation_job(stale_job, GenerationOutcome::Succeeded),
+                Err(rustcraft_core::chunks::ChunkError::StaleGenerationJob)
+            );
+            assert_eq!(
+                chunks.position(reused_position).ok(),
+                Some(ChunkPos::new(3, -1))
+            );
+            assert_eq!(chunks.lifecycle(reused_position), Ok(ChunkLifecycle::Ready));
+        }
+
+        for position in &evictions[..evict_count] {
+            let handle = handles
+                .iter()
+                .copied()
+                .find(|&handle| chunks.position(handle).ok() == Some(*position))
+                .unwrap();
+            if chunks.is_dirty(handle).unwrap() {
+                chunks
+                    .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
+                    .unwrap();
+                chunks
+                    .advance_lifecycle(handle, ChunkLifecycle::Saving)
+                    .unwrap();
+                chunks.mark_saved_after_commit(handle).unwrap();
+            }
+        }
+        assert!(
+            transition
+                .finish_precommit(target, evictions[0], tick, Ok::<(), &'static str>(()))
+                .unwrap()
+        );
+        assert!(
+            transition
+                .preflight_meshes(target, || {
+                    for z in target.z - 1..=target.z + 1 {
+                        for x in target.x - 1..=target.x + 1 {
+                            let position = ChunkPos::new(x, z);
+                            let handle = handles
+                                .iter()
+                                .copied()
+                                .find(|&handle| chunks.position(handle).ok() == Some(position))
+                                .ok_or("target chunk missing")?;
+                            ChunkMesh::build_in_window(&chunks, handle, 0, 36, window, target)
+                                .map_err(|_| "target mesh failed")?;
+                        }
+                    }
+                    Ok::<(), &'static str>(())
+                })
+                .unwrap()
+        );
+        assert!(
+            transition
+                .execute_mesh_commit(target, evictions[0], tick, |stage| match stage {
+                    MeshReplacementStage::Replace | MeshReplacementStage::Restore => Ok(()),
+                    MeshReplacementStage::Commit => chunks
+                        .evict_clean_many(&evictions[..evict_count])
+                        .map_err(|_| "stream eviction failed"),
+                })
+                .unwrap()
+        );
+        handles.retain(|&handle| chunks.position(handle).is_ok());
+        assert_eq!(chunks.resident_chunk_count(), 9);
+        assert_eq!(transition.committed_center(), target);
+    }
+}
+
+fn load_stream_test_chunk(
+    chunks: &mut ChunkStore,
+    position: ChunkPos,
+    extra_block: Option<(BlockPos, BlockState)>,
+) -> ChunkHandle {
+    let handle = chunks.request_chunk(position).unwrap();
+    chunks.begin_chunk_load(handle).unwrap();
+    if let Some((block, state)) = extra_block {
+        chunks.load_block(handle, block, state).unwrap();
+    }
+    for state in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks.advance_lifecycle(handle, state).unwrap();
+    }
+    handle
 }
