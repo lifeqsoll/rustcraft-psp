@@ -19,12 +19,46 @@ pub struct RegionLimits {
     pub max_file_bytes: usize,
 }
 
+/// One resident Anvil region file in the world streaming cache.
+#[derive(Debug, Eq, PartialEq)]
+pub struct CachedRegion {
+    position: RegionPos,
+    bytes: Vec<u8>,
+}
+
+impl CachedRegion {
+    pub fn new(position: RegionPos, bytes: Vec<u8>) -> Self {
+        Self { position, bytes }
+    }
+
+    pub const fn position(&self) -> RegionPos {
+        self.position
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
 /// Returns whether a resident region cache entry can serve a requested region.
 ///
 /// Kept independent from storage I/O so platform adapters and host fixtures use
 /// the same signed-region cache decision.
 pub fn region_cache_hit(cached: Option<RegionPos>, requested: RegionPos) -> bool {
     cached == Some(requested)
+}
+
+/// Replaces the resident region entry and returns its previous contents, if any.
+pub fn replace_region_cache(
+    cache: &mut Option<CachedRegion>,
+    position: RegionPos,
+    bytes: Vec<u8>,
+) -> Option<CachedRegion> {
+    cache.replace(CachedRegion::new(position, bytes))
 }
 
 impl RegionLimits {

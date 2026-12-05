@@ -4,8 +4,8 @@ use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig};
 use rustcraft_core::streaming::{ChunkWindow, StreamingStep, StreamingTransition};
 use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
 use rustcraft_save_anvil::{
-    CompressionKind, CompressionLimits, NamedTag, NbtLimits, Tag, TagType, compress, encode,
-    import_region_chunk, region_cache_hit,
+    CachedRegion, CompressionKind, CompressionLimits, NamedTag, NbtLimits, Tag, TagType, compress,
+    encode, import_region_chunk, region_cache_hit, replace_region_cache,
 };
 
 const REGION_HEADER_BYTES: usize = 8192;
@@ -225,5 +225,45 @@ fn staged_streaming_load_switches_signed_anvil_region_before_mesh_commit() {
                 chunks.position(handle).ok() == Some(*position)
                     && chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready)
             }))
+    );
+}
+
+#[test]
+fn replacing_signed_region_cache_loads_chunk_from_new_region_bytes() {
+    let old_position = RegionPos::new(-1, 0);
+    let new_position = RegionPos::new(0, 0);
+    let new_chunk = ChunkPos::new(0, 0);
+    let old_bytes = region_file(old_position, &[ChunkPos::new(-1, 0)]);
+    let new_bytes = region_file(new_position, &[new_chunk]);
+    let mut cache = Some(CachedRegion::new(old_position, old_bytes.clone()));
+
+    assert!(region_cache_hit(
+        cache.as_ref().map(CachedRegion::position),
+        old_position
+    ));
+    assert!(!region_cache_hit(
+        cache.as_ref().map(CachedRegion::position),
+        new_position
+    ));
+
+    let evicted = replace_region_cache(&mut cache, new_position, new_bytes.clone()).unwrap();
+    assert_eq!(evicted.position(), old_position);
+    assert_eq!(evicted.bytes(), old_bytes);
+
+    let cached = cache.as_ref().unwrap();
+    assert_eq!(cached.position(), new_position);
+    assert_eq!(cached.bytes(), new_bytes);
+    assert!(region_cache_hit(
+        cache.as_ref().map(CachedRegion::position),
+        new_position
+    ));
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * VERTEX_BUDGET, 1)).unwrap();
+    chunks.request_chunk(new_chunk).unwrap();
+    let report = import_region_chunk(cached.bytes(), new_chunk, &mut chunks).unwrap();
+    advance_to_ready(&mut chunks, report.handle);
+    assert_eq!(
+        chunks.block(BlockPos::new(0, 32, 0)),
+        rustcraft_core::chunks::BlockQuery::Loaded(BlockState::from_raw(1))
     );
 }

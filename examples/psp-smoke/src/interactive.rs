@@ -52,13 +52,13 @@ use rustcraft_platform_psp::{
     PspClock, PspDiagnostics, PspInput, PspLifecycle, PspRenderer, PspStorage,
 };
 use rustcraft_save_anvil::{
-    ChunkImportError, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
+    CachedRegion, ChunkImportError, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
     CreativeWorldSlots, LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
     LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths, LegacyWorldData,
     LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
     WorldDirectoryError, build_legacy_generated_chunk_nbt, export_chunk_block_arrays,
     import_region_chunk, legacy_152_block_light_properties, read_region_snapshot_recovering,
-    region_cache_hit,
+    region_cache_hit, replace_region_cache,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -325,11 +325,6 @@ struct InteractiveWorld {
     generated_paths: Option<LegacyWorldPaths>,
 }
 
-struct CachedRegion {
-    position: RegionPos,
-    bytes: Vec<u8>,
-}
-
 struct GeneratedWorldSession {
     paths: LegacyWorldPaths,
     seed: i64,
@@ -526,7 +521,7 @@ impl InteractiveWorld {
                     let region_bytes = &region_cache
                         .as_ref()
                         .ok_or_else(|| invalid_error(Operation::Read))?
-                        .bytes;
+                        .bytes();
                     if region_contains_chunk(region_bytes, position)? {
                         let report = import_region_chunk(region_bytes, position, &mut chunks)
                             .map_err(|_| invalid_error(Operation::Read))?;
@@ -723,7 +718,7 @@ impl InteractiveWorld {
                     .region_cache
                     .as_ref()
                     .ok_or_else(|| invalid_error(Operation::Write))?
-                    .bytes,
+                    .bytes(),
                 RegionLimits::DEFAULT,
             )
             .map_err(|_| invalid_error(Operation::Write))?
@@ -738,12 +733,12 @@ impl InteractiveWorld {
                             .region_cache
                             .as_ref()
                             .ok_or_else(|| invalid_error(Operation::Write))?
-                            .bytes,
+                            .bytes(),
                         RegionLimits::DEFAULT,
                     )
                     .map_err(|error| world_directory_error(error, Operation::Write))?;
                 if let Some(previous) = self.region_cache.take() {
-                    let bytes = u64::try_from(previous.bytes.len())
+                    let bytes = u64::try_from(previous.bytes().len())
                         .map_err(|_| invalid_error(Operation::Heap))?;
                     drop(previous);
                     heap.release(bytes)?;
@@ -766,8 +761,7 @@ impl InteractiveWorld {
                 .region_cache
                 .as_ref()
                 .ok_or_else(|| invalid_error(Operation::Write))?
-                .bytes
-                .as_slice();
+                .bytes();
             let save_result = paths.save_chunk_document_from_snapshot(
                 storage,
                 position,
@@ -777,7 +771,7 @@ impl InteractiveWorld {
                 RegionWriteLimits::DEFAULT,
             );
             if let Some(previous) = self.region_cache.take() {
-                let bytes = u64::try_from(previous.bytes.len())
+                let bytes = u64::try_from(previous.bytes().len())
                     .map_err(|_| invalid_error(Operation::Heap))?;
                 drop(previous);
                 heap.release(bytes)?;
@@ -1620,17 +1614,22 @@ fn ensure_region_cached(
     cache: &mut Option<CachedRegion>,
     position: RegionPos,
 ) -> PlatformResult<()> {
-    if region_cache_hit(cache.as_ref().map(|cached| cached.position), position) {
+    if region_cache_hit(cache.as_ref().map(CachedRegion::position), position) {
         return Ok(());
     }
     if let Some(previous) = cache.take() {
         let bytes =
-            u64::try_from(previous.bytes.len()).map_err(|_| invalid_error(Operation::Heap))?;
+            u64::try_from(previous.bytes().len()).map_err(|_| invalid_error(Operation::Heap))?;
         drop(previous);
         heap.release(bytes)?;
     }
     let bytes = read_region_file(storage, position, heap)?;
-    *cache = Some(CachedRegion { position, bytes });
+    if let Some(previous) = replace_region_cache(cache, position, bytes) {
+        let length = u64::try_from(previous.bytes().len())
+            .map_err(|_| invalid_error(Operation::Heap))?;
+        drop(previous);
+        heap.release(length)?;
+    }
     Ok(())
 }
 
@@ -1641,7 +1640,7 @@ fn ensure_region_cached_at(
     position: RegionPos,
     paths: &LegacyRegionPaths,
 ) -> PlatformResult<()> {
-    if region_cache_hit(cache.as_ref().map(|cached| cached.position), position) {
+    if region_cache_hit(cache.as_ref().map(CachedRegion::position), position) {
         return Ok(());
     }
     paths
@@ -1649,12 +1648,17 @@ fn ensure_region_cached_at(
         .map_err(|error| world_directory_error(error, Operation::Read))?;
     if let Some(previous) = cache.take() {
         let bytes =
-            u64::try_from(previous.bytes.len()).map_err(|_| invalid_error(Operation::Heap))?;
+            u64::try_from(previous.bytes().len()).map_err(|_| invalid_error(Operation::Heap))?;
         drop(previous);
         heap.release(bytes)?;
     }
     let bytes = read_region_file_at(storage, paths.file(), paths.journal(), heap)?;
-    *cache = Some(CachedRegion { position, bytes });
+    if let Some(previous) = replace_region_cache(cache, position, bytes) {
+        let length = u64::try_from(previous.bytes().len())
+            .map_err(|_| invalid_error(Operation::Heap))?;
+        drop(previous);
+        heap.release(length)?;
+    }
     Ok(())
 }
 
@@ -1676,7 +1680,7 @@ fn sync_heap_usage(
     let region_bytes = world
         .region_cache
         .as_ref()
-        .map_or(0, |cache| cache.bytes.len() as u64);
+        .map_or(0, |cache| cache.bytes().len() as u64);
     let expected = renderer_bytes
         .checked_add(world.chunks.section_bytes() as u64)
         .and_then(|bytes| bytes.checked_add(region_bytes))
@@ -1943,7 +1947,7 @@ fn load_streaming_chunk(
                 let region_bytes = &region_cache
                     .as_ref()
                     .ok_or_else(|| StreamFailure::RegionFile(invalid_error(Operation::Read)))?
-                    .bytes;
+                    .bytes();
                 if region_contains_chunk(region_bytes, position)
                     .map_err(StreamFailure::RegionFile)?
                 {
@@ -1985,8 +1989,7 @@ fn load_streaming_chunk(
     let region_bytes = region_cache
         .as_ref()
         .ok_or_else(|| StreamFailure::RegionFile(invalid_error(Operation::Read)))?
-        .bytes
-        .as_slice();
+        .bytes();
     match import_region_chunk(region_bytes, position, chunks) {
         Ok(report) => {
             for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
