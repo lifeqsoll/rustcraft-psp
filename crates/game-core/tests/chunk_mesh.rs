@@ -970,6 +970,108 @@ fn lapis_block_meshes_as_a_full_cube_with_the_legacy_lapis_material() {
 }
 
 #[test]
+fn torches_use_the_legacy_cutout_geometry_and_wall_offsets() {
+    for metadata in 0_u16..=15 {
+        let state = BlockState::from_raw(50 | (metadata << 12));
+        let mut chunks = store(1, 1, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks.set_block(BlockPos::new(1, 1, 1), state).unwrap();
+        make_ready(&mut chunks, handle);
+
+        let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+        assert!(mesh.vertices().is_empty(), "state {:#06x}", state.raw());
+        let cutout = mesh.cutout_vertices();
+        assert_eq!(cutout.len(), 24, "state {:#06x}", state.raw());
+        assert!(cutout.iter().all(|vertex| vertex.texture.name() == "torch"));
+
+        let first_vertex = match metadata {
+            1 => [1.1875, 1.825, 1.4375],
+            2 => [1.6875, 1.825, 1.4375],
+            3 => [1.4375, 1.825, 1.1875],
+            4 => [1.4375, 1.825, 1.6875],
+            _ => [1.4375, 1.625, 1.4375],
+        };
+        for (axis, expected) in first_vertex.iter().enumerate() {
+            assert!(
+                (cutout[0].position[axis] - expected).abs() < 0.0001,
+                "metadata {metadata}, axis {axis}: {}",
+                cutout[0].position[axis]
+            );
+        }
+        let expected_uvs = [
+            [7.0 / 16.0, 6.0 / 16.0],
+            [7.0 / 16.0, 8.0 / 16.0],
+            [9.0 / 16.0, 8.0 / 16.0],
+            [7.0 / 16.0, 6.0 / 16.0],
+            [9.0 / 16.0, 8.0 / 16.0],
+            [9.0 / 16.0, 6.0 / 16.0],
+            [9.0 / 16.0, 13.0 / 16.0],
+            [9.0 / 16.0, 15.0 / 16.0],
+            [7.0 / 16.0, 15.0 / 16.0],
+            [9.0 / 16.0, 13.0 / 16.0],
+            [7.0 / 16.0, 15.0 / 16.0],
+            [7.0 / 16.0, 13.0 / 16.0],
+            [0.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+        ];
+        assert_eq!(
+            cutout.iter().map(|vertex| vertex.uv).collect::<Vec<_>>(),
+            expected_uvs,
+            "metadata {metadata}"
+        );
+
+        if metadata == 5 {
+            let centered_vertices = [
+                [1.4375, 1.625, 1.4375],
+                [1.4375, 1.625, 1.5625],
+                [1.5625, 1.625, 1.5625],
+                [1.4375, 1.625, 1.4375],
+                [1.5625, 1.625, 1.5625],
+                [1.5625, 1.625, 1.4375],
+                [1.5625, 1.0, 1.4375],
+                [1.5625, 1.0, 1.5625],
+                [1.4375, 1.0, 1.5625],
+                [1.5625, 1.0, 1.4375],
+                [1.4375, 1.0, 1.5625],
+                [1.4375, 1.0, 1.4375],
+                [1.4375, 2.0, 1.4375],
+                [1.4375, 1.0, 1.4375],
+                [1.4375, 1.0, 1.5625],
+                [1.4375, 2.0, 1.4375],
+                [1.4375, 1.0, 1.5625],
+                [1.4375, 2.0, 1.5625],
+                [1.5625, 2.0, 1.5625],
+                [1.5625, 1.0, 1.5625],
+                [1.5625, 1.0, 1.4375],
+                [1.5625, 2.0, 1.5625],
+                [1.5625, 1.0, 1.4375],
+                [1.5625, 2.0, 1.4375],
+            ];
+            for (actual, expected) in cutout.iter().zip(centered_vertices) {
+                for (axis, expected) in expected.iter().enumerate() {
+                    assert!(
+                        (actual.position[axis] - expected).abs() < 0.0001,
+                        "vertex axis {axis}: {} != {}",
+                        actual.position[axis],
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn chunk_mesh_culls_faces_across_section_boundaries() {
     let mut chunks = store(1, 2, 16_384);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();

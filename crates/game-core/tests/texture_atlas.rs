@@ -248,6 +248,27 @@ fn lapis_block_faces_select_the_original_sprite_for_all_metadata() {
 }
 
 #[test]
+fn torch_faces_select_the_original_sprite_for_all_metadata() {
+    for metadata in 0_u16..=15 {
+        let state = BlockState::from_raw(50 | (metadata << 12));
+        for face in [
+            BlockTextureFace::Bottom,
+            BlockTextureFace::Top,
+            BlockTextureFace::North,
+            BlockTextureFace::South,
+            BlockTextureFace::West,
+            BlockTextureFace::East,
+        ] {
+            assert_eq!(
+                TextureTile::for_block_state_face(state, face).map(TextureTile::name),
+                Some("torch"),
+                "metadata {metadata}, face {face:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn grass_and_sandstone_faces_select_their_face_specific_tiles() {
     let (chunks, handle) = ready_chunk_with(BlockState::from_raw(2));
     let grass = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();

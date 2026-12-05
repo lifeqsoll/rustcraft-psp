@@ -183,6 +183,16 @@ impl ChunkMesh {
                         BlockQuery::OutOfBounds => continue,
                         BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
                     };
+                    if state.legacy_id().raw() == 50 {
+                        append_torch(
+                            &mut cutout_vertices,
+                            vertex_budget,
+                            block,
+                            origin,
+                            state.metadata(),
+                        )?;
+                        continue;
+                    }
                     if let Some((texture, color)) = crossed_plant_material(state) {
                         append_crossed_plant(
                             &mut cutout_vertices,
@@ -461,7 +471,7 @@ fn shape_for_mesh_world(
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
-        0 | 6 | 8..=11 | 31 | 37 | 38 | 83 => BlockShape::EMPTY,
+        0 | 6 | 8..=11 | 31 | 37 | 38 | 50 | 83 => BlockShape::EMPTY,
         1
         | 2
         | 3
@@ -529,6 +539,186 @@ fn crossed_plant_material(state: BlockState) -> Option<(TextureTile, u32)> {
         83 => Some((TextureTile::Reeds, 0xffff_ffff)),
         _ => None,
     }
+}
+
+fn append_torch(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    block: BlockPos,
+    origin: BlockPos,
+    metadata: u8,
+) -> Result<(), ChunkMeshError> {
+    const HALF_WIDTH: f64 = 0.0625;
+    const SHAFT_HEIGHT: f64 = 0.625;
+    const TRIANGLE_ORDER: [usize; 6] = [0, 1, 2, 0, 2, 3];
+
+    let new_len = vertices
+        .len()
+        .checked_add(24)
+        .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+    if new_len > vertex_budget {
+        return Err(ChunkMeshError::VertexBudgetExceeded);
+    }
+    vertices
+        .try_reserve(24)
+        .map_err(|_| ChunkMeshError::AllocationFailed)?;
+
+    let (x_offset, y_offset, z_offset, lean_x, lean_z) = match metadata {
+        1 => (-0.1, 0.2, 0.0, -0.4, 0.0),
+        2 => (0.1, 0.2, 0.0, 0.4, 0.0),
+        3 => (0.0, 0.2, -0.1, 0.0, -0.4),
+        4 => (0.0, 0.2, 0.1, 0.0, 0.4),
+        _ => (0.0, 0.0, 0.0, 0.0, 0.0),
+    };
+    let x_center = f64::from(block.x - origin.x) + x_offset + 0.5;
+    let y_base = f64::from(block.y - origin.y) + y_offset;
+    let z_center = f64::from(block.z - origin.z) + z_offset + 0.5;
+    let top_x = x_center + lean_x * (1.0 - SHAFT_HEIGHT);
+    let top_z = z_center + lean_z * (1.0 - SHAFT_HEIGHT);
+    let u7 = 7.0 / 16.0;
+    let u9 = 9.0 / 16.0;
+    let v6 = 6.0 / 16.0;
+    let v8 = 8.0 / 16.0;
+    let v13 = 13.0 / 16.0;
+    let v15 = 15.0 / 16.0;
+
+    // These four quads follow BlockRenderer's type-2 torch routine: top and
+    // bottom end faces, then the two opposed textured side faces.
+    let quads = [
+        [
+            (
+                [
+                    top_x - HALF_WIDTH,
+                    y_base + SHAFT_HEIGHT,
+                    top_z - HALF_WIDTH,
+                ],
+                [u7, v6],
+            ),
+            (
+                [
+                    top_x - HALF_WIDTH,
+                    y_base + SHAFT_HEIGHT,
+                    top_z + HALF_WIDTH,
+                ],
+                [u7, v8],
+            ),
+            (
+                [
+                    top_x + HALF_WIDTH,
+                    y_base + SHAFT_HEIGHT,
+                    top_z + HALF_WIDTH,
+                ],
+                [u9, v8],
+            ),
+            (
+                [
+                    top_x + HALF_WIDTH,
+                    y_base + SHAFT_HEIGHT,
+                    top_z - HALF_WIDTH,
+                ],
+                [u9, v6],
+            ),
+        ],
+        [
+            (
+                [
+                    x_center + lean_x + HALF_WIDTH,
+                    y_base,
+                    z_center + lean_z - HALF_WIDTH,
+                ],
+                [u9, v13],
+            ),
+            (
+                [
+                    x_center + lean_x + HALF_WIDTH,
+                    y_base,
+                    z_center + lean_z + HALF_WIDTH,
+                ],
+                [u9, v15],
+            ),
+            (
+                [
+                    x_center + lean_x - HALF_WIDTH,
+                    y_base,
+                    z_center + lean_z + HALF_WIDTH,
+                ],
+                [u7, v15],
+            ),
+            (
+                [
+                    x_center + lean_x - HALF_WIDTH,
+                    y_base,
+                    z_center + lean_z - HALF_WIDTH,
+                ],
+                [u7, v13],
+            ),
+        ],
+        [
+            (
+                [x_center - HALF_WIDTH, y_base + 1.0, z_center - HALF_WIDTH],
+                [0.0, 0.0],
+            ),
+            (
+                [
+                    x_center - HALF_WIDTH + lean_x,
+                    y_base,
+                    z_center - HALF_WIDTH + lean_z,
+                ],
+                [0.0, 1.0],
+            ),
+            (
+                [
+                    x_center - HALF_WIDTH + lean_x,
+                    y_base,
+                    z_center + HALF_WIDTH + lean_z,
+                ],
+                [1.0, 1.0],
+            ),
+            (
+                [x_center - HALF_WIDTH, y_base + 1.0, z_center + HALF_WIDTH],
+                [1.0, 0.0],
+            ),
+        ],
+        [
+            (
+                [x_center + HALF_WIDTH, y_base + 1.0, z_center + HALF_WIDTH],
+                [1.0, 0.0],
+            ),
+            (
+                [
+                    x_center + HALF_WIDTH + lean_x,
+                    y_base,
+                    z_center + HALF_WIDTH + lean_z,
+                ],
+                [1.0, 1.0],
+            ),
+            (
+                [
+                    x_center + HALF_WIDTH + lean_x,
+                    y_base,
+                    z_center - HALF_WIDTH + lean_z,
+                ],
+                [0.0, 1.0],
+            ),
+            (
+                [x_center + HALF_WIDTH, y_base + 1.0, z_center - HALF_WIDTH],
+                [0.0, 0.0],
+            ),
+        ],
+    ];
+
+    for quad in quads {
+        for corner in TRIANGLE_ORDER {
+            let (position, uv) = quad[corner];
+            vertices.push(MeshVertex {
+                position: [position[0] as f32, position[1] as f32, position[2] as f32],
+                uv,
+                texture: TextureTile::Torch,
+                color: 0xffff_ffff,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn append_crossed_plant(
