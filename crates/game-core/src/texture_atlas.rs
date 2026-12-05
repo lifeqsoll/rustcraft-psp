@@ -76,6 +76,10 @@ pub enum TextureTile {
     SpruceSapling = 69,
     BirchSapling = 70,
     JungleSapling = 71,
+    MushroomInside = 72,
+    MushroomBrownSkin = 73,
+    MushroomStem = 74,
+    MushroomRedSkin = 75,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -91,6 +95,10 @@ pub enum BlockTextureFace {
     Top,
     Bottom,
     Side,
+    North,
+    South,
+    West,
+    East,
 }
 
 impl HotbarBlockFace {
@@ -141,7 +149,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 72] = [
+    pub const ALL: [Self; 76] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -214,6 +222,10 @@ impl TextureTile {
         Self::SpruceSapling,
         Self::BirchSapling,
         Self::JungleSapling,
+        Self::MushroomInside,
+        Self::MushroomBrownSkin,
+        Self::MushroomStem,
+        Self::MushroomRedSkin,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -271,7 +283,11 @@ impl TextureTile {
             2 => match face {
                 BlockTextureFace::Top => Some(Self::GrassTop),
                 BlockTextureFace::Bottom => Some(Self::Dirt),
-                BlockTextureFace::Side => Some(Self::GrassSide),
+                BlockTextureFace::Side
+                | BlockTextureFace::North
+                | BlockTextureFace::South
+                | BlockTextureFace::West
+                | BlockTextureFace::East => Some(Self::GrassSide),
             },
             3 => Some(Self::Dirt),
             4 => Some(Self::Cobblestone),
@@ -297,13 +313,45 @@ impl TextureTile {
             21 => Some(Self::LapisOre),
             37 => Some(Self::YellowFlower),
             38 => Some(Self::RedFlower),
+            39 | 40 => {
+                let skin = if id == 39 {
+                    Self::MushroomBrownSkin
+                } else {
+                    Self::MushroomRedSkin
+                };
+                Some(match metadata {
+                    1..=9 => match face {
+                        BlockTextureFace::Top => skin,
+                        BlockTextureFace::North if metadata <= 3 => skin,
+                        BlockTextureFace::South if metadata >= 7 => skin,
+                        BlockTextureFace::West if matches!(metadata, 1 | 4 | 7) => skin,
+                        BlockTextureFace::East if matches!(metadata, 3 | 6 | 9) => skin,
+                        _ => Self::MushroomInside,
+                    },
+                    10 => match face {
+                        BlockTextureFace::Side
+                        | BlockTextureFace::North
+                        | BlockTextureFace::South
+                        | BlockTextureFace::West
+                        | BlockTextureFace::East => Self::MushroomStem,
+                        _ => Self::MushroomInside,
+                    },
+                    14 => skin,
+                    15 => Self::MushroomStem,
+                    _ => Self::MushroomInside,
+                })
+            }
             24 => match metadata {
                 1 => Some(Self::SandstoneCarved),
                 2 => Some(Self::SandstoneSmooth),
                 _ => match face {
                     BlockTextureFace::Top => Some(Self::SandstoneTop),
                     BlockTextureFace::Bottom => Some(Self::SandstoneBottom),
-                    BlockTextureFace::Side => Some(Self::SandstoneSide),
+                    BlockTextureFace::Side
+                    | BlockTextureFace::North
+                    | BlockTextureFace::South
+                    | BlockTextureFace::West
+                    | BlockTextureFace::East => Some(Self::SandstoneSide),
                 },
             },
             35 => Some(match metadata {
@@ -330,7 +378,11 @@ impl TextureTile {
                 1 => match face {
                     BlockTextureFace::Top => Some(Self::SandstoneTop),
                     BlockTextureFace::Bottom => Some(Self::SandstoneBottom),
-                    BlockTextureFace::Side => Some(Self::SandstoneSide),
+                    BlockTextureFace::Side
+                    | BlockTextureFace::North
+                    | BlockTextureFace::South
+                    | BlockTextureFace::West
+                    | BlockTextureFace::East => Some(Self::SandstoneSide),
                 },
                 2 => Some(Self::OakPlanks),
                 3 => Some(Self::Cobblestone),
@@ -340,7 +392,11 @@ impl TextureTile {
                 7 => match face {
                     BlockTextureFace::Top => Some(Self::QuartzTop),
                     BlockTextureFace::Bottom => Some(Self::QuartzBottom),
-                    BlockTextureFace::Side => Some(Self::QuartzSide),
+                    BlockTextureFace::Side
+                    | BlockTextureFace::North
+                    | BlockTextureFace::South
+                    | BlockTextureFace::West
+                    | BlockTextureFace::East => Some(Self::QuartzSide),
                 },
                 _ => Some(Self::Stone),
             },
@@ -365,7 +421,11 @@ impl TextureTile {
             155 => match face {
                 BlockTextureFace::Top => Some(Self::QuartzTop),
                 BlockTextureFace::Bottom => Some(Self::QuartzBottom),
-                BlockTextureFace::Side => Some(Self::QuartzSide),
+                BlockTextureFace::Side
+                | BlockTextureFace::North
+                | BlockTextureFace::South
+                | BlockTextureFace::West
+                | BlockTextureFace::East => Some(Self::QuartzSide),
             },
             _ => None,
         }
@@ -445,6 +505,10 @@ impl TextureTile {
             Self::SpruceSapling => "spruce_sapling",
             Self::BirchSapling => "birch_sapling",
             Self::JungleSapling => "jungle_sapling",
+            Self::MushroomInside => "mushroom_inside",
+            Self::MushroomBrownSkin => "mushroom_skin_brown",
+            Self::MushroomStem => "mushroom_skin_stem",
+            Self::MushroomRedSkin => "mushroom_skin_red",
         }
     }
 

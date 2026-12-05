@@ -473,6 +473,8 @@ fn shape_for_mesh_world(
         | 21
         | 24
         | 35
+        | 39
+        | 40
         | 41
         | 42
         | 43
@@ -1059,7 +1061,10 @@ fn block_texture_face(face: BlockFace) -> crate::texture_atlas::BlockTextureFace
     match face {
         BlockFace::Up => crate::texture_atlas::BlockTextureFace::Top,
         BlockFace::Down => crate::texture_atlas::BlockTextureFace::Bottom,
-        _ => crate::texture_atlas::BlockTextureFace::Side,
+        BlockFace::West => crate::texture_atlas::BlockTextureFace::West,
+        BlockFace::East => crate::texture_atlas::BlockTextureFace::East,
+        BlockFace::North => crate::texture_atlas::BlockTextureFace::North,
+        BlockFace::South => crate::texture_atlas::BlockTextureFace::South,
     }
 }
 

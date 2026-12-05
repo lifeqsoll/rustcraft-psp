@@ -72,3 +72,7 @@
 69	spruce_sapling	copy	textures/blocks/sapling_spruce.png
 70	birch_sapling	copy	textures/blocks/sapling_birch.png
 71	jungle_sapling	copy	textures/blocks/sapling_jungle.png
+72	mushroom_inside	copy	textures/blocks/mushroom_inside.png
+73	mushroom_skin_brown	copy	textures/blocks/mushroom_skin_brown.png
+74	mushroom_skin_stem	copy	textures/blocks/mushroom_skin_stem.png
+75	mushroom_skin_red	copy	textures/blocks/mushroom_skin_red.png

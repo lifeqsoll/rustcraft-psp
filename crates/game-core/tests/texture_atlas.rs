@@ -221,6 +221,56 @@ fn grass_and_sandstone_faces_select_their_face_specific_tiles() {
 }
 
 #[test]
+fn mushroom_block_faces_match_legacy_152_metadata_textures() {
+    use rustcraft_core::texture_atlas::BlockTextureFace::{
+        Bottom, East, North, Side, South, Top, West,
+    };
+
+    let faces = [Bottom, Top, North, South, West, East];
+    let inside = 72;
+    let brown_skin = 73;
+    let stem = 74;
+    let red_skin = 75;
+    let cases = [
+        [inside; 6],
+        [inside, brown_skin, brown_skin, inside, brown_skin, inside],
+        [inside, brown_skin, brown_skin, inside, inside, inside],
+        [inside, brown_skin, brown_skin, inside, inside, brown_skin],
+        [inside, brown_skin, inside, inside, brown_skin, inside],
+        [inside, brown_skin, inside, inside, inside, inside],
+        [inside, brown_skin, inside, inside, inside, brown_skin],
+        [inside, brown_skin, inside, brown_skin, brown_skin, inside],
+        [inside, brown_skin, inside, brown_skin, inside, inside],
+        [inside, brown_skin, inside, brown_skin, inside, brown_skin],
+        [inside, inside, stem, stem, stem, stem],
+        [inside; 6],
+        [inside; 6],
+        [inside; 6],
+        [brown_skin; 6],
+        [stem; 6],
+    ];
+
+    for (legacy_id, skin_index) in [(39_u16, brown_skin), (40_u16, red_skin)] {
+        for (metadata, expected_brown) in cases.iter().enumerate() {
+            let expected =
+                expected_brown.map(|tile| if tile == brown_skin { skin_index } else { tile });
+            for (face, expected_tile) in faces.into_iter().zip(expected) {
+                let state = BlockState::from_raw(legacy_id | ((metadata as u16) << 12));
+                assert_eq!(
+                    TextureTile::for_block_state_face(state, face).map(|tile| tile as u8),
+                    Some(expected_tile),
+                    "block {legacy_id}, metadata {metadata}, face {face:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        TextureTile::for_block_state_face(BlockState::from_raw(39), Side).map(|tile| tile as u8),
+        Some(inside)
+    );
+}
+
+#[test]
 fn grass_side_top_of_texture_maps_to_top_of_block() {
     let (chunks, handle) = ready_chunk_with(BlockState::from_raw(2));
     let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
