@@ -416,12 +416,13 @@ impl<
                 self.draw_offset as *mut c_void,
                 i32::from(FRAME_STRIDE),
             );
+            // GU state persists between direct lists. A translucent pass masks
+            // depth writes, so restore them before clearing the next frame's
+            // depth buffer; setting this after sceGuClear leaves stale depth.
+            sys::sceGuDepthMask(0);
             sys::sceGuClearColor(clear_color);
             sys::sceGuClearDepth(0);
             sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
-            // GU render state persists between direct lists; begin every frame
-            // with writable depth so opaque and cutout passes remain authoritative.
-            sys::sceGuDepthMask(0);
             // Fade geometry toward the frame's sky color over the final 35%
             // of the camera range. From a centered player, the radius-two
             // window reaches about 57 blocks at its corners.

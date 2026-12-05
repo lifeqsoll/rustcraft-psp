@@ -631,6 +631,35 @@ impl InteractiveWorld {
         }
 
         let spawn = find_safe_spawn(&chunks, 0, 0)?;
+        if cfg!(any(
+            feature = "glass-preview",
+            feature = "glass-preview-opaque"
+        )) {
+            let fixture_x = block_coordinate(spawn.x)?;
+            let fixture_y = block_coordinate(spawn.y)? + 1;
+            let fixture_z = block_coordinate(spawn.z)? + 4;
+            for offset_x in 0..2 {
+                chunks
+                    .set_block(
+                        BlockPos::new(fixture_x + offset_x, fixture_y, fixture_z),
+                        BlockState::from_raw(20),
+                    )
+                    .map_err(chunk_error)?;
+                chunks
+                    .set_block(
+                        BlockPos::new(fixture_x + offset_x, fixture_y, fixture_z + 1),
+                        STONE,
+                    )
+                    .map_err(chunk_error)?;
+            }
+            log.line(
+                storage,
+                format_args!(
+                    "glass_preview,seed={seed},glass_x={fixture_x},glass_y={fixture_y},glass_z={fixture_z},pair=2,opaque_backing=stone"
+                ),
+            );
+            log.flush(storage);
+        }
         let mut meshes = Vec::new();
         meshes
             .try_reserve_exact(SAVED_WORLD_MESHES)
@@ -1475,7 +1504,14 @@ fn upload_window_meshes_from_store(
             for (source_vertices, pass) in [
                 (mesh.vertices(), RenderPass::Opaque),
                 (mesh.cutout_vertices(), RenderPass::Cutout),
-                (mesh.translucent_vertices(), RenderPass::Translucent),
+                (
+                    mesh.translucent_vertices(),
+                    if cfg!(feature = "glass-preview-opaque") {
+                        RenderPass::Opaque
+                    } else {
+                        RenderPass::Translucent
+                    },
+                ),
             ] {
                 if source_vertices.is_empty() {
                     continue;
@@ -2250,6 +2286,16 @@ fn select_creative_world(
     slots: CreativeWorldSlots,
     log: &mut SessionLog,
 ) -> PlatformResult<Option<(CreativeWorldSlot, i64, Buttons)>> {
+    if cfg!(any(
+        feature = "glass-preview",
+        feature = "glass-preview-empty",
+        feature = "glass-preview-opaque"
+    )) {
+        let slot = CreativeWorldSlot::new(0).ok_or_else(|| invalid_error(Operation::Open))?;
+        log.line(storage, "glass_preview,world_slot=0,seed=3,menu=skipped");
+        log.flush(storage);
+        return Ok(Some((slot, RUNTIME_WORLD_SEED, Buttons::NONE)));
+    }
     let mut menu = CreativeWorldMenu::new(RUNTIME_WORLD_SEED);
     let mut controller = ControllerMapper::default();
     controller.switch_context(InputContext::MainMenu, Buttons::NONE);

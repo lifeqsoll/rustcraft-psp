@@ -19,5 +19,8 @@ interactive = []
 generated-world = ["interactive"]
 render-diagnostic = ["interactive"]
 inventory-preview = ["generated-world"]
+glass-preview = ["generated-world"]
+glass-preview-empty = ["generated-world"]
+glass-preview-opaque = ["generated-world"]
 
 [workspace]
