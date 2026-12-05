@@ -17,6 +17,7 @@ pub const SECTIONS_PER_CHUNK: usize = 16;
 pub const LIGHT_NIBBLE_BYTES: usize = SECTION_BLOCK_COUNT / 2;
 
 const AIR: BlockState = BlockState::from_raw(0);
+const MAX_BLOCK_LIGHT_PROPAGATION_DISTANCE: usize = 14;
 
 /// Fixed limits for all resident pools owned by [`ChunkStore`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +67,31 @@ impl ChunkStoreConfig {
 pub enum LightChannel {
     Block,
     Sky,
+}
+
+/// Caller-owned packed light arrays for one resident section replacement.
+#[derive(Clone, Copy, Debug)]
+pub struct LightSectionUpdate<'a> {
+    pub chunk: ChunkHandle,
+    pub section_y: u8,
+    pub block_light: &'a [u8],
+    pub sky_light: &'a [u8],
+}
+
+impl<'a> LightSectionUpdate<'a> {
+    pub const fn new(
+        chunk: ChunkHandle,
+        section_y: u8,
+        block_light: &'a [u8],
+        sky_light: &'a [u8],
+    ) -> Self {
+        Self {
+            chunk,
+            section_y,
+            block_light,
+            sky_light,
+        }
+    }
 }
 
 /// A resident chunk's progress through loading, generation, and eviction.
@@ -167,6 +193,7 @@ pub enum ChunkError {
     LightRevisionExhausted,
     InvalidTransition,
     InvalidSectionY,
+    DuplicateLightUpdate,
     BlockOutOfBounds,
     SectionIndexOutOfBounds,
     StaleChunkHandle,
@@ -941,6 +968,230 @@ impl ChunkStore {
         Ok(())
     }
 
+    /// Atomically replaces several packed light sections across resident chunks.
+    ///
+    /// Validation, quota checks, and all dense-channel allocations finish
+    /// before any section is changed. Each touched chunk's light revision is
+    /// advanced once after the batch commits.
+    pub fn replace_section_lights_many(
+        &mut self,
+        updates: &[LightSectionUpdate<'_>],
+    ) -> Result<(), ChunkError> {
+        let mut prepared_count = 0_usize;
+        let mut added_slots = 0_usize;
+        let mut freed_slots = 0_usize;
+        let mut next_used_bytes = self.lights.used_bytes;
+
+        for (index, update) in updates.iter().enumerate() {
+            if usize::from(update.section_y) >= SECTIONS_PER_CHUNK {
+                return Err(ChunkError::InvalidSectionY);
+            }
+            if update.block_light.len() != LIGHT_NIBBLE_BYTES
+                || update.sky_light.len() != LIGHT_NIBBLE_BYTES
+            {
+                return Err(ChunkError::InvalidLightArrayLength);
+            }
+            if updates[..index].iter().any(|previous| {
+                previous.chunk == update.chunk && previous.section_y == update.section_y
+            }) {
+                return Err(ChunkError::DuplicateLightUpdate);
+            }
+            let chunk = self.chunk(update.chunk)?;
+            if matches!(
+                chunk.lifecycle,
+                ChunkLifecycle::Saving | ChunkLifecycle::EvictPending
+            ) {
+                return Err(ChunkError::InvalidTransition);
+            }
+            let previous = chunk.light_sections[usize::from(update.section_y)];
+            let old_bytes = if let Some(handle) = previous {
+                let section = self.lights.section(handle)?;
+                if section.block.matches(update.block_light)
+                    && section.sky.matches(update.sky_light)
+                {
+                    continue;
+                }
+                section.payload_bytes()
+            } else if LightSection::arrays_are_clear(update.block_light, update.sky_light) {
+                continue;
+            } else {
+                0
+            };
+            let new_bytes = LightSection::payload_bytes_for(update.block_light, update.sky_light);
+            next_used_bytes = next_used_bytes
+                .checked_sub(old_bytes)
+                .and_then(|bytes| bytes.checked_add(new_bytes))
+                .ok_or(ChunkError::LightBudgetExceeded)?;
+            if let Some(previous_handle) = previous {
+                if LightSection::arrays_are_clear(update.block_light, update.sky_light) {
+                    freed_slots = freed_slots
+                        .checked_add(1)
+                        .ok_or(ChunkError::LightSectionCapacityFull)?;
+                    self.lights.can_free(previous_handle)?;
+                }
+            } else {
+                added_slots = added_slots
+                    .checked_add(1)
+                    .ok_or(ChunkError::LightSectionCapacityFull)?;
+            }
+            prepared_count = prepared_count
+                .checked_add(1)
+                .ok_or(ChunkError::LightSectionCapacityFull)?;
+        }
+
+        if prepared_count == 0 {
+            return Ok(());
+        }
+        if next_used_bytes > self.lights.max_bytes {
+            return Err(ChunkError::LightBudgetExceeded);
+        }
+        let free_slots = self
+            .lights
+            .slots
+            .iter()
+            .filter(|slot| slot.section.is_none())
+            .count();
+        if free_slots.saturating_add(freed_slots) < added_slots {
+            return Err(ChunkError::LightSectionCapacityFull);
+        }
+        for (index, update) in updates.iter().enumerate() {
+            if updates[..index]
+                .iter()
+                .any(|previous| previous.chunk == update.chunk)
+            {
+                continue;
+            }
+            let mut has_change = false;
+            for candidate in updates
+                .iter()
+                .filter(|candidate| candidate.chunk == update.chunk)
+            {
+                let previous =
+                    self.chunk(candidate.chunk)?.light_sections[usize::from(candidate.section_y)];
+                let matches = if let Some(handle) = previous {
+                    let section = self.lights.section(handle)?;
+                    section.block.matches(candidate.block_light)
+                        && section.sky.matches(candidate.sky_light)
+                } else {
+                    LightSection::arrays_are_clear(candidate.block_light, candidate.sky_light)
+                };
+                has_change |= !matches;
+            }
+            if has_change {
+                self.chunk(update.chunk)?
+                    .light_revision
+                    .checked_add(1)
+                    .ok_or(ChunkError::LightRevisionExhausted)?;
+            }
+        }
+
+        let mut prepared = Vec::new();
+        prepared
+            .try_reserve_exact(prepared_count)
+            .map_err(|_| ChunkError::AllocationFailed)?;
+        for update in updates {
+            let chunk = self.chunk(update.chunk)?;
+            let previous = chunk.light_sections[usize::from(update.section_y)];
+            let unchanged = if let Some(handle) = previous {
+                let section = self.lights.section(handle)?;
+                section.block.matches(update.block_light) && section.sky.matches(update.sky_light)
+            } else {
+                LightSection::arrays_are_clear(update.block_light, update.sky_light)
+            };
+            if unchanged {
+                continue;
+            }
+            let replacement =
+                if LightSection::arrays_are_clear(update.block_light, update.sky_light) {
+                    None
+                } else {
+                    Some(LightSection::from_packed(
+                        update.block_light,
+                        update.sky_light,
+                    )?)
+                };
+            let old_bytes = if let Some(handle) = previous {
+                self.lights.section(handle)?.payload_bytes()
+            } else {
+                0
+            };
+            let new_bytes = replacement.as_ref().map_or(0, LightSection::payload_bytes);
+            prepared.push(PreparedLightUpdate {
+                chunk: update.chunk,
+                section_index: usize::from(update.section_y),
+                previous,
+                replacement,
+                old_bytes,
+                new_bytes,
+            });
+        }
+
+        for update in prepared
+            .iter()
+            .filter(|update| update.previous.is_some() && update.replacement.is_none())
+        {
+            let previous = update.previous.expect("filtered previous handle");
+            self.lights
+                .free(previous)
+                .expect("light batch freeing was prevalidated");
+            self.chunk_mut(update.chunk)
+                .expect("light batch chunk was prevalidated")
+                .light_sections[update.section_index] = None;
+        }
+        for update in prepared
+            .iter_mut()
+            .filter(|update| update.previous.is_some() && update.replacement.is_some())
+        {
+            let previous = update.previous.expect("filtered previous handle");
+            *self
+                .lights
+                .section_mut(previous)
+                .expect("light batch handle was prevalidated") =
+                update.replacement.take().expect("replacement was selected");
+            self.lights.used_bytes = self.lights.used_bytes - update.old_bytes + update.new_bytes;
+        }
+        for update in prepared
+            .iter_mut()
+            .filter(|update| update.previous.is_none())
+        {
+            let slot_index = self
+                .lights
+                .slots
+                .iter()
+                .position(|slot| slot.section.is_none())
+                .expect("light batch slot capacity was prevalidated");
+            let slot = &mut self.lights.slots[slot_index];
+            let handle = LightSectionHandle {
+                slot: slot_index,
+                generation: slot.generation,
+            };
+            slot.section = Some(
+                update
+                    .replacement
+                    .take()
+                    .expect("new light section has a replacement"),
+            );
+            self.lights.used_bytes += update.new_bytes;
+            self.lights.allocated += 1;
+            self.chunk_mut(update.chunk)
+                .expect("light batch chunk was prevalidated")
+                .light_sections[update.section_index] = Some(handle);
+        }
+        for (index, update) in prepared.iter().enumerate() {
+            if prepared[..index]
+                .iter()
+                .any(|previous| previous.chunk == update.chunk)
+            {
+                continue;
+            }
+            let chunk = self
+                .chunk_mut(update.chunk)
+                .expect("light batch chunk was prevalidated");
+            chunk.light_revision += 1;
+        }
+        Ok(())
+    }
+
     /// Copies packed channels into caller-owned buffers; absent channels read as zero.
     pub fn copy_section_lights(
         &self,
@@ -1011,52 +1262,54 @@ impl ChunkStore {
         section_y: usize,
         local: LocalBlockPos,
     ) {
-        let mut mask = 1_u16 << section_y;
+        let local_x = usize::from(local.x());
         let local_y = usize::from(local.y());
-        if local_y == 0 && section_y > 0 {
-            mask |= 1_u16 << (section_y - 1);
-        }
-        if local_y == SECTION_EDGE - 1 && section_y + 1 < SECTIONS_PER_CHUNK {
-            mask |= 1_u16 << (section_y + 1);
-        }
+        let local_z = usize::from(local.z());
+        let mask = light_sections_within_vertical_radius(
+            section_y,
+            local_y,
+            MAX_BLOCK_LIGHT_PROPAGATION_DISTANCE,
+        );
         if let Some(slot) = self.find_chunk_slot(position)
             && let Some(chunk) = self.chunks[slot].chunk.as_mut()
         {
             chunk.dirty_light_sections |= mask;
         }
 
-        let x = local.x();
-        let z = local.z();
-        let mut neighbors = [None; 4];
-        if x == 0 {
-            neighbors[0] = position
-                .x
-                .checked_sub(1)
-                .map(|neighbor_x| ChunkPos::new(neighbor_x, position.z));
-        }
-        if x == (CHUNK_WIDTH as u8 - 1) {
-            neighbors[1] = position
-                .x
-                .checked_add(1)
-                .map(|neighbor_x| ChunkPos::new(neighbor_x, position.z));
-        }
-        if z == 0 {
-            neighbors[2] = position
-                .z
-                .checked_sub(1)
-                .map(|neighbor_z| ChunkPos::new(position.x, neighbor_z));
-        }
-        if z == (CHUNK_WIDTH as u8 - 1) {
-            neighbors[3] = position
-                .z
-                .checked_add(1)
-                .map(|neighbor_z| ChunkPos::new(position.x, neighbor_z));
-        }
-        for neighbor in neighbors.into_iter().flatten() {
-            if let Some(slot) = self.find_chunk_slot(neighbor)
-                && let Some(chunk) = self.chunks[slot].chunk.as_mut()
-            {
-                chunk.dirty_light_sections |= 1_u16 << section_y;
+        for dx in -1_i32..=1 {
+            for dz in -1_i32..=1 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let horizontal_distance = match dx {
+                    -1 => local_x + 1,
+                    1 => SECTION_EDGE - local_x,
+                    _ => 0,
+                } + match dz {
+                    -1 => local_z + 1,
+                    1 => SECTION_EDGE - local_z,
+                    _ => 0,
+                };
+                if horizontal_distance > MAX_BLOCK_LIGHT_PROPAGATION_DISTANCE {
+                    continue;
+                }
+                let Some(neighbor_x) = position.x.checked_add(dx) else {
+                    continue;
+                };
+                let Some(neighbor_z) = position.z.checked_add(dz) else {
+                    continue;
+                };
+                let neighbor = ChunkPos::new(neighbor_x, neighbor_z);
+                let mask = light_sections_within_vertical_radius(
+                    section_y,
+                    local_y,
+                    MAX_BLOCK_LIGHT_PROPAGATION_DISTANCE - horizontal_distance,
+                );
+                if let Some(slot) = self.find_chunk_slot(neighbor)
+                    && let Some(chunk) = self.chunks[slot].chunk.as_mut()
+                {
+                    chunk.dirty_light_sections |= mask;
+                }
             }
         }
     }
@@ -1531,6 +1784,15 @@ struct LightSectionSlot {
     section: Option<LightSection>,
 }
 
+struct PreparedLightUpdate {
+    chunk: ChunkHandle,
+    section_index: usize,
+    previous: Option<LightSectionHandle>,
+    replacement: Option<LightSection>,
+    old_bytes: usize,
+    new_bytes: usize,
+}
+
 struct LightSection {
     block: PackedLight,
     sky: PackedLight,
@@ -1634,6 +1896,17 @@ impl PackedLight {
             LIGHT_NIBBLE_BYTES
         }
     }
+}
+
+fn light_sections_within_vertical_radius(section_y: usize, local_y: usize, radius: usize) -> u16 {
+    let mut mask = 1_u16 << section_y;
+    if section_y > 0 && local_y < radius {
+        mask |= 1_u16 << (section_y - 1);
+    }
+    if section_y + 1 < SECTIONS_PER_CHUNK && SECTION_EDGE - local_y <= radius {
+        mask |= 1_u16 << (section_y + 1);
+    }
+    mask
 }
 
 fn nibble_get(bytes: &[u8], index: usize) -> u8 {

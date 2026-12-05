@@ -27,7 +27,10 @@ mod transaction;
 mod world_directory;
 mod world_metadata;
 
-pub use block_light::{LegacyBlockLightError, rebuild_legacy_block_light};
+pub use block_light::{
+    LegacyBlockLightChunk, LegacyBlockLightError, rebuild_legacy_block_light,
+    rebuild_legacy_block_light_chunks,
+};
 pub use chunk_export::{
     ChunkExportError, LegacyChunkBlockArrays, LegacySectionBlockArrays, export_chunk_block_arrays,
 };
@@ -65,7 +68,10 @@ pub use region::{
     RegionLimits, RegionWriteError, RegionWriteLimits, RegionWritePlan, prepare_chunk_write,
     region_cache_hit, replace_region_cache,
 };
-pub use runtime_block_light::{ResidentBlockLightError, rebuild_resident_chunk_block_light};
+pub use runtime_block_light::{
+    ResidentBlockLightError, ResidentChunkBlockLight, rebuild_resident_chunk_block_light,
+    rebuild_resident_chunks_block_light,
+};
 pub use sky_light::{
     LegacySkylightChunk, LegacySkylightError, rebuild_legacy_skylight,
     rebuild_legacy_skylight_chunks,

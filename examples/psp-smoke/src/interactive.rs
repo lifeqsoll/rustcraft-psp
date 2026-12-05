@@ -14,7 +14,7 @@ use rustcraft_core::{
     chunk_mesh::{ChunkMesh, ChunkMeshError, section_may_depend_on_block_edit},
     chunks::{
         BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
-        DirtyLightScheduler, GenerationOutcome,
+        DirtyLightScheduler, GenerationOutcome, LightSectionUpdate,
     },
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
@@ -56,10 +56,10 @@ use rustcraft_save_anvil::{
     CreativeWorldSlots, LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
     LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths, LegacyWorldData,
     LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
-    WorldDirectoryError, build_legacy_generated_chunk_nbt, export_chunk_block_arrays,
-    import_region_chunk, legacy_152_block_light_properties, read_region_snapshot_recovering,
-    rebuild_resident_chunk_block_light, region_cache_hit, replace_region_cache,
-    ResidentBlockLightError,
+    ResidentBlockLightError, WorldDirectoryError, build_legacy_generated_chunk_nbt,
+    export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
+    read_region_snapshot_recovering, rebuild_resident_chunks_block_light, region_cache_hit,
+    replace_region_cache,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -69,7 +69,7 @@ const STREAM_STEP_CHUNKS: usize = CHUNK_WINDOW_SIDE;
 const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
 const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
 const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
-const LIGHT_REBUILDS_PER_FRAME: usize = 1;
+const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 2;
@@ -305,8 +305,8 @@ fn draw_world_mesh(
         .map_err(|_| invalid_error(Operation::Render))?;
     let transform = Matrix4::translation(
         (i64::from(chunk_origin.x) - i64::from(render_origin.x)) as f32,
-        (i64::from(chunk_origin.y + i32::from(mesh.section_y) * 16)
-            - i64::from(render_origin.y)) as f32,
+        (i64::from(chunk_origin.y + i32::from(mesh.section_y) * 16) - i64::from(render_origin.y))
+            as f32,
         (i64::from(chunk_origin.z) - i64::from(render_origin.z)) as f32,
     )?;
     renderer.draw_mesh(mesh.handle, &transform)
@@ -389,6 +389,7 @@ enum RuntimeLightError {
 struct RuntimeLightReport {
     position: ChunkPos,
     dirty_sections: u16,
+    chunks_rebuilt: usize,
     result: Result<(), RuntimeLightError>,
 }
 
@@ -471,13 +472,15 @@ impl InteractiveWorld {
             ),
         );
         log.flush(storage);
-        let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
-            RESIDENT_CHUNKS,
-            RESIDENT_CHUNKS * 16,
-            RESIDENT_CHUNKS * 16 * 8192,
-            RESIDENT_CHUNKS,
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(
+                RESIDENT_CHUNKS,
+                RESIDENT_CHUNKS * 16,
+                RESIDENT_CHUNKS * 16 * 8192,
+                RESIDENT_CHUNKS,
+            )
+            .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES),
         )
-        .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES))
         .map_err(chunk_error)?;
         let mut chunk_handles = Vec::new();
         chunk_handles
@@ -564,13 +567,15 @@ impl InteractiveWorld {
         let center = ChunkPos::new(0, 0);
         let window =
             ChunkWindow::new(CHUNK_WINDOW_RADIUS).map_err(|_| invalid_error(Operation::Memory))?;
-        let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
-            RESIDENT_CHUNKS,
-            RESIDENT_CHUNKS * 16,
-            RESIDENT_CHUNKS * 16 * CHUNK_MESH_VERTEX_BUDGET,
-            RESIDENT_CHUNKS,
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(
+                RESIDENT_CHUNKS,
+                RESIDENT_CHUNKS * 16,
+                RESIDENT_CHUNKS * 16 * CHUNK_MESH_VERTEX_BUDGET,
+                RESIDENT_CHUNKS,
+            )
+            .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES),
         )
-        .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES))
         .map_err(chunk_error)?;
         let mut chunk_handles = Vec::new();
         chunk_handles
@@ -915,13 +920,15 @@ impl InteractiveWorld {
     }
 
     fn build_synthetic() -> PlatformResult<Self> {
-        let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
-            RESIDENT_CHUNKS,
-            RESIDENT_CHUNKS * 16,
-            2 * 1024 * 1024,
-            RESIDENT_CHUNKS,
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(
+                RESIDENT_CHUNKS,
+                RESIDENT_CHUNKS * 16,
+                2 * 1024 * 1024,
+                RESIDENT_CHUNKS,
+            )
+            .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES),
         )
-        .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES))
         .map_err(chunk_error)?;
         let mut chunk_handles = Vec::new();
         chunk_handles
@@ -1469,7 +1476,7 @@ impl InteractiveWorld {
         })
     }
 
-    /// Rebuilds at most one ready chunk's complete 16-section BlockLight per frame.
+    /// Rebuilds one loaded 3×3 neighborhood's BlockLight per frame at most.
     /// Failed revisions stay dirty but are not retried until block contents change.
     fn rebuild_one_dirty_light_chunk(&mut self) -> Option<RuntimeLightReport> {
         let count = self.chunk_handles.len().min(RESIDENT_CHUNKS);
@@ -1496,56 +1503,102 @@ impl InteractiveWorld {
             }
         }
 
-        let (handle, dirty_sections) = self.light_scheduler.next_ready_dirty_chunk(
-            &self.chunks,
-            &self.chunk_handles[..count],
-        )?;
+        let (handle, dirty_sections) = self
+            .light_scheduler
+            .next_ready_dirty_chunk(&self.chunks, &self.chunk_handles[..count])?;
         let position = self.chunks.position(handle).ok()?;
         let block_revision = self.chunks.revision(handle).ok()?;
         let light_bytes = self.chunks.light_bytes();
         let light_sections = self.chunks.light_section_count();
-        if self.light_failure_is_current(
-            position,
-            block_revision,
-            light_bytes,
-            light_sections,
-        ) {
+        if self.light_failure_is_current(position, block_revision, light_bytes, light_sections) {
             return None;
         }
 
-        let result = (|| {
-            let rebuilt = rebuild_resident_chunk_block_light(&self.chunks, handle)
-                .map_err(RuntimeLightError::Rebuild)?;
-            for section in rebuilt {
-                self.chunks
-                    .replace_section_lights(
-                        handle,
+        let mut neighborhood = [handle; 9];
+        let mut captured_dirty = [(handle, 0_u16); 9];
+        let mut neighborhood_count = 0;
+        for &candidate in self.chunk_handles.iter().take(count) {
+            if self.chunks.lifecycle(candidate) != Ok(ChunkLifecycle::Ready) {
+                continue;
+            }
+            let Ok(candidate_position) = self.chunks.position(candidate) else {
+                continue;
+            };
+            if candidate_position.x.abs_diff(position.x) > 1
+                || candidate_position.z.abs_diff(position.z) > 1
+            {
+                continue;
+            }
+            if neighborhood_count == neighborhood.len() {
+                break;
+            }
+            let Ok(candidate_dirty) = self.chunks.dirty_light_sections(candidate) else {
+                continue;
+            };
+            neighborhood[neighborhood_count] = candidate;
+            captured_dirty[neighborhood_count] = (candidate, candidate_dirty);
+            neighborhood_count += 1;
+        }
+        if neighborhood_count == 0 {
+            return None;
+        }
+
+        let rebuild_result = (|| {
+            let rebuilt = rebuild_resident_chunks_block_light(
+                &self.chunks,
+                &neighborhood[..neighborhood_count],
+            )
+            .map_err(RuntimeLightError::Rebuild)?;
+            if rebuilt.len() != neighborhood_count {
+                return Err(RuntimeLightError::Rebuild(
+                    ResidentBlockLightError::InvalidSectionSet,
+                ));
+            }
+            let update_count = rebuilt.iter().map(|chunk| chunk.sections.len()).sum();
+            let mut updates = Vec::new();
+            updates
+                .try_reserve_exact(update_count)
+                .map_err(|_| RuntimeLightError::Rebuild(ResidentBlockLightError::AllocationFailed))?;
+            for chunk in &rebuilt {
+                for section in &chunk.sections {
+                    updates.push(LightSectionUpdate::new(
+                        chunk.handle,
                         section.y,
                         &section.block_light,
                         &section.sky_light,
-                    )
-                    .map_err(RuntimeLightError::Store)?;
+                    ));
+                }
             }
             self.chunks
-                .clear_dirty_light_sections(handle, dirty_sections)
-                .map_err(RuntimeLightError::Store)
+                .replace_section_lights_many(&updates)
+                .map_err(RuntimeLightError::Store)?;
+            for &(captured_handle, captured_mask) in &captured_dirty[..neighborhood_count] {
+                if captured_mask != 0 {
+                    self.chunks
+                        .clear_dirty_light_sections(captured_handle, captured_mask)
+                        .map_err(RuntimeLightError::Store)?;
+                }
+            }
+            Ok(rebuilt.len())
         })();
 
+        let chunks_rebuilt = rebuild_result.as_ref().copied().unwrap_or(0);
+        let result = rebuild_result.map(|_| ());
         if result.is_err() {
             let light_bytes = self.chunks.light_bytes();
             let light_sections = self.chunks.light_section_count();
-            self.remember_light_failure(
-                position,
-                block_revision,
-                light_bytes,
-                light_sections,
-            );
+            self.remember_light_failure(position, block_revision, light_bytes, light_sections);
         } else {
-            self.clear_light_failure(position);
+            for &chunk_handle in &neighborhood[..neighborhood_count] {
+                if let Ok(chunk_position) = self.chunks.position(chunk_handle) {
+                    self.clear_light_failure(chunk_position);
+                }
+            }
         }
         Some(RuntimeLightReport {
             position,
             dirty_sections,
+            chunks_rebuilt,
             result,
         })
     }
@@ -1582,16 +1635,21 @@ impl InteractiveWorld {
         light_bytes: usize,
         light_sections: usize,
     ) {
-        if let Some(slot) = self.failed_light_updates.iter_mut().find(|slot| {
-            slot.is_some_and(|failure| failure.position == position)
-        }) {
+        if let Some(slot) = self
+            .failed_light_updates
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|failure| failure.position == position))
+        {
             *slot = Some(FailedLightUpdate {
                 position,
                 block_revision: revision,
                 light_bytes,
                 light_sections,
             });
-        } else if let Some(slot) = self.failed_light_updates.iter_mut().find(|slot| slot.is_none())
+        } else if let Some(slot) = self
+            .failed_light_updates
+            .iter_mut()
+            .find(|slot| slot.is_none())
         {
             *slot = Some(FailedLightUpdate {
                 position,
@@ -3683,7 +3741,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             }
         }
 
-        for _ in 0..LIGHT_REBUILDS_PER_FRAME {
+        for _ in 0..LIGHT_REBUILD_REGIONS_PER_FRAME {
             let lighting_started = clock.now_micros()?;
             let Some(report) = world.rebuild_one_dirty_light_chunk() else {
                 break;
@@ -3693,9 +3751,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 Ok(()) => log.line(
                     storage,
                     format_args!(
-                        "lighting,rebuild=complete,x={},z={},dirty_mask=0x{:04x},dirty_sections_count={},elapsed_us={elapsed_us}",
+                        "lighting,rebuild=complete,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},dirty_sections_count={},elapsed_us={elapsed_us}",
                         report.position.x,
                         report.position.z,
+                        report.chunks_rebuilt,
                         report.dirty_sections,
                         report.dirty_sections.count_ones()
                     ),
@@ -3703,9 +3762,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 Err(error) => log.line(
                     storage,
                     format_args!(
-                        "lighting,rebuild=deferred,x={},z={},dirty_mask=0x{:04x},elapsed_us={elapsed_us},error={error:?}",
+                        "lighting,rebuild=deferred,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},elapsed_us={elapsed_us},error={error:?}",
                         report.position.x,
                         report.position.z,
+                        report.chunks_rebuilt,
                         report.dirty_sections
                     ),
                 ),
@@ -3884,7 +3944,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             .iter()
             .filter(|mesh| mesh.pass != RenderPass::Translucent)
         {
-            draw_world_mesh(&world.chunks, &mut renderer, mesh, player_view.render_origin)?;
+            draw_world_mesh(
+                &world.chunks,
+                &mut renderer,
+                mesh,
+                player_view.render_origin,
+            )?;
         }
         #[cfg(any(
             feature = "glass-preview",
@@ -3919,7 +3984,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             .iter()
             .filter(|mesh| mesh.pass == RenderPass::Translucent)
         {
-            draw_world_mesh(&world.chunks, &mut renderer, mesh, player_view.render_origin)?;
+            draw_world_mesh(
+                &world.chunks,
+                &mut renderer,
+                mesh,
+                player_view.render_origin,
+            )?;
         }
         #[cfg(any(
             feature = "glass-preview",
@@ -3965,8 +4035,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             feature = "glass-preview-opaque"
         ))]
         if !render_stats_logged {
-            let (_, command_list_capacity, pass_draw_counts) =
-                renderer.render_debug_stats();
+            let (_, command_list_capacity, pass_draw_counts) = renderer.render_debug_stats();
             log.line(
                 storage,
                 format_args!(

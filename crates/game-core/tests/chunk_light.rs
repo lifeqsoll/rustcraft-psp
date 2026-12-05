@@ -2,6 +2,7 @@ use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::ChunkMesh;
 use rustcraft_core::chunks::{
     ChunkError, ChunkLifecycle, ChunkStore, ChunkStoreConfig, LIGHT_NIBBLE_BYTES, LightChannel,
+    LightSectionUpdate,
 };
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
@@ -103,6 +104,73 @@ fn light_budget_failure_preserves_previous_section_and_does_not_allocate_target(
 }
 
 #[test]
+fn batched_light_replacement_is_atomic_when_combined_payload_exceeds_budget() {
+    let mut chunks = store(4, LIGHT_NIBBLE_BYTES);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let zero = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut original = vec![0; LIGHT_NIBBLE_BYTES];
+    set_nibble(&mut original, 0, 1);
+    chunks
+        .replace_section_lights(handle, 0, &original, &zero)
+        .unwrap();
+    let revision_before = chunks.light_revision(handle).unwrap();
+
+    let mut replacement = vec![0; LIGHT_NIBBLE_BYTES];
+    set_nibble(&mut replacement, 1, 2);
+    let mut another_section = vec![0; LIGHT_NIBBLE_BYTES];
+    set_nibble(&mut another_section, 3, 3);
+    let updates = [
+        LightSectionUpdate::new(handle, 0, &replacement, &zero),
+        LightSectionUpdate::new(handle, 1, &another_section, &zero),
+    ];
+
+    assert_eq!(
+        chunks.replace_section_lights_many(&updates),
+        Err(ChunkError::LightBudgetExceeded)
+    );
+    assert_eq!(chunks.light_section_count(), 1);
+    assert_eq!(chunks.light_bytes(), LIGHT_NIBBLE_BYTES);
+    assert_eq!(chunks.light_revision(handle), Ok(revision_before));
+    assert_eq!(
+        chunks.section_light(handle, 0, LightChannel::Block, 0),
+        Ok(1)
+    );
+    assert_eq!(
+        chunks.section_light(handle, 0, LightChannel::Block, 1),
+        Ok(0)
+    );
+    assert_eq!(
+        chunks.section_light(handle, 1, LightChannel::Block, 3),
+        Ok(0)
+    );
+}
+
+#[test]
+fn batched_light_replacement_advances_each_changed_chunk_once() {
+    let mut chunks = store(4, LIGHT_NIBBLE_BYTES * 4);
+    let west = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    let zero = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut first = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut second = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut neighbor = vec![0; LIGHT_NIBBLE_BYTES];
+    set_nibble(&mut first, 0, 4);
+    set_nibble(&mut second, 1, 5);
+    set_nibble(&mut neighbor, 2, 6);
+    let updates = [
+        LightSectionUpdate::new(west, 0, &first, &zero),
+        LightSectionUpdate::new(west, 1, &second, &zero),
+        LightSectionUpdate::new(east, 0, &neighbor, &zero),
+    ];
+
+    chunks.replace_section_lights_many(&updates).unwrap();
+    assert_eq!(chunks.light_revision(west), Ok(1));
+    assert_eq!(chunks.light_revision(east), Ok(1));
+    assert_eq!(chunks.light_section_count(), 3);
+    assert_eq!(chunks.light_bytes(), LIGHT_NIBBLE_BYTES * 3);
+}
+
+#[test]
 fn light_section_capacity_is_bounded_even_for_uniform_channels() {
     let mut chunks = store(1, 0);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
@@ -130,9 +198,29 @@ fn block_edits_dirty_touched_vertical_and_loaded_horizontal_light_sections() {
         .unwrap();
 
     assert_eq!(chunks.dirty_light_sections(source), Ok((1 << 0) | (1 << 1)));
-    assert_eq!(chunks.dirty_light_sections(east), Ok(1 << 1));
+    assert_eq!(chunks.dirty_light_sections(east), Ok((1 << 0) | (1 << 1)));
     chunks.clear_dirty_light_sections(source, 1 << 0).unwrap();
     assert_eq!(chunks.dirty_light_sections(source), Ok(1 << 1));
+}
+
+#[test]
+fn corner_edit_dirties_loaded_diagonal_chunk_when_light_can_reach_it() {
+    let mut chunks = store(4, 0);
+    let source = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    let south = chunks.request_chunk(ChunkPos::new(0, 1)).unwrap();
+    let southeast = chunks.request_chunk(ChunkPos::new(1, 1)).unwrap();
+    chunks
+        .set_block(BlockPos::new(15, 16, 15), BlockState::from_raw(1))
+        .unwrap();
+
+    assert_eq!(chunks.dirty_light_sections(source), Ok((1 << 0) | (1 << 1)));
+    assert_eq!(chunks.dirty_light_sections(east), Ok((1 << 0) | (1 << 1)));
+    assert_eq!(chunks.dirty_light_sections(south), Ok((1 << 0) | (1 << 1)));
+    assert_eq!(
+        chunks.dirty_light_sections(southeast),
+        Ok((1 << 0) | (1 << 1))
+    );
 }
 
 #[test]
