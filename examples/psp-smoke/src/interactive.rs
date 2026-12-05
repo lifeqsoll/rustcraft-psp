@@ -72,7 +72,7 @@ const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
-const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 2;
+const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 3;
 const RENDERER_VERTICES: usize = 8192;
 const RENDERER_TEXTURE_BYTES: usize = TEXTURE_ATLAS_BYTES;
 const HOTBAR_TEXTURE_WIDTH: u16 = 256;
@@ -563,6 +563,8 @@ impl InteractiveWorld {
         storage: &mut PspStorage,
         heap: &mut HeapAccounting,
         log: &mut SessionLog,
+        renderer: &mut HardwareRenderer,
+        loading: &mut WorldLoadingScreen,
     ) -> PlatformResult<(Self, DVec3)> {
         let center = ChunkPos::new(0, 0);
         let window =
@@ -585,6 +587,7 @@ impl InteractiveWorld {
             LegacyOverworldGenerator::new(seed, LegacyWorldType::Default).map_err(terrain_error)?;
         let mut region_cache = None;
 
+        loading.present(renderer, "terrain", 0, CHUNK_WINDOW_CHUNKS)?;
         log.line(storage, format_args!("generation,stage=begin,seed={seed}"));
         log.flush(storage);
         let window_radius = i32::from(CHUNK_WINDOW_RADIUS);
@@ -627,6 +630,12 @@ impl InteractiveWorld {
                                 .map_err(chunk_error)?;
                         }
                         chunk_handles.push(report.handle);
+                        loading.present(
+                            renderer,
+                            "terrain",
+                            chunk_handles.len(),
+                            CHUNK_WINDOW_CHUNKS,
+                        )?;
                         log.line(
                             storage,
                             format_args!(
@@ -653,6 +662,12 @@ impl InteractiveWorld {
                         .map_err(chunk_error)?;
                 }
                 chunk_handles.push(handle);
+                loading.present(
+                    renderer,
+                    "terrain",
+                    chunk_handles.len(),
+                    CHUNK_WINDOW_CHUNKS,
+                )?;
                 log.line(
                     storage,
                     format_args!(
@@ -1091,6 +1106,7 @@ impl InteractiveWorld {
         &mut self,
         renderer: &mut HardwareRenderer,
         texture: rustcraft_platform_api::TextureHandle,
+        loading: Option<&mut WorldLoadingScreen>,
     ) -> PlatformResult<()> {
         clear_world_meshes(&mut self.meshes, renderer)?;
         upload_window_meshes_from_store(
@@ -1101,6 +1117,7 @@ impl InteractiveWorld {
             renderer,
             texture,
             self.streaming_transition.committed_center(),
+            loading,
         )
     }
 
@@ -1447,6 +1464,7 @@ impl InteractiveWorld {
                             renderer,
                             texture,
                             old_center,
+                            None,
                         )
                     }
                 }
@@ -1753,7 +1771,11 @@ fn upload_window_meshes_from_store(
     renderer: &mut HardwareRenderer,
     texture: rustcraft_platform_api::TextureHandle,
     center: ChunkPos,
+    loading: Option<&mut WorldLoadingScreen>,
 ) -> PlatformResult<()> {
+    let mut loading = loading;
+    let total_sections = chunks.section_count();
+    let mut completed_sections = 0;
     for &chunk in chunk_handles {
         let position = chunks.position(chunk).map_err(chunk_error)?;
         if !window.contains(center, position) {
@@ -1817,6 +1839,15 @@ fn upload_window_meshes_from_store(
                     sort_center: section_mesh_center(position, section_y)?,
                 });
             }
+            completed_sections += 1;
+            if let Some(screen) = loading.as_deref_mut() {
+                screen.present(
+                    renderer,
+                    "meshes",
+                    completed_sections,
+                    total_sections,
+                )?;
+            }
         }
     }
     Ok(())
@@ -1844,6 +1875,7 @@ fn upload_window_meshes_timed(
             renderer,
             texture,
             center,
+            None,
         )
     })();
     let elapsed_us = clock.now_micros()?.saturating_sub(started);
@@ -2575,20 +2607,7 @@ fn select_creative_world(
     let mut menu = CreativeWorldMenu::new(RUNTIME_WORLD_SEED);
     let mut controller = ControllerMapper::default();
     controller.switch_context(InputContext::MainMenu, Buttons::NONE);
-    let menu_player =
-        PlayerController::new_with_vertical_state(DVec3::new(0.5, 64.0, 0.5), 0.0, true)
-            .map_err(player_error)?;
-    let player_view = menu_player.view().map_err(player_error)?;
-    let camera = Camera::new(
-        62.0,
-        480.0 / 272.0,
-        0.1,
-        16.0,
-        player_view.eye,
-        player_view.target,
-        player_view.up,
-    )?;
-    let transform = hud_model(&player_view)?;
+    let (camera, transform) = world_menu_camera_and_transform()?;
     let mut hud = world_menu_hud(&menu, slots)?;
     let mut hud_mesh = upload_hud(renderer, &hud)?;
     let mut repeat_at = 0_u64;
@@ -2733,6 +2752,114 @@ fn world_menu_hud(menu: &CreativeWorldMenu, slots: CreativeWorldSlots) -> Platfo
     Ok(text)
 }
 
+fn world_menu_camera_and_transform() -> PlatformResult<(Camera, Matrix4)> {
+    let menu_player = PlayerController::new_with_vertical_state(
+        DVec3::new(0.5, 64.0, 0.5),
+        0.0,
+        true,
+    )
+    .map_err(player_error)?;
+    let player_view = menu_player.view().map_err(player_error)?;
+    let camera = Camera::new(
+        62.0,
+        480.0 / 272.0,
+        0.1,
+        16.0,
+        player_view.eye,
+        player_view.target,
+        player_view.up,
+    )?;
+    Ok((camera, hud_model(&player_view)?))
+}
+
+struct WorldLoadingScreen {
+    camera: Camera,
+    transform: Matrix4,
+    mesh: Option<rustcraft_platform_api::MeshHandle>,
+    submitted_frames: u32,
+    stage_frames: u32,
+    stage: &'static str,
+    completed: usize,
+    total: usize,
+}
+
+impl WorldLoadingScreen {
+    fn new(camera: Camera, transform: Matrix4) -> Self {
+        Self {
+            camera,
+            transform,
+            mesh: None,
+            submitted_frames: 0,
+            stage_frames: 0,
+            stage: "opening",
+            completed: 0,
+            total: 0,
+        }
+    }
+
+    fn present(
+        &mut self,
+        renderer: &mut HardwareRenderer,
+        stage: &'static str,
+        completed: usize,
+        total: usize,
+    ) -> PlatformResult<()> {
+        let mut text = HudText::new();
+        text.push(format_args!("RUSTCRAFT PSP CREATIVE"))?;
+        text.push(format_args!("LOADING WORLD"))?;
+        text.push(format_args!("{}", loading_stage_label(stage)))?;
+        if total > 0 {
+            text.push(format_args!("{completed:03}/{total:03}"))?;
+        }
+        text.push(format_args!("PLEASE WAIT"))?;
+        let vertices = build_hud_vertices_without_crosshair(&text)?;
+
+        if let Some(previous) = self.mesh.take() {
+            renderer.release_mesh(previous)?;
+        }
+        let mesh = renderer.upload_mesh(MeshData::new(&vertices, None, RenderPass::Cutout)?)?;
+        let draw_result = (|| {
+            renderer.begin_frame(&self.camera, rgba(20, 28, 44, 255))?;
+            renderer.draw_mesh(mesh, &self.transform)?;
+            renderer.submit_frame()?;
+            Ok(())
+        })();
+        if let Err(error) = draw_result {
+            let _ = renderer.release_mesh(mesh);
+            return Err(error);
+        }
+
+        self.mesh = Some(mesh);
+        self.submitted_frames = self.submitted_frames.saturating_add(1);
+        self.stage_frames = if self.stage == stage {
+            self.stage_frames.saturating_add(1)
+        } else {
+            1
+        };
+        self.stage = stage;
+        self.completed = completed;
+        self.total = total;
+        Ok(())
+    }
+
+    fn release(&mut self, renderer: &mut HardwareRenderer) -> PlatformResult<()> {
+        if let Some(mesh) = self.mesh.take() {
+            renderer.release_mesh(mesh)?;
+        }
+        Ok(())
+    }
+}
+
+fn loading_stage_label(stage: &str) -> &'static str {
+    match stage {
+        "opening" => "OPENING WORLD",
+        "terrain" => "GENERATING TERRAIN",
+        "textures" => "LOADING TEXTURES",
+        "meshes" => "BUILDING MESHES",
+        _ => "PREPARING WORLD",
+    }
+}
+
 fn creative_slot_name(slot: u8) -> &'static str {
     match slot {
         0 => "CREATIVE",
@@ -2842,6 +2969,19 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         None
     };
     let menu_held = menu_selection.map_or(Buttons::NONE, |selection| selection.2);
+    let mut loading_screen = if menu_selection.is_some() {
+        let (camera, transform) = world_menu_camera_and_transform()?;
+        let mut screen = WorldLoadingScreen::new(camera, transform);
+        screen.present(&mut renderer, "opening", 0, 0)?;
+        log.line(
+            storage,
+            "world_loading,stage=opening,completed=0,total=0,frames=1,frame_submitted=true",
+        );
+        log.flush(storage);
+        Some(screen)
+    } else {
+        None
+    };
     let generated_session = if cfg!(feature = "generated-world") {
         let (slot, requested_seed, _) =
             menu_selection.ok_or_else(|| invalid_error(Operation::Open))?;
@@ -2900,7 +3040,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             storage,
             format_args!("session,world_mode=generated,seed={generated_seed}"),
         );
-        InteractiveWorld::build_generated(
+        let loading = loading_screen
+            .as_mut()
+            .ok_or_else(|| invalid_error(Operation::Render))?;
+        let built = InteractiveWorld::build_generated(
             generated_seed,
             generated_session
                 .as_ref()
@@ -2910,7 +3053,21 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             storage,
             &mut heap,
             log,
-        )?
+            &mut renderer,
+            loading,
+        )?;
+        log.line(
+            storage,
+            format_args!(
+                "world_loading,stage=terrain,completed={},total={},frames={},frame_submitted={}",
+                loading.completed,
+                loading.total,
+                loading.stage_frames,
+                loading.stage_frames > 0
+            ),
+        );
+        log.flush(storage);
+        built
     } else {
         log.line(storage, "session,world_mode=saved_anvil");
         InteractiveWorld::build_saved(storage, &mut heap, log)?
@@ -2922,6 +3079,17 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         save_generated_world_metadata(storage, session, spawn, now_millis)?;
     }
     log.startup_stage(storage, "world_ready");
+    if let Some(loading) = loading_screen.as_mut() {
+        loading.present(&mut renderer, "textures", 0, 0)?;
+        log.line(
+            storage,
+            format_args!(
+                "world_loading,stage=textures,completed=0,total=0,frames={},frame_submitted=true",
+                loading.stage_frames
+            ),
+        );
+        log.flush(storage);
+    }
     log.startup_stage(storage, "texture_upload_begin");
     let mut texture_pixels =
         Box::<AlignedTexture>::try_new_uninit().map_err(|_| allocation_error())?;
@@ -2988,8 +3156,26 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     )?)?;
     drop(inventory_dim_vertices);
     log.startup_stage(storage, "texture_upload_ready");
+    let mesh_section_total = world.chunks.section_count();
+    if let Some(loading) = loading_screen.as_mut() {
+        loading.present(&mut renderer, "meshes", 0, mesh_section_total)?;
+    }
     log.startup_stage(storage, "world_mesh_upload_begin");
-    world.upload_meshes(&mut renderer, texture)?;
+    world.upload_meshes(&mut renderer, texture, loading_screen.as_mut())?;
+    if let Some(loading) = loading_screen.as_mut() {
+        log.line(
+            storage,
+            format_args!(
+                "world_loading,stage=meshes,completed={},total={},frames={},frame_submitted={}",
+                loading.completed,
+                loading.total,
+                loading.stage_frames,
+                loading.stage_frames > 0
+            ),
+        );
+        log.flush(storage);
+        loading.release(&mut renderer)?;
+    }
     log.startup_stage(storage, "world_mesh_upload_ready");
     let selection_vertices = selection_mesh_vertices()?;
     let selection_mesh = renderer.upload_mesh(MeshData::new(
