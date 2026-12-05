@@ -380,6 +380,13 @@ impl DirtyMeshQueue {
         Ok(())
     }
 
+    fn prioritize(&mut self, section: DirtyMeshSection) {
+        crate::mesh_edit_queue::move_to_front(
+            &mut self.sections[..self.len],
+            Some(section),
+        );
+    }
+
     fn clear(&mut self) {
         self.sections[..self.len].fill(None);
         self.len = 0;
@@ -1218,11 +1225,14 @@ impl InteractiveWorld {
     }
 
     fn queue_mesh_sections_for_edit(
-        &self,
+        &mut self,
         edited: BlockPos,
         queue: &mut DirtyMeshQueue,
     ) -> PlatformResult<()> {
         let center = self.streaming_transition.committed_center();
+        let edited_chunk = edited.chunk();
+        let edited_section_y = u8::try_from(edited.y.div_euclid(16)).ok();
+        let mut edited_mesh_section = None;
         for &handle in &self.chunk_handles {
             let position = self.chunks.position(handle).map_err(chunk_error)?;
             if !self.window.contains(center, position) {
@@ -1234,6 +1244,9 @@ impl InteractiveWorld {
                         chunk: handle,
                         section_y,
                     };
+                    if position == edited_chunk && edited_section_y == Some(section_y) {
+                        edited_mesh_section = Some(section);
+                    }
                     if self
                         .pending_mesh_build
                         .as_ref()
@@ -1243,6 +1256,23 @@ impl InteractiveWorld {
                     }
                 }
             }
+        }
+
+        if let Some(edited_section) = edited_mesh_section {
+            let pending_is_stale = self
+                .pending_mesh_build
+                .as_ref()
+                .filter(|pending| pending.section != edited_section)
+                .and_then(|pending| pending.mesh.as_ref())
+                .is_some_and(|mesh| mesh.is_stale(&self.chunks));
+            if pending_is_stale {
+                let stale_pending = self
+                    .pending_mesh_build
+                    .take()
+                    .ok_or_else(|| invalid_error(Operation::Render))?;
+                queue.insert(stale_pending.section)?;
+            }
+            queue.prioritize(edited_section);
         }
         Ok(())
     }
@@ -4630,8 +4660,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 &world,
                 &input_state,
                 tick_clock.tick_index(),
-                renderer.framebuffer_layout().total_bytes(),
-                renderer.framebuffer_layout().remaining_bytes(),
+                renderer.edram_used_bytes(),
+                renderer.edram_free_bytes(),
                 heap.peak_bytes(),
                 unsafe { psp::sys::scePowerGetCpuClockFrequencyInt() },
             )?;
@@ -4987,8 +5017,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     stats.last_memory.largest_contiguous_user_ram,
                     heap.current_bytes(),
                     heap.peak_bytes(),
-                    renderer.framebuffer_layout().total_bytes(),
-                    renderer.framebuffer_layout().remaining_bytes(),
+                    renderer.edram_used_bytes(),
+                    renderer.edram_free_bytes(),
                     world.chunks.resident_chunk_count(),
                     world.chunks.section_count(),
                     world.vertex_count(),

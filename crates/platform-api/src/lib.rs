@@ -755,6 +755,84 @@ impl FramebufferLayout {
     pub const fn remaining_bytes(&self) -> u32 {
         self.vram_capacity - self.total_bytes
     }
+
+    /// Reserves fixed-capacity texture slots immediately after the three
+    /// framebuffer surfaces. This keeps PSP texture fetches in eDRAM while
+    /// leaving dynamic mesh vertices in main RAM.
+    pub fn reserve_texture_slots(
+        &self,
+        slot_capacity: u32,
+        slot_count: u16,
+        alignment: u32,
+    ) -> PlatformResult<TextureArena> {
+        if slot_capacity == 0 || !alignment.is_power_of_two() {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+
+        let slot_stride = align_up(slot_capacity, alignment)?;
+        let arena_bytes = slot_stride
+            .checked_mul(u32::from(slot_count))
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+        let end_offset = self
+            .total_bytes
+            .checked_add(arena_bytes)
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+        if end_offset > self.vram_capacity {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::BudgetExceeded,
+            ));
+        }
+
+        Ok(TextureArena {
+            start_offset: self.total_bytes,
+            slot_capacity,
+            slot_stride,
+            slot_count,
+            end_offset,
+        })
+    }
+}
+
+/// A checked eDRAM range for fixed-capacity texture slots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextureArena {
+    start_offset: u32,
+    slot_capacity: u32,
+    slot_stride: u32,
+    slot_count: u16,
+    end_offset: u32,
+}
+
+impl TextureArena {
+    /// Returns the absolute eDRAM byte offset for a slot, or `None` when the
+    /// index is outside this arena.
+    pub fn slot_offset(&self, index: u16) -> Option<u32> {
+        if index >= self.slot_count {
+            return None;
+        }
+        self.start_offset
+            .checked_add(self.slot_stride.checked_mul(u32::from(index))?)
+    }
+
+    pub const fn slot_capacity(&self) -> u32 {
+        self.slot_capacity
+    }
+
+    pub const fn slot_stride(&self) -> u32 {
+        self.slot_stride
+    }
+
+    pub const fn end_offset(&self) -> u32 {
+        self.end_offset
+    }
+
+    pub const fn reserved_bytes(&self) -> u32 {
+        self.end_offset - self.start_offset
+    }
 }
 
 fn align_up(value: u32, alignment: u32) -> PlatformResult<u32> {
@@ -983,6 +1061,34 @@ pub struct MeshHandle {
 pub struct TextureHandle {
     pub index: u16,
     pub generation: u16,
+}
+
+/// Tracks the texture and render pass currently programmed on a renderer.
+/// `update` returns true only when the binding or pass-dependent texture
+/// function must be programmed again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TextureBindingCache {
+    current: Option<(TextureHandle, RenderPass)>,
+}
+
+impl TextureBindingCache {
+    pub const fn new() -> Self {
+        Self { current: None }
+    }
+
+    pub fn update(&mut self, texture: TextureHandle, pass: RenderPass) -> bool {
+        let next = (texture, pass);
+        if self.current == Some(next) {
+            false
+        } else {
+            self.current = Some(next);
+            true
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.current = None;
+    }
 }
 
 /// Column-major transform matrix consumed by GU/GUM.

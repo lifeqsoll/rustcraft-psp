@@ -19,6 +19,62 @@ fn psp_framebuffer_layout_matches_spec_and_fits_standard_vram() {
 }
 
 #[test]
+fn framebuffer_texture_slots_follow_surfaces_and_fit_edram() {
+    let layout = FramebufferLayout::new(480, 272, 512, 2, 2, 16, 2 * 1024 * 1024).unwrap();
+    let arena = layout.reserve_texture_slots(131_072, 2, 16).unwrap();
+
+    assert_eq!(arena.slot_offset(0), Some(835_584));
+    assert_eq!(arena.slot_offset(1), Some(966_656));
+    assert_eq!(arena.slot_offset(2), None);
+    assert_eq!(arena.slot_capacity(), 131_072);
+    assert_eq!(arena.slot_stride(), 131_072);
+    assert_eq!(arena.end_offset(), 1_097_728);
+    assert_eq!(arena.reserved_bytes(), 262_144);
+}
+
+#[test]
+fn framebuffer_texture_slots_align_each_slot_and_reject_vram_overflow() {
+    let layout = FramebufferLayout::new(480, 272, 512, 2, 2, 16, 2 * 1024 * 1024).unwrap();
+    let arena = layout.reserve_texture_slots(1_025, 2, 16).unwrap();
+
+    assert_eq!(arena.slot_offset(0), Some(835_584));
+    assert_eq!(arena.slot_offset(1), Some(836_624));
+    assert_eq!(arena.slot_stride(), 1_040);
+    assert_eq!(arena.end_offset(), 837_664);
+    assert_eq!(
+        layout
+            .reserve_texture_slots(131_072, 10, 16)
+            .unwrap_err()
+            .kind,
+        rustcraft_platform_api::ErrorKind::BudgetExceeded
+    );
+}
+
+#[test]
+fn texture_binding_cache_reuses_texture_until_handle_or_pass_changes() {
+    use rustcraft_platform_api::{RenderPass, TextureBindingCache, TextureHandle};
+
+    let atlas = TextureHandle {
+        index: 0,
+        generation: 1,
+    };
+    let replacement = TextureHandle {
+        index: 0,
+        generation: 2,
+    };
+    let mut cache = TextureBindingCache::new();
+
+    assert!(cache.update(atlas, RenderPass::Opaque));
+    assert!(!cache.update(atlas, RenderPass::Opaque));
+    assert!(cache.update(atlas, RenderPass::Cutout));
+    assert!(!cache.update(atlas, RenderPass::Cutout));
+    assert!(cache.update(atlas, RenderPass::Translucent));
+    assert!(cache.update(replacement, RenderPass::Opaque));
+    cache.invalidate();
+    assert!(cache.update(replacement, RenderPass::Opaque));
+}
+
+#[test]
 fn framebuffer_layout_rejects_invalid_dimensions_alignment_and_capacity() {
     assert!(FramebufferLayout::new(0, 272, 512, 2, 2, 16, 2 * 1024 * 1024).is_err());
     assert!(FramebufferLayout::new(480, 272, 479, 2, 2, 16, 2 * 1024 * 1024).is_err());

@@ -10,6 +10,8 @@ psp::module!("rustcraft_smoke", 1, 0);
 #[cfg(feature = "interactive")]
 mod interactive;
 #[cfg(feature = "interactive")]
+mod mesh_edit_queue;
+#[cfg(feature = "interactive")]
 mod render_layer_mode;
 
 use rustcraft_core::{

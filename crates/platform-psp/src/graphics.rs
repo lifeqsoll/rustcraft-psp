@@ -17,7 +17,7 @@ use psp::{
 use rustcraft_platform_api::{
     Audio, Camera, Clock, ErrorKind, FrameMetrics, FramebufferLayout, Matrix4, MeshData,
     MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass, RenderVertex,
-    Renderer, TextureData, TextureFormat, TextureHandle,
+    Renderer, TextureBindingCache, TextureData, TextureFormat, TextureHandle,
 };
 #[cfg(feature = "framebuffer-snapshot")]
 use rustcraft_platform_api::{OpenOptions, Storage, encode_rgb565_scanline, write_all};
@@ -65,38 +65,27 @@ impl MeshSlot {
     }
 }
 
-struct TextureSlot<const BYTES: usize> {
-    pixels: Vec<Align16<[u8; BYTES]>>,
+struct TextureSlot {
     byte_len: usize,
     width: u16,
     height: u16,
     stride_pixels: u16,
+    vram_offset: u32,
     format: Option<TextureFormat>,
     generation: u16,
 }
 
-impl<const BYTES: usize> TextureSlot<BYTES> {
-    fn new() -> PlatformResult<Self> {
-        let mut pixels: Vec<Align16<[u8; BYTES]>> = Vec::new();
-        pixels
-            .try_reserve_exact(1)
-            .map_err(|_| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
-        // Keep the aligned texture backing store off the PSP thread stack.
-        // Initialize its bytes before setting the Vec length so the element is
-        // fully valid while leaving only its alignment padding unspecified.
-        unsafe {
-            core::ptr::write_bytes(pixels.as_mut_ptr().cast::<u8>(), 0, BYTES);
-            pixels.set_len(1);
-        }
-        Ok(Self {
-            pixels,
+impl TextureSlot {
+    fn new(vram_offset: u32) -> Self {
+        Self {
             byte_len: 0,
             width: 0,
             height: 0,
             stride_pixels: 0,
+            vram_offset,
             format: None,
             generation: 1,
-        })
+        }
     }
 }
 
@@ -110,7 +99,9 @@ pub struct PspRenderer<
 > {
     command_list: Align16<[u32; COMMAND_LIST_WORDS]>,
     meshes: Vec<MeshSlot>,
-    textures: Vec<TextureSlot<TEXTURE_BYTES>>,
+    textures: Vec<TextureSlot>,
+    texture_vram_base: *mut u8,
+    texture_arena_bytes: u32,
     framebuffer: FramebufferLayout,
     draw_offset: u32,
     display_offset: u32,
@@ -118,6 +109,7 @@ pub struct PspRenderer<
     frame_started: Option<u64>,
     metrics: FrameMetrics,
     last_pass: Option<RenderPass>,
+    texture_binding_cache: TextureBindingCache,
     #[cfg(feature = "render-stats")]
     frame_pass_draw_counts: [u32; 3],
     #[cfg(feature = "render-stats")]
@@ -169,18 +161,39 @@ impl<
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
 
+        let texture_arena = framebuffer.reserve_texture_slots(
+            u32::try_from(TEXTURE_BYTES)
+                .map_err(|_| error(Operation::Render, ErrorKind::Overflow, 0))?,
+            u16::try_from(TEXTURES)
+                .map_err(|_| error(Operation::Render, ErrorKind::Overflow, 0))?,
+            SURFACE_ALIGNMENT,
+        )?;
+        // SAFETY: sceGeEdramGetAddr returns the base of the eDRAM region whose
+        // capacity was used to validate the framebuffer and texture arena.
+        let texture_vram_base = unsafe { sys::sceGeEdramGetAddr().cast::<u8>() };
+        if texture_vram_base.is_null() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        let texture_arena_bytes = texture_arena.reserved_bytes();
+
         let mut textures = Vec::new();
         textures
             .try_reserve_exact(TEXTURES)
             .map_err(|_| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
-        for _ in 0..TEXTURES {
-            textures.push(TextureSlot::new()?);
+        for index in 0..TEXTURES {
+            let texture_index = index as u16;
+            let vram_offset = texture_arena
+                .slot_offset(texture_index)
+                .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
+            textures.push(TextureSlot::new(vram_offset));
         }
 
         let mut renderer = Self {
             command_list: Align16([0; COMMAND_LIST_WORDS]),
             meshes,
             textures,
+            texture_vram_base,
+            texture_arena_bytes,
             framebuffer,
             draw_offset: framebuffer.front_color_offset(),
             display_offset: framebuffer.back_color_offset(),
@@ -188,6 +201,7 @@ impl<
             frame_started: None,
             metrics: FrameMetrics::default(),
             last_pass: None,
+            texture_binding_cache: TextureBindingCache::new(),
             #[cfg(feature = "render-stats")]
             frame_pass_draw_counts: [0; 3],
             #[cfg(feature = "render-stats")]
@@ -205,20 +219,11 @@ impl<
         let texture_metadata_bytes = self
             .textures
             .capacity()
-            .saturating_mul(size_of::<TextureSlot<TEXTURE_BYTES>>());
-        let texture_bytes = self.textures.iter().fold(0usize, |total, texture| {
-            total.saturating_add(
-                texture
-                    .pixels
-                    .capacity()
-                    .saturating_mul(size_of::<Align16<[u8; TEXTURE_BYTES]>>()),
-            )
-        });
+            .saturating_mul(size_of::<TextureSlot>());
         self.meshes.iter().fold(
             size_of::<Self>()
                 .saturating_add(metadata_bytes)
-                .saturating_add(texture_metadata_bytes)
-                .saturating_add(texture_bytes),
+                .saturating_add(texture_metadata_bytes),
             |total, mesh| {
                 total.saturating_add(
                     mesh.vertices
@@ -250,6 +255,23 @@ impl<
 
     pub const fn framebuffer_layout(&self) -> FramebufferLayout {
         self.framebuffer
+    }
+
+    /// Number of eDRAM bytes reserved for texture slots.
+    pub const fn texture_vram_reserved_bytes(&self) -> u32 {
+        self.texture_arena_bytes
+    }
+
+    pub fn edram_used_bytes(&self) -> u32 {
+        self.framebuffer
+            .total_bytes()
+            .saturating_add(self.texture_arena_bytes)
+    }
+
+    pub fn edram_free_bytes(&self) -> u32 {
+        self.framebuffer
+            .remaining_bytes()
+            .saturating_sub(self.texture_arena_bytes)
     }
 
     /// Saves the next submitted world frame to the Memory Stick for display-path diagnosis.
@@ -396,7 +418,7 @@ impl<
             .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))
     }
 
-    fn texture_slot(&self, handle: TextureHandle) -> PlatformResult<&TextureSlot<TEXTURE_BYTES>> {
+    fn texture_slot(&self, handle: TextureHandle) -> PlatformResult<&TextureSlot> {
         self.textures
             .get(usize::from(handle.index))
             .filter(|slot| slot.format.is_some() && slot.generation == handle.generation)
@@ -418,26 +440,28 @@ impl<
         if texture.byte_len() > TEXTURE_BYTES {
             return Err(error(Operation::Render, ErrorKind::BudgetExceeded, 0));
         }
+        let texture_vram_base = self.texture_vram_base;
         let (index, slot) = self
             .textures
             .iter_mut()
             .enumerate()
             .find(|(_, slot)| slot.format.is_none())
             .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
-        slot.pixels[0].0[..texture.byte_len()].copy_from_slice(texture.pixels());
+        // The GE is fenced before this method is reachable. Copy the source
+        // bytes directly into the reserved eDRAM slot so sampled texels do not
+        // compete with main-RAM mesh vertices on the PSP memory bus.
+        unsafe {
+            ptr::copy(
+                texture.pixels().as_ptr(),
+                texture_vram_base.add(slot.vram_offset as usize),
+                texture.byte_len(),
+            );
+        }
         slot.byte_len = texture.byte_len();
         slot.width = texture.width();
         slot.height = texture.height();
         slot.stride_pixels = texture.stride_pixels();
         slot.format = Some(texture.format());
-
-        let flush_len = u32::try_from(slot.byte_len)
-            .map_err(|_| error(Operation::Render, ErrorKind::Overflow, 0))?;
-        // SAFETY: The destination is owned aligned main RAM with flush_len
-        // bytes initialized by the preceding copy.
-        unsafe {
-            dcache_writeback_range(slot.pixels[0].0.as_ptr().cast(), flush_len);
-        }
         Ok(TextureHandle {
             index: index as u16,
             generation: slot.generation,
@@ -591,20 +615,24 @@ impl<
             .transpose()?;
         let vertex_ptr = slot.vertices.as_ptr();
         let vertex_count = slot.vertex_count;
+        let texture_vram_base = self.texture_vram_base;
         let texture_info = texture.map(|slot| {
             (
-                slot.pixels[0].0.as_ptr(),
+                texture_vram_base.wrapping_add(slot.vram_offset as usize),
                 slot.width,
                 slot.height,
                 slot.stride_pixels,
                 slot.format.expect("validated texture slot has a format"),
             )
         });
+        let texture_binding_changed = slot
+            .texture
+            .is_some_and(|handle| self.texture_binding_cache.update(handle, pass));
         let model = psp_matrix(model);
 
-        // SAFETY: vertex_ptr and any texture pointer refer to owned, aligned
-        // upload slots kept alive until their handles are released. Each is
-        // written back before GE submission; render submission is fenced.
+        // SAFETY: vertex_ptr refers to owned, aligned main-RAM storage written
+        // back before submission. Texture pointers refer to eDRAM slots bounded
+        // by the checked framebuffer texture arena. Render submission is fenced.
         unsafe {
             if self.last_pass != Some(pass) {
                 match pass {
@@ -640,24 +668,26 @@ impl<
             }
             if let Some((pixels, width, height, stride, format)) = texture_info {
                 sys::sceGuEnable(GuState::Texture2D);
-                sys::sceGuTexMode(psp_texture_format(format), 0, 0, 0);
-                sys::sceGuTexImage(
-                    MipmapLevel::None,
-                    i32::from(width),
-                    i32::from(height),
-                    i32::from(stride),
-                    pixels.cast(),
-                );
-                let texture_effect = if pass == RenderPass::Translucent {
-                    TextureEffect::Modulate
-                } else {
-                    TextureEffect::Replace
-                };
-                sys::sceGuTexFunc(texture_effect, TextureColorComponent::Rgba);
-                sys::sceGuTexFilter(TextureFilter::Nearest, TextureFilter::Nearest);
-                sys::sceGuTexScale(1.0, 1.0);
-                sys::sceGuTexOffset(0.0, 0.0);
-                sys::sceGuTexFlush();
+                if texture_binding_changed {
+                    sys::sceGuTexMode(psp_texture_format(format), 0, 0, 0);
+                    sys::sceGuTexImage(
+                        MipmapLevel::None,
+                        i32::from(width),
+                        i32::from(height),
+                        i32::from(stride),
+                        pixels.cast(),
+                    );
+                    let texture_effect = if pass == RenderPass::Translucent {
+                        TextureEffect::Modulate
+                    } else {
+                        TextureEffect::Replace
+                    };
+                    sys::sceGuTexFunc(texture_effect, TextureColorComponent::Rgba);
+                    sys::sceGuTexFilter(TextureFilter::Nearest, TextureFilter::Nearest);
+                    sys::sceGuTexScale(1.0, 1.0);
+                    sys::sceGuTexOffset(0.0, 0.0);
+                    sys::sceGuTexFlush();
+                }
             } else {
                 sys::sceGuDisable(GuState::Texture2D);
             }
