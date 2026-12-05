@@ -2883,6 +2883,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut frame_metrics = FrameMetrics::default();
     let mut last_frame_started = simulation_started;
     let mut previous_held = menu_held;
+    #[cfg(any(
+        feature = "glass-preview",
+        feature = "glass-preview-empty",
+        feature = "glass-preview-opaque"
+    ))]
+    let mut render_stats_logged = false;
 
     log.startup_stage(storage, "interactive_ready");
     psp::dprintln!(
@@ -3658,12 +3664,28 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             squared_distance(right.sort_center, eye)
                 .total_cmp(&squared_distance(left.sort_center, eye))
         });
+        #[cfg(any(
+            feature = "glass-preview",
+            feature = "glass-preview-empty",
+            feature = "glass-preview-opaque"
+        ))]
+        if !render_stats_logged {
+            log.render_diagnostic(storage, &renderer, "before_world_meshes");
+        }
         for mesh in world
             .meshes
             .iter()
             .filter(|mesh| mesh.pass != RenderPass::Translucent)
         {
             draw_world_mesh(&world.chunks, &mut renderer, mesh, player_view.render_origin)?;
+        }
+        #[cfg(any(
+            feature = "glass-preview",
+            feature = "glass-preview-empty",
+            feature = "glass-preview-opaque"
+        ))]
+        if !render_stats_logged {
+            log.render_diagnostic(storage, &renderer, "after_opaque_cutout");
         }
         if let Some(mesh) = dropped_item_mesh {
             renderer.draw_mesh(mesh, &Matrix4::identity())?;
@@ -3677,6 +3699,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             )?;
             renderer.draw_mesh(selection_mesh, &transform)?;
         }
+        #[cfg(any(
+            feature = "glass-preview",
+            feature = "glass-preview-empty",
+            feature = "glass-preview-opaque"
+        ))]
+        if !render_stats_logged {
+            log.render_diagnostic(storage, &renderer, "before_world_translucent");
+        }
         for mesh in world
             .meshes
             .iter()
@@ -3684,6 +3714,15 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         {
             draw_world_mesh(&world.chunks, &mut renderer, mesh, player_view.render_origin)?;
         }
+        #[cfg(any(
+            feature = "glass-preview",
+            feature = "glass-preview-empty",
+            feature = "glass-preview-opaque"
+        ))]
+        if !render_stats_logged {
+            log.render_diagnostic(storage, &renderer, "after_world_translucent");
+        }
+        renderer.begin_overlay_passes()?;
         if inventory_open {
             renderer.draw_mesh(inventory_dim_mesh, &hud_transform)?;
             renderer.draw_mesh(inventory_panel_mesh, &hud_transform)?;
@@ -3703,9 +3742,58 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 renderer.draw_mesh(mesh, &hud_transform)?;
             }
         }
+        #[cfg(any(
+            feature = "glass-preview",
+            feature = "glass-preview-empty",
+            feature = "glass-preview-opaque"
+        ))]
+        if !render_stats_logged {
+            log.render_diagnostic(storage, &renderer, "after_hud");
+        }
 
         let frame_started = last_frame_started;
-        frame_metrics = renderer.submit_frame()?;
+        #[cfg(any(
+            feature = "glass-preview",
+            feature = "glass-preview-empty",
+            feature = "glass-preview-opaque"
+        ))]
+        if !render_stats_logged {
+            let (_, command_list_capacity, pass_draw_counts) =
+                renderer.render_debug_stats();
+            log.line(
+                storage,
+                format_args!(
+                    "render_diag,stage=before_submit,capacity_bytes={command_list_capacity},opaque_draws={},cutout_draws={},translucent_draws={}",
+                    pass_draw_counts[0],
+                    pass_draw_counts[1],
+                    pass_draw_counts[2]
+                ),
+            );
+            log.flush(storage);
+        }
+        let submit_result = renderer.submit_frame();
+        #[cfg(any(
+            feature = "glass-preview",
+            feature = "glass-preview-empty",
+            feature = "glass-preview-opaque"
+        ))]
+        if !render_stats_logged {
+            let (command_list_bytes, command_list_capacity, pass_draw_counts) =
+                renderer.render_debug_stats();
+            log.line(
+                storage,
+                format_args!(
+                    "render_diag,stage=after_submit,result={},command_list_bytes={command_list_bytes},capacity_bytes={command_list_capacity},opaque_draws={},cutout_draws={},translucent_draws={}",
+                    if submit_result.is_ok() { "ok" } else { "error" },
+                    pass_draw_counts[0],
+                    pass_draw_counts[1],
+                    pass_draw_counts[2]
+                ),
+            );
+            log.flush(storage);
+            render_stats_logged = true;
+        }
+        frame_metrics = submit_result?;
         let frame_end = clock.now_micros()?;
         stats.frame_micros = frame_end.saturating_sub(frame_started);
         last_frame_started = frame_end;
@@ -5042,6 +5130,31 @@ impl SessionLog {
         if !self.flush(storage) {
             psp::dprintln!("RUSTCRAFT_BOOT_LOG_FLUSH_FAILED stage={stage}");
         }
+    }
+
+    #[cfg(any(
+        feature = "glass-preview",
+        feature = "glass-preview-empty",
+        feature = "glass-preview-opaque"
+    ))]
+    fn render_diagnostic(
+        &mut self,
+        storage: &mut PspStorage,
+        renderer: &HardwareRenderer,
+        stage: &str,
+    ) {
+        let (command_list_bytes, command_list_capacity, pass_draw_counts) =
+            renderer.render_debug_stats();
+        self.line(
+            storage,
+            format_args!(
+                "render_diag,stage={stage},command_list_bytes={command_list_bytes},capacity_bytes={command_list_capacity},opaque_draws={},cutout_draws={},translucent_draws={}",
+                pass_draw_counts[0],
+                pass_draw_counts[1],
+                pass_draw_counts[2]
+            ),
+        );
+        self.flush(storage);
     }
 
     fn line(&mut self, storage: &mut PspStorage, arguments: impl IntoLogArguments) {

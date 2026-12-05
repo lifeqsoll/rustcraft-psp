@@ -116,6 +116,10 @@ pub struct PspRenderer<
     frame_started: Option<u64>,
     metrics: FrameMetrics,
     last_pass: Option<RenderPass>,
+    #[cfg(feature = "render-stats")]
+    frame_pass_draw_counts: [u32; 3],
+    #[cfg(feature = "render-stats")]
+    last_command_list_bytes: i32,
 }
 
 impl<
@@ -180,6 +184,10 @@ impl<
             frame_started: None,
             metrics: FrameMetrics::default(),
             last_pass: None,
+            #[cfg(feature = "render-stats")]
+            frame_pass_draw_counts: [0; 3],
+            #[cfg(feature = "render-stats")]
+            last_command_list_bytes: 0,
         };
         renderer.initialize_gu();
         Ok(renderer)
@@ -212,6 +220,25 @@ impl<
                         .saturating_mul(size_of::<RenderVertex>()),
                 )
             },
+        )
+    }
+
+    /// Starts a new pass-order group for screen-space overlays after world meshes.
+    /// The next draw reapplies its GU state even if the world ended translucent.
+    pub fn begin_overlay_passes(&mut self) -> PlatformResult<()> {
+        if self.frame_started.is_none() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        self.last_pass = None;
+        Ok(())
+    }
+
+    #[cfg(feature = "render-stats")]
+    pub fn render_debug_stats(&self) -> (i32, usize, [u32; 3]) {
+        (
+            self.last_command_list_bytes,
+            size_of::<[u32; COMMAND_LIST_WORDS]>(),
+            self.frame_pass_draw_counts,
         )
     }
 
@@ -452,6 +479,10 @@ impl<
         }
         self.frame_started = Some(started);
         self.last_pass = None;
+        #[cfg(feature = "render-stats")]
+        {
+            self.frame_pass_draw_counts = [0; 3];
+        }
         Ok(())
     }
 
@@ -550,6 +581,16 @@ impl<
                 vertex_ptr.cast(),
             );
         }
+        #[cfg(feature = "render-stats")]
+        {
+            let pass_index = match pass {
+                RenderPass::Opaque => 0,
+                RenderPass::Cutout => 1,
+                RenderPass::Translucent => 2,
+            };
+            self.frame_pass_draw_counts[pass_index] =
+                self.frame_pass_draw_counts[pass_index].saturating_add(1);
+        }
         self.last_pass = Some(pass);
         Ok(())
     }
@@ -566,7 +607,18 @@ impl<
         // NextFrame mode and alternate the already checked eDRAM offsets.
         unsafe {
             let list_bytes = sys::sceGuFinish();
+            #[cfg(feature = "render-stats")]
+            {
+                self.last_command_list_bytes = list_bytes;
+            }
             if list_bytes < 0 || list_bytes as usize > size_of::<[u32; COMMAND_LIST_WORDS]>() {
+                #[cfg(feature = "render-stats")]
+                psp::dprintln!(
+                    "RUSTCRAFT_GU_LIST_ERROR bytes={} capacity={} pass_draws={:?}",
+                    list_bytes,
+                    size_of::<[u32; COMMAND_LIST_WORDS]>(),
+                    self.frame_pass_draw_counts
+                );
                 return Err(error(
                     Operation::Render,
                     ErrorKind::InvalidValue,
