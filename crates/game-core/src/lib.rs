@@ -20,6 +20,7 @@ pub mod debug_world;
 pub mod dropped_items;
 pub mod gui_raster;
 pub mod inventory;
+pub mod inventory_render;
 pub mod java_compat;
 pub mod math;
 pub mod mesh;

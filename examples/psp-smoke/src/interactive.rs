@@ -25,6 +25,7 @@ use rustcraft_core::{
         CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
         CreativeInventorySelection, CreativeInventoryTab, HOTBAR_SLOT_COUNT, ItemStack,
     },
+    inventory_render::InventoryWidgetInvalidation,
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
     streaming::{
@@ -2339,10 +2340,28 @@ fn save_generated_session(
     spawn: DVec3,
     player: &PlayerController,
     hotbar: &CreativeHotbar,
+    log: &mut SessionLog,
 ) -> PlatformResult<()> {
-    world.save_generated_chunks(storage, heap, None)?;
+    log.line(storage, "save_detail,stage=chunks_begin");
+    log.flush(storage);
+    if let Err(error) = world.save_generated_chunks(storage, heap, None) {
+        log.line(
+            storage,
+            format_args!(
+                "save_detail,stage=chunks_failed,operation={:?},kind={:?},code={}",
+                error.operation, error.kind, error.code
+            ),
+        );
+        log.flush(storage);
+        return Err(error);
+    }
+    log.line(storage, "save_detail,stage=chunks_complete");
+    log.flush(storage);
+
     let last_played = wall_clock_unix_millis()?;
-    session
+    log.line(storage, "save_detail,stage=player_begin");
+    log.flush(storage);
+    if let Err(error) = session
         .paths
         .save_player_state(
             storage,
@@ -2354,8 +2373,42 @@ fn save_generated_session(
             NbtLimits::DEFAULT,
             CompressionLimits::DEFAULT,
         )
-        .map_err(|error| world_directory_error(error, Operation::Write))?;
-    save_generated_world_metadata(storage, session, spawn, last_played)
+        .map_err(|error| world_directory_error(error, Operation::Write))
+    {
+        log.line(
+            storage,
+            format_args!(
+                "save_detail,stage=player_failed,operation={:?},kind={:?},code={}",
+                error.operation, error.kind, error.code
+            ),
+        );
+        log.flush(storage);
+        return Err(error);
+    }
+    log.line(storage, "save_detail,stage=player_complete");
+    log.flush(storage);
+
+    log.line(storage, "save_detail,stage=metadata_begin");
+    log.flush(storage);
+    let result = save_generated_world_metadata(storage, session, spawn, last_played);
+    match result {
+        Ok(()) => {
+            log.line(storage, "save_detail,stage=metadata_complete");
+            log.flush(storage);
+            Ok(())
+        }
+        Err(error) => {
+            log.line(
+                storage,
+                format_args!(
+                    "save_detail,stage=metadata_failed,operation={:?},kind={:?},code={}",
+                    error.operation, error.kind, error.code
+                ),
+            );
+            log.flush(storage);
+            Err(error)
+        }
+    }
 }
 
 fn world_directory_error(error: WorldDirectoryError, operation: Operation) -> PlatformError {
@@ -3401,7 +3454,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     )?)?);
     log.startup_stage(storage, "gameplay_ui_ready");
     let mut inventory_open = cfg!(feature = "inventory-preview");
-    let mut inventory_widgets_dirty = false;
+    let mut inventory_widget_invalidation = InventoryWidgetInvalidation::default();
     let mut inventory_repeat_at = 0_u64;
     let mut controller = ControllerMapper::default();
     controller.switch_context(
@@ -3467,6 +3520,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
         if events.contains(LifecycleEvents::EXIT_REQUESTED) {
             log.line(storage, "lifecycle,home_exit_requested=true");
+            log.flush(storage);
             break;
         }
 
@@ -3521,7 +3575,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if inventory_open && mapped.menu_back && !mapped.inventory_toggle {
             creative_inventory.commit_hotbar_selection(&mut hotbar);
             inventory_open = false;
-            inventory_widgets_dirty = false;
             controller.switch_context(InputContext::Gameplay, input_state.held);
             tick_clock.resync_after_suspend(now);
             update_hud = true;
@@ -3531,7 +3584,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 creative_inventory.commit_hotbar_selection(&mut hotbar);
             }
             inventory_open = !inventory_open;
-            inventory_widgets_dirty = inventory_open;
             controller.switch_context(
                 if inventory_open {
                     InputContext::PlayerInventory
@@ -3590,7 +3642,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if horizontal != 0 || vertical != 0 {
                 creative_inventory.move_cursor(horizontal, vertical);
                 update_hud = true;
-                inventory_widgets_dirty = true;
+                inventory_widget_invalidation.mark_dirty();
                 log.line(
                     storage,
                     format_args!(
@@ -3604,19 +3656,25 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if mapped.inventory_pick_one {
                 let result = creative_inventory.click_cross(&mut hotbar);
                 update_hud = true;
-                inventory_widgets_dirty |= result == CreativeInventoryAction::Changed;
+                if result == CreativeInventoryAction::Changed {
+                    inventory_widget_invalidation.mark_dirty();
+                }
                 log_inventory_action(storage, log, "one_item", result, &creative_inventory);
             }
             if mapped.inventory_pick_stack {
                 let result = creative_inventory.click_left(&mut hotbar);
                 update_hud = true;
-                inventory_widgets_dirty |= result == CreativeInventoryAction::Changed;
+                if result == CreativeInventoryAction::Changed {
+                    inventory_widget_invalidation.mark_dirty();
+                }
                 log_inventory_action(storage, log, "stack", result, &creative_inventory);
             }
             if mapped.inventory_split_stack {
                 let result = creative_inventory.click_right(&mut hotbar);
                 update_hud = true;
-                inventory_widgets_dirty |= result == CreativeInventoryAction::Changed;
+                if result == CreativeInventoryAction::Changed {
+                    inventory_widget_invalidation.mark_dirty();
+                }
                 log_inventory_action(
                     storage,
                     log,
@@ -3628,7 +3686,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if mapped.inventory_quick_transfer {
                 let result = creative_inventory.quick_transfer(&mut hotbar);
                 update_hud = true;
-                inventory_widgets_dirty |= result == CreativeInventoryAction::Changed;
+                if result == CreativeInventoryAction::Changed {
+                    inventory_widget_invalidation.mark_dirty();
+                }
                 log_inventory_action(storage, log, "quick_transfer", result, &creative_inventory);
             }
         }
@@ -4088,6 +4148,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if picked_up > 0 {
                 dropped_item_mesh_dirty = true;
                 update_hud = true;
+                inventory_widget_invalidation.mark_dirty();
                 log.line(
                     storage,
                     format_args!("items_picked_up,tick={tick},count={picked_up}"),
@@ -4246,7 +4307,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     )?)?);
                 }
             }
-            if inventory_open && inventory_widgets_dirty {
+            if inventory_widget_invalidation.needs_refresh(inventory_open) {
                 build_creative_inventory_icon_vertices(
                     &creative_inventory,
                     &hotbar,
@@ -4290,7 +4351,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                         RenderPass::Translucent,
                     )?)?);
                 }
-                inventory_widgets_dirty = false;
+                inventory_widget_invalidation.mark_rendered();
             }
             last_hud_update = now;
             update_hud = false;
@@ -4465,13 +4526,23 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if let Some(session) = generated_session.as_ref()
             && generated_autosave.due(frame_end)
         {
-            match save_generated_session(
-                storage, &mut world, &mut heap, session, spawn, &player, &hotbar,
-            ) {
+            let save_started = clock.now_micros()?;
+            let save_result = save_generated_session(
+                storage,
+                &mut world,
+                &mut heap,
+                session,
+                spawn,
+                &player,
+                &hotbar,
+                log,
+            );
+            let elapsed_us = clock.now_micros()?.saturating_sub(save_started);
+            match save_result {
                 Ok(()) => log.line(
                     storage,
                     format_args!(
-                        "autosave,success=true,tick={},seed={}",
+                        "autosave,success=true,tick={},seed={},elapsed_us={elapsed_us}",
                         tick_clock.tick_index(),
                         session.seed
                     ),
@@ -4479,7 +4550,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 Err(error) => log.line(
                     storage,
                     format_args!(
-                        "autosave,success=false,tick={},seed={},operation={:?},kind={:?},code={}",
+                        "autosave,success=false,tick={},seed={},elapsed_us={elapsed_us},operation={:?},kind={:?},code={}",
                         tick_clock.tick_index(),
                         session.seed,
                         error.operation,
@@ -4542,9 +4613,37 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
 
     let snapshot = player.snapshot().map_err(player_error)?;
     if let Some(session) = generated_session.as_ref() {
-        save_generated_session(
-            storage, &mut world, &mut heap, session, spawn, &player, &hotbar,
-        )?;
+        log.line(storage, "shutdown_save,stage=begin,reason=home_exit");
+        log.flush(storage);
+        let save_started = clock.now_micros()?;
+        if let Err(error) = save_generated_session(
+            storage,
+            &mut world,
+            &mut heap,
+            session,
+            spawn,
+            &player,
+            &hotbar,
+            log,
+        ) {
+            log.line(
+                storage,
+                format_args!(
+                    "shutdown_save,stage=failed,elapsed_us={},operation={:?},kind={:?},code={}",
+                    clock.now_micros()?.saturating_sub(save_started),
+                    error.operation,
+                    error.kind,
+                    error.code
+                ),
+            );
+            log.flush(storage);
+            return Err(error);
+        }
+        let elapsed_us = clock.now_micros()?.saturating_sub(save_started);
+        log.line(
+            storage,
+            format_args!("shutdown_save,stage=complete,elapsed_us={elapsed_us}"),
+        );
         log.line(
             storage,
             format_args!(
