@@ -58,6 +58,7 @@ use rustcraft_save_anvil::{
     LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
     WorldDirectoryError, build_legacy_generated_chunk_nbt, export_chunk_block_arrays,
     import_region_chunk, legacy_152_block_light_properties, read_region_snapshot_recovering,
+    region_cache_hit,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -1619,10 +1620,7 @@ fn ensure_region_cached(
     cache: &mut Option<CachedRegion>,
     position: RegionPos,
 ) -> PlatformResult<()> {
-    if cache
-        .as_ref()
-        .is_some_and(|cached| cached.position == position)
-    {
+    if region_cache_hit(cache.as_ref().map(|cached| cached.position), position) {
         return Ok(());
     }
     if let Some(previous) = cache.take() {
@@ -1643,10 +1641,7 @@ fn ensure_region_cached_at(
     position: RegionPos,
     paths: &LegacyRegionPaths,
 ) -> PlatformResult<()> {
-    if cache
-        .as_ref()
-        .is_some_and(|cached| cached.position == position)
-    {
+    if region_cache_hit(cache.as_ref().map(|cached| cached.position), position) {
         return Ok(());
     }
     paths

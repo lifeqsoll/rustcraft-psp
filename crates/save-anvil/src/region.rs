@@ -19,6 +19,14 @@ pub struct RegionLimits {
     pub max_file_bytes: usize,
 }
 
+/// Returns whether a resident region cache entry can serve a requested region.
+///
+/// Kept independent from storage I/O so platform adapters and host fixtures use
+/// the same signed-region cache decision.
+pub fn region_cache_hit(cached: Option<RegionPos>, requested: RegionPos) -> bool {
+    cached == Some(requested)
+}
+
 impl RegionLimits {
     pub const DEFAULT: Self = Self {
         max_file_bytes: 16 * 1024 * 1024,

@@ -61,7 +61,7 @@ pub use player_state::{
 };
 pub use region::{
     REGION_HEADER_BYTES, REGION_SECTOR_BYTES, RegionChunk, RegionError, RegionFile, RegionLimits,
-    RegionWriteError, RegionWriteLimits, RegionWritePlan, prepare_chunk_write,
+    RegionWriteError, RegionWriteLimits, RegionWritePlan, prepare_chunk_write, region_cache_hit,
 };
 pub use sky_light::{
     LegacySkylightChunk, LegacySkylightError, rebuild_legacy_skylight,

@@ -5,7 +5,7 @@ use rustcraft_core::streaming::{ChunkWindow, StreamingStep, StreamingTransition}
 use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
 use rustcraft_save_anvil::{
     CompressionKind, CompressionLimits, NamedTag, NbtLimits, Tag, TagType, compress, encode,
-    import_region_chunk,
+    import_region_chunk, region_cache_hit,
 };
 
 const REGION_HEADER_BYTES: usize = 8192;
@@ -124,7 +124,8 @@ fn staged_streaming_load_switches_signed_anvil_region_before_mesh_commit() {
 
     let mut transition = StreamingTransition::new(old_center);
     transition.begin(new_center);
-    let mut cached_region = old_region_position;
+    assert!(!region_cache_hit(None, old_region_position));
+    let mut cached_region = Some(old_region_position);
     let mut region_cache_switches = 0;
     let mut loaded_positions = Vec::new();
     let evict_count = loop {
@@ -147,8 +148,8 @@ fn staged_streaming_load_switches_signed_anvil_region_before_mesh_commit() {
                 assert_eq!(evict_count, 3);
                 let (region_position, _) = position.region_and_local();
                 assert_eq!(region_position, new_region_position);
-                if cached_region != region_position {
-                    cached_region = region_position;
+                if !region_cache_hit(cached_region, region_position) {
+                    cached_region = Some(region_position);
                     region_cache_switches += 1;
                 }
                 let report = transition
@@ -178,6 +179,8 @@ fn staged_streaming_load_switches_signed_anvil_region_before_mesh_commit() {
     assert_eq!(loaded_positions.len(), 3);
     assert!(loaded_positions.iter().all(|position| position.x == 0));
     assert_eq!(region_cache_switches, 1);
+    assert!(region_cache_hit(cached_region, new_region_position));
+    assert!(!region_cache_hit(cached_region, old_region_position));
     assert_eq!(evict_count, 3);
     assert_eq!(chunks.resident_chunk_count(), 12);
     assert!(
