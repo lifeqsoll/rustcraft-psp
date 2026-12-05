@@ -1,5 +1,6 @@
 //! Interactive PSP world runner for imported saves, seeded terrain and diagnostics.
 
+use crate::render_layer_mode::RenderLayerMode;
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{fmt, fmt::Write};
 
@@ -116,6 +117,7 @@ const COLLISION_SHAPES: usize = 256;
 const DROPPED_ITEM_CAPACITY: usize = 16;
 const METRIC_INTERVAL_MICROS: u64 = 1_000_000;
 const LOG_INTERVAL_MICROS: u64 = 5_000_000;
+const RENDER_LAYER_DIAGNOSTIC_PERIOD_MICROS: u64 = 6_000_000;
 const GENERATED_AUTOSAVE_INTERVAL_MICROS: u64 = 60_000_000;
 const LOG_MAX_BYTES: u64 = 256 * 1024;
 const LOG_PATH: &str = "ms0:/PSP/SAVEDATA/RUSTCFT1/DIAG.CSV";
@@ -3599,6 +3601,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut frame_metrics = FrameMetrics::default();
     let mut last_frame_started = simulation_started;
     let mut previous_held = menu_held;
+    let mut last_render_layer_mode = None;
     #[cfg(any(
         feature = "glass-preview",
         feature = "glass-preview-empty",
@@ -4484,24 +4487,43 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
         let hud_transform = hud_model(&player_view)?;
         renderer.begin_frame(&camera, rgba(119, 171, 221, 255))?;
-        let eye = [
-            f64::from(player_view.render_origin.x) + f64::from(player_view.eye[0]),
-            f64::from(player_view.render_origin.y) + f64::from(player_view.eye[1]),
-            f64::from(player_view.render_origin.z) + f64::from(player_view.eye[2]),
-        ];
-        // Sections are blended far-to-near by their center; ordering of
-        // translucent blocks inside each section remains a known limitation.
-        world.meshes.sort_unstable_by(|left, right| {
-            let pass_order = left.pass.cmp(&right.pass);
-            if pass_order != core::cmp::Ordering::Equal {
-                return pass_order;
+        let render_layer_mode = if cfg!(feature = "render-layer-diagnostic") {
+            let mode = RenderLayerMode::at(
+                now.saturating_sub(simulation_started),
+                RENDER_LAYER_DIAGNOSTIC_PERIOD_MICROS,
+            );
+            if last_render_layer_mode != Some(mode) {
+                log.line(
+                    storage,
+                    format_args!("render_layer_diagnostic,mode={}", mode.label()),
+                );
+                log.flush(storage);
+                psp::dprintln!("RUSTCRAFT_RENDER_LAYER_DIAGNOSTIC mode={}", mode.label());
+                last_render_layer_mode = Some(mode);
             }
-            if left.pass != RenderPass::Translucent {
-                return core::cmp::Ordering::Equal;
-            }
-            squared_distance(right.sort_center, eye)
-                .total_cmp(&squared_distance(left.sort_center, eye))
-        });
+            mode
+        } else {
+            RenderLayerMode::Combined
+        };
+        if render_layer_mode.draws_world() {
+            let eye = [
+                f64::from(player_view.render_origin.x) + f64::from(player_view.eye[0]),
+                f64::from(player_view.render_origin.y) + f64::from(player_view.eye[1]),
+                f64::from(player_view.render_origin.z) + f64::from(player_view.eye[2]),
+            ];
+            // Sections are blended far-to-near by their center; ordering of
+            // translucent blocks inside each section remains a known limitation.
+            world.meshes.sort_unstable_by(|left, right| {
+                let pass_order = left.pass.cmp(&right.pass);
+                if pass_order != core::cmp::Ordering::Equal {
+                    return pass_order;
+                }
+                if left.pass != RenderPass::Translucent {
+                    return core::cmp::Ordering::Equal;
+                }
+                squared_distance(right.sort_center, eye)
+                    .total_cmp(&squared_distance(left.sort_center, eye))
+            });
         #[cfg(any(
             feature = "glass-preview",
             feature = "glass-preview-empty",
@@ -4570,29 +4592,31 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if !render_stats_logged {
             log.render_diagnostic(storage, &renderer, "after_world_translucent");
         }
-        renderer.begin_overlay_passes()?;
-        if inventory_open {
-            renderer.draw_mesh(inventory_dim_mesh, &hud_transform)?;
-            renderer.draw_mesh(inventory_panel_mesh, &hud_transform)?;
-            if let Some(mesh) = inventory_tabs_mesh {
-                renderer.draw_mesh(mesh, &hud_transform)?;
-            }
-            if let Some(mesh) = inventory_icon_mesh {
-                renderer.draw_mesh(mesh, &hud_transform)?;
-            }
-            if let Some(mesh) = inventory_cursor_mesh {
-                renderer.draw_mesh(mesh, &hud_transform)?;
-            }
-            // The inventory HUD contains the control legend; show it below
-            // the panel while the regular gameplay HUD is hidden.
-            renderer.draw_mesh(hud_mesh, &hud_transform)?;
-        } else {
-            renderer.draw_mesh(hud_mesh, &hud_transform)?;
-            renderer.draw_mesh(hotbar_bar_mesh, &hud_transform)?;
-            if let Some(mesh) = hotbar_icon_mesh {
-                renderer.draw_mesh(mesh, &hud_transform)?;
-            }
         }
+        if render_layer_mode.draws_ui() {
+            renderer.begin_overlay_passes()?;
+            if inventory_open {
+                renderer.draw_mesh(inventory_dim_mesh, &hud_transform)?;
+                renderer.draw_mesh(inventory_panel_mesh, &hud_transform)?;
+                if let Some(mesh) = inventory_tabs_mesh {
+                    renderer.draw_mesh(mesh, &hud_transform)?;
+                }
+                if let Some(mesh) = inventory_icon_mesh {
+                    renderer.draw_mesh(mesh, &hud_transform)?;
+                }
+                if let Some(mesh) = inventory_cursor_mesh {
+                    renderer.draw_mesh(mesh, &hud_transform)?;
+                }
+                // The inventory HUD contains the control legend; show it below
+                // the panel while the regular gameplay HUD is hidden.
+                renderer.draw_mesh(hud_mesh, &hud_transform)?;
+            } else {
+                renderer.draw_mesh(hud_mesh, &hud_transform)?;
+                renderer.draw_mesh(hotbar_bar_mesh, &hud_transform)?;
+                if let Some(mesh) = hotbar_icon_mesh {
+                    renderer.draw_mesh(mesh, &hud_transform)?;
+                }
+            }
         #[cfg(any(
             feature = "glass-preview",
             feature = "glass-preview-empty",
@@ -4600,6 +4624,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         ))]
         if !render_stats_logged {
             log.render_diagnostic(storage, &renderer, "after_hud");
+        }
         }
 
         let frame_started = last_frame_started;

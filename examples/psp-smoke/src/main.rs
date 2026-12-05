@@ -9,6 +9,8 @@ psp::module!("rustcraft_smoke", 1, 0);
 
 #[cfg(feature = "interactive")]
 mod interactive;
+#[cfg(feature = "interactive")]
+mod render_layer_mode;
 
 use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, SemanticButton, TICK_DURATION_MICROS, TickClock,
