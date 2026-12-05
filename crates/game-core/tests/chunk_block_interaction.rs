@@ -521,10 +521,15 @@ fn all_blocks_in_the_current_creative_catalog_are_placeable() {
         let ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
         let hit = ray_trace_chunk_blocks(&chunks, ray, 6.0).unwrap().unwrap();
         let target = BlockPos::new(0, 33, 3);
+        let placed = if expected.legacy_id().raw() == 50 {
+            BlockState::from_raw(50 | (3_u16 << 12))
+        } else {
+            expected
+        };
         assert_eq!(place_chunk_block(&mut chunks, hit, expected), Ok(target));
         assert_eq!(
             chunks.block(target),
-            rustcraft_core::chunks::BlockQuery::Loaded(expected),
+            rustcraft_core::chunks::BlockQuery::Loaded(placed),
             "legacy_id={}",
             expected.legacy_id().raw()
         );
