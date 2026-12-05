@@ -349,6 +349,22 @@ impl MeshWorld<'_> {
 #[derive(Clone, Copy)]
 pub(crate) struct BlockShape(u8);
 
+/// A block's targeting shape, kept separate from its collision shape.
+#[derive(Clone, Copy)]
+pub(crate) enum SelectionShape {
+    HalfCells(BlockShape),
+    LocalAabb { min: [f64; 3], max: [f64; 3] },
+}
+
+impl SelectionShape {
+    pub(crate) const fn is_empty(self) -> bool {
+        match self {
+            Self::HalfCells(shape) => shape.is_empty(),
+            Self::LocalAabb { .. } => false,
+        }
+    }
+}
+
 /// Integer half-cell bounds relative to one source block.
 #[derive(Clone, Copy)]
 pub(crate) struct ShapeBox {
@@ -812,12 +828,27 @@ pub(crate) fn selection_shape_for_state(
     chunks: &ChunkStore,
     position: BlockPos,
     state: BlockState,
-) -> Result<BlockShape, ChunkMeshError> {
-    if is_stair_id(state.legacy_id().raw()) {
-        Ok(stair_selection_shape(state))
+) -> Result<SelectionShape, ChunkMeshError> {
+    let shape = if is_stair_id(state.legacy_id().raw()) {
+        stair_selection_shape(state)
+    } else if state.legacy_id().raw() == 50 {
+        let (min, max) = torch_selection_bounds(state.metadata());
+        return Ok(SelectionShape::LocalAabb { min, max });
     } else {
-        shape_for_state(chunks, position, state)
-    }
+        shape_for_state(chunks, position, state)?
+    };
+    Ok(SelectionShape::HalfCells(shape))
+}
+
+fn torch_selection_bounds(metadata: u8) -> ([f64; 3], [f64; 3]) {
+    let (min, max) = match metadata & 7 {
+        1 => ([0.0, 0.2_f32, 0.35_f32], [0.3_f32, 0.8_f32, 0.65_f32]),
+        2 => ([0.7_f32, 0.2_f32, 0.35_f32], [1.0, 0.8_f32, 0.65_f32]),
+        3 => ([0.35_f32, 0.2_f32, 0.0], [0.65_f32, 0.8_f32, 0.3_f32]),
+        4 => ([0.35_f32, 0.2_f32, 0.7_f32], [0.65_f32, 0.8_f32, 1.0]),
+        _ => ([0.4_f32, 0.0, 0.4_f32], [0.6_f32, 0.8_f32, 0.6_f32]),
+    };
+    (min.map(f64::from), max.map(f64::from))
 }
 
 fn stair_selection_shape(state: BlockState) -> BlockShape {

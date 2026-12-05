@@ -243,6 +243,89 @@ fn chunk_ray_trace_uses_stair_and_slab_selection_shapes() {
 }
 
 #[test]
+fn torch_ray_trace_uses_original_metadata_selection_bounds() {
+    let block = BlockPos::new(0, 33, 0);
+    for metadata in 0..=15_u16 {
+        let (mut chunks, _) = ready_oracle_world(&[]);
+        let torch = BlockState::from_raw(50 | (metadata << 12));
+        chunks.set_block(block, torch).unwrap();
+
+        let (hit_ray, miss_ray, expected_face, expected_t) = match metadata & 7 {
+            1 => (
+                Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap(),
+                Ray::new(DVec3::new(-1.0, 33.5, 0.2), DVec3::new(1.0, 0.0, 0.0)).unwrap(),
+                RayFace::West,
+                1.0,
+            ),
+            2 => (
+                Ray::new(DVec3::new(2.0, 33.5, 0.5), DVec3::new(-1.0, 0.0, 0.0)).unwrap(),
+                Ray::new(DVec3::new(2.0, 33.5, 0.2), DVec3::new(-1.0, 0.0, 0.0)).unwrap(),
+                RayFace::East,
+                1.0,
+            ),
+            3 => (
+                Ray::new(DVec3::new(0.5, 33.5, -1.0), DVec3::new(0.0, 0.0, 1.0)).unwrap(),
+                Ray::new(DVec3::new(0.2, 33.5, -1.0), DVec3::new(0.0, 0.0, 1.0)).unwrap(),
+                RayFace::North,
+                1.0,
+            ),
+            4 => (
+                Ray::new(DVec3::new(0.5, 33.5, 2.0), DVec3::new(0.0, 0.0, -1.0)).unwrap(),
+                Ray::new(DVec3::new(0.2, 33.5, 2.0), DVec3::new(0.0, 0.0, -1.0)).unwrap(),
+                RayFace::South,
+                1.0,
+            ),
+            _ => (
+                Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap(),
+                Ray::new(DVec3::new(-1.0, 33.9, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap(),
+                RayFace::West,
+                1.0 + f64::from(0.4_f32),
+            ),
+        };
+
+        let hit = ray_trace_chunk_blocks(&chunks, hit_ray, 3.0)
+            .unwrap()
+            .unwrap_or_else(|| panic!("torch metadata {metadata} was not selectable"));
+        assert_eq!(hit.block, block, "metadata {metadata}");
+        assert_eq!(hit.state, torch, "metadata {metadata}");
+        assert_eq!(hit.face, expected_face, "metadata {metadata}");
+        assert!((hit.t - expected_t).abs() <= 1.0e-9, "metadata {metadata}");
+        assert_eq!(
+            ray_trace_chunk_blocks(&chunks, miss_ray, 3.0).unwrap(),
+            None,
+            "torch metadata {metadata} hit outside its selection bounds"
+        );
+    }
+}
+
+#[test]
+fn torch_can_be_placed_and_broken_using_its_selection_bounds() {
+    let (mut chunks, _) = ready_oracle_world(&[[0, 33, 2]]);
+    let stone_ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
+    let stone_hit = ray_trace_chunk_blocks(&chunks, stone_ray, 4.0)
+        .unwrap()
+        .unwrap();
+    let torch = BlockState::from_raw(50 | (5_u16 << 12));
+
+    assert_eq!(
+        place_chunk_block(&mut chunks, stone_hit, torch),
+        Ok(BlockPos::new(0, 33, 3))
+    );
+    let torch_ray = Ray::new(DVec3::new(0.5, 33.5, 5.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
+    let torch_hit = ray_trace_chunk_blocks(&chunks, torch_ray, 4.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(torch_hit.block, BlockPos::new(0, 33, 3));
+    assert_eq!(torch_hit.state, torch);
+    assert_eq!(torch_hit.face, RayFace::South);
+    assert_eq!(break_chunk_block(&mut chunks, torch_hit), Ok(()));
+    assert_eq!(
+        chunks.block(BlockPos::new(0, 33, 3)),
+        rustcraft_core::chunks::BlockQuery::Loaded(SYNTHETIC_AIR)
+    );
+}
+
+#[test]
 fn chunk_edits_reject_stale_hits_and_invalidate_the_mesh() {
     let (mut chunks, center) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
     let mesh = ChunkMesh::build(&chunks, center, 2, 4096).unwrap();

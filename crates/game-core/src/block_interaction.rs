@@ -5,7 +5,7 @@
 
 use crate::{
     blocks::BlockState,
-    chunk_mesh::{BlockShape, ChunkMeshError, selection_shape_for_state},
+    chunk_mesh::{ChunkMeshError, SelectionShape, selection_shape_for_state},
     chunks::{BlockQuery, ChunkError, ChunkStore},
     math::{DVec3, Ray, RayError, RayFace},
     player::PlayerController,
@@ -247,9 +247,31 @@ fn intersect_block_shape(
     max_t: f64,
     block: BlockPos,
     state: BlockState,
-    shape: BlockShape,
+    shape: SelectionShape,
 ) -> Result<Option<(f64, DVec3, RayFace)>, BlockInteractionError> {
     let min = [f64::from(block.x), f64::from(block.y), f64::from(block.z)];
+    let shape = match shape {
+        SelectionShape::LocalAabb {
+            min: local_min,
+            max: local_max,
+        } => {
+            return intersect_box(
+                ray,
+                max_t,
+                [
+                    min[0] + local_min[0],
+                    min[1] + local_min[1],
+                    min[2] + local_min[2],
+                ],
+                [
+                    min[0] + local_max[0],
+                    min[1] + local_max[1],
+                    min[2] + local_max[2],
+                ],
+            );
+        }
+        SelectionShape::HalfCells(shape) => shape,
+    };
     let full_cube = matches!(state.legacy_id().raw(), STONE_ID | DOUBLE_STONE_SLAB_ID);
     if full_cube {
         return intersect_box(ray, max_t, min, [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0]);
