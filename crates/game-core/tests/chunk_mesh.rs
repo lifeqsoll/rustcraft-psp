@@ -773,6 +773,72 @@ fn wooden_slab_collision_boxes_follow_upper_half_metadata() {
 }
 
 #[test]
+fn chunk_mesh_renders_legacy_snow_layer_metadata_in_eighth_block_steps() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for metadata in 0_u16..8 {
+        let x = 1 + i32::from(metadata) * 2;
+        chunks
+            .set_block(
+                BlockPos::new(x, 1, 1),
+                BlockState::from_raw(78 | (metadata << 12)),
+            )
+            .unwrap();
+    }
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 8 * 36).unwrap();
+    for metadata in 0_u16..8 {
+        let x = (1 + i32::from(metadata) * 2) as f32;
+        let vertices: Vec<_> = mesh
+            .vertices()
+            .iter()
+            .filter(|vertex| vertex.position[0] >= x && vertex.position[0] <= x + 1.0)
+            .collect();
+        let height = f32::from(metadata + 1) / 8.0;
+        assert_eq!(vertices.len(), 36, "metadata {metadata}");
+        assert!(
+            vertices
+                .iter()
+                .all(|vertex| vertex.texture == TextureTile::Snow)
+        );
+        assert_eq!(
+            vertices
+                .iter()
+                .map(|vertex| vertex.position[1])
+                .fold(f32::NEG_INFINITY, f32::max),
+            1.0 + height,
+            "metadata {metadata} top"
+        );
+    }
+}
+
+#[test]
+fn snow_layer_collision_height_tracks_layer_metadata() {
+    for metadata in 0_u16..8 {
+        let mut chunks = store(1, 1, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks
+            .set_block(
+                BlockPos::new(2, 2, 2),
+                BlockState::from_raw(78 | (metadata << 12)),
+            )
+            .unwrap();
+        make_ready(&mut chunks, handle);
+
+        let query = Aabb::new(DVec3::new(2.0, 2.0, 2.0), DVec3::new(2.99, 2.99, 2.99)).unwrap();
+        let mut output = [Aabb::EMPTY; 2];
+        let count =
+            ChunkBackedDebugScene::collision_shapes_in_chunk_store(&chunks, query, &mut output)
+                .unwrap();
+        let height = f64::from(metadata) / 8.0;
+        assert_eq!(count, 1, "metadata {metadata}");
+        assert_eq!(output[0].min(), DVec3::new(2.0, 2.0, 2.0));
+        assert_eq!(output[0].max(), DVec3::new(3.0, 2.0 + height, 3.0));
+    }
+}
+
+#[test]
 fn saved_world_cube_and_fluid_shapes_match_the_152_collision_oracle() {
     let fixture = include_str!("fixtures/mc152-saved-world-collision-shapes.csv");
     let rows: Vec<_> = fixture

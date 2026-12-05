@@ -520,7 +520,7 @@ impl TextureTile {
             56 => Some(Self::DiamondOre),
             57 => Some(Self::DiamondBlock),
             73 => Some(Self::RedstoneOre),
-            80 => Some(Self::Snow),
+            78 | 80 => Some(Self::Snow),
             82 => Some(Self::Clay),
             87 => Some(Self::Netherrack),
             88 => Some(Self::SoulSand),
@@ -817,6 +817,30 @@ mod tests {
                 .map(|tile| tile as u8),
             Some(92)
         );
+    }
+
+    #[test]
+    fn snow_layer_metadata_uses_the_existing_original_snow_tile() {
+        use super::BlockTextureFace;
+        use crate::blocks::BlockState;
+
+        for metadata in 0_u16..8 {
+            let state = BlockState::from_raw(78 | (metadata << 12));
+            for face in [
+                BlockTextureFace::Top,
+                BlockTextureFace::Bottom,
+                BlockTextureFace::Side,
+                BlockTextureFace::North,
+                BlockTextureFace::South,
+                BlockTextureFace::West,
+                BlockTextureFace::East,
+            ] {
+                assert_eq!(
+                    TextureTile::for_block_state_face(state, face),
+                    Some(TextureTile::Snow)
+                );
+            }
+        }
     }
 
     #[test]

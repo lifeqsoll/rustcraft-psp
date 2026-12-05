@@ -1,0 +1,16 @@
+{"case":"snow_layer_0_top_hit","start":[0.5,35.0,0.5],"end":[0.5,32.0,0.5],"blocks":[[0,33,0,78,0]],"hit":{"block":[0,33,0],"face_id":1,"point":[0.5,33.125,0.5]},"collision":[0.0,33.0,0.0,1.0,33.0,1.0]}
+{"case":"snow_layer_0_above_miss","start":[0.5,33.135,-1.0],"end":[0.5,33.135,2.0],"blocks":[[0,33,0,78,0]],"hit":null,"collision":[0.0,33.0,0.0,1.0,33.0,1.0]}
+{"case":"snow_layer_1_top_hit","start":[0.5,35.0,0.5],"end":[0.5,32.0,0.5],"blocks":[[0,33,0,78,1]],"hit":{"block":[0,33,0],"face_id":1,"point":[0.5,33.25,0.5]},"collision":[0.0,33.0,0.0,1.0,33.125,1.0]}
+{"case":"snow_layer_1_above_miss","start":[0.5,33.26,-1.0],"end":[0.5,33.26,2.0],"blocks":[[0,33,0,78,1]],"hit":null,"collision":[0.0,33.0,0.0,1.0,33.125,1.0]}
+{"case":"snow_layer_2_top_hit","start":[0.5,35.0,0.5],"end":[0.5,32.0,0.5],"blocks":[[0,33,0,78,2]],"hit":{"block":[0,33,0],"face_id":1,"point":[0.5,33.375,0.5]},"collision":[0.0,33.0,0.0,1.0,33.25,1.0]}
+{"case":"snow_layer_2_above_miss","start":[0.5,33.385,-1.0],"end":[0.5,33.385,2.0],"blocks":[[0,33,0,78,2]],"hit":null,"collision":[0.0,33.0,0.0,1.0,33.25,1.0]}
+{"case":"snow_layer_3_top_hit","start":[0.5,35.0,0.5],"end":[0.5,32.0,0.5],"blocks":[[0,33,0,78,3]],"hit":{"block":[0,33,0],"face_id":1,"point":[0.5,33.5,0.5]},"collision":[0.0,33.0,0.0,1.0,33.375,1.0]}
+{"case":"snow_layer_3_above_miss","start":[0.5,33.51,-1.0],"end":[0.5,33.51,2.0],"blocks":[[0,33,0,78,3]],"hit":null,"collision":[0.0,33.0,0.0,1.0,33.375,1.0]}
+{"case":"snow_layer_4_top_hit","start":[0.5,35.0,0.5],"end":[0.5,32.0,0.5],"blocks":[[0,33,0,78,4]],"hit":{"block":[0,33,0],"face_id":1,"point":[0.5,33.625,0.5]},"collision":[0.0,33.0,0.0,1.0,33.5,1.0]}
+{"case":"snow_layer_4_above_miss","start":[0.5,33.635,-1.0],"end":[0.5,33.635,2.0],"blocks":[[0,33,0,78,4]],"hit":null,"collision":[0.0,33.0,0.0,1.0,33.5,1.0]}
+{"case":"snow_layer_5_top_hit","start":[0.5,35.0,0.5],"end":[0.5,32.0,0.5],"blocks":[[0,33,0,78,5]],"hit":{"block":[0,33,0],"face_id":1,"point":[0.5,33.75,0.5]},"collision":[0.0,33.0,0.0,1.0,33.625,1.0]}
+{"case":"snow_layer_5_above_miss","start":[0.5,33.76,-1.0],"end":[0.5,33.76,2.0],"blocks":[[0,33,0,78,5]],"hit":null,"collision":[0.0,33.0,0.0,1.0,33.625,1.0]}
+{"case":"snow_layer_6_top_hit","start":[0.5,35.0,0.5],"end":[0.5,32.0,0.5],"blocks":[[0,33,0,78,6]],"hit":{"block":[0,33,0],"face_id":1,"point":[0.5,33.875,0.5]},"collision":[0.0,33.0,0.0,1.0,33.75,1.0]}
+{"case":"snow_layer_6_above_miss","start":[0.5,33.885,-1.0],"end":[0.5,33.885,2.0],"blocks":[[0,33,0,78,6]],"hit":null,"collision":[0.0,33.0,0.0,1.0,33.75,1.0]}
+{"case":"snow_layer_7_top_hit","start":[0.5,35.0,0.5],"end":[0.5,32.0,0.5],"blocks":[[0,33,0,78,7]],"hit":{"block":[0,33,0],"face_id":1,"point":[0.5,34.0,0.5]},"collision":[0.0,33.0,0.0,1.0,33.875,1.0]}
+{"case":"snow_layer_7_above_miss","start":[0.5,34.01,-1.0],"end":[0.5,34.01,2.0],"blocks":[[0,33,0,78,7]],"hit":null,"collision":[0.0,33.0,0.0,1.0,33.875,1.0]}

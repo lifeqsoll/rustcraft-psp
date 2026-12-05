@@ -217,6 +217,19 @@ impl ChunkMesh {
                         )?;
                         continue;
                     }
+                    if legacy_id == 78 {
+                        let pass_budget = vertex_budget
+                            .saturating_sub(cutout_vertices.len() + translucent_vertices.len());
+                        append_snow_layer(
+                            &mut vertices,
+                            pass_budget,
+                            &mesh_world,
+                            block,
+                            origin,
+                            state,
+                        )?;
+                        continue;
+                    }
                     if state.legacy_id().raw() == 50 {
                         let pass_budget = vertex_budget
                             .saturating_sub(vertices.len() + translucent_vertices.len());
@@ -577,6 +590,7 @@ fn shape_for_mesh_world(
 ) -> Result<BlockShape, ChunkMeshError> {
     let shape = match state.legacy_id().raw() {
         0 | 6 | 8..=11 | 31 | 37 | 38 | 50 | 83 | 85 | 101 | 102 | 113 => BlockShape::EMPTY,
+        78 if state.metadata() <= 7 => BlockShape::EMPTY,
         1
         | 2
         | 3
@@ -1001,15 +1015,73 @@ fn append_fence_box(
     bounds: LocalBlockAabb,
     texture: TextureTile,
 ) -> Result<(), ChunkMeshError> {
+    append_local_aabb_mesh(
+        vertices,
+        vertex_budget,
+        block,
+        origin,
+        bounds,
+        texture,
+        false,
+    )
+}
+
+fn append_snow_layer(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    origin: BlockPos,
+    state: BlockState,
+) -> Result<(), ChunkMeshError> {
+    let metadata = state.metadata();
+    if metadata > 7 {
+        return Err(ChunkMeshError::UnsupportedBlockState(state));
+    }
+    let height = f64::from(metadata + 1) / 8.0;
+    let below = block
+        .offset_checked(0, -1, 0)
+        .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+    let skip_bottom = match world.block(below) {
+        BlockQuery::Loaded(neighbor_state) => {
+            shape_for_mesh_world(world, below, neighbor_state)?.0 == u8::MAX
+        }
+        BlockQuery::Unloaded | BlockQuery::OutOfBounds => false,
+        BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+    };
+    append_local_aabb_mesh(
+        vertices,
+        vertex_budget,
+        block,
+        origin,
+        LocalBlockAabb {
+            min: [0.0; 3],
+            max: [1.0, height, 1.0],
+        },
+        TextureTile::Snow,
+        skip_bottom,
+    )
+}
+
+fn append_local_aabb_mesh(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    block: BlockPos,
+    origin: BlockPos,
+    bounds: LocalBlockAabb,
+    texture: TextureTile,
+    skip_bottom: bool,
+) -> Result<(), ChunkMeshError> {
+    let needed_vertices = if skip_bottom { 30 } else { 36 };
     let new_len = vertices
         .len()
-        .checked_add(36)
+        .checked_add(needed_vertices)
         .ok_or(ChunkMeshError::ArithmeticOverflow)?;
     if new_len > vertex_budget {
         return Err(ChunkMeshError::VertexBudgetExceeded);
     }
     vertices
-        .try_reserve(36)
+        .try_reserve(needed_vertices)
         .map_err(|_| ChunkMeshError::AllocationFailed)?;
 
     let min = bounds.min.map(|value| value as f32);
@@ -1058,6 +1130,9 @@ fn append_fence_box(
         (block.z - origin.z) as f32,
     ];
     for face in BlockFace::ALL {
+        if skip_bottom && matches!(face, BlockFace::Down) {
+            continue;
+        }
         let points = corners(face);
         let (u_axis, v_axis) = face.tile_axes();
         let u_scale = max[u_axis] - min[u_axis];
@@ -1586,6 +1661,15 @@ pub(crate) fn selection_shape_for_state(
     } else if state.legacy_id().raw() == 50 {
         let (min, max) = torch_selection_bounds(state.metadata());
         return Ok(SelectionShape::LocalAabb { min, max });
+    } else if state.legacy_id().raw() == 78 {
+        if state.metadata() > 7 {
+            return Err(ChunkMeshError::UnsupportedBlockState(state));
+        }
+        let height = f64::from(state.metadata() + 1) / 8.0;
+        return Ok(SelectionShape::LocalAabb {
+            min: [0.0; 3],
+            max: [1.0, height, 1.0],
+        });
     } else if matches!(state.legacy_id().raw(), 85 | 113) {
         let bounds = fence_bounds_for_state(chunks, position, state)?;
         return Ok(SelectionShape::LocalAabb {

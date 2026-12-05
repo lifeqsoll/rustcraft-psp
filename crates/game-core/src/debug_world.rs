@@ -327,6 +327,24 @@ impl ChunkBackedDebugScene {
                                     written += 1;
                                     continue;
                                 }
+                                if state.legacy_id().raw() == 78 {
+                                    if state.metadata() > 7 {
+                                        return Err(map_collision_shape_error(
+                                            ChunkMeshError::UnsupportedBlockState(state),
+                                        ));
+                                    }
+                                    // The original 1.5.2 snow selection/render bounds
+                                    // are one layer taller than its collision AABB.
+                                    // Metadata zero produces the original zero-height AABB;
+                                    // the movement broadphase treats that box as empty.
+                                    let height = f64::from(state.metadata()) / 8.0;
+                                    let slot = output
+                                        .get_mut(written)
+                                        .ok_or(CollisionQueryError::OutputCapacityExceeded)?;
+                                    *slot = world_local_box(block, [0.0; 3], [1.0, height, 1.0])?;
+                                    written += 1;
+                                    continue;
+                                }
                                 let shape = shape_for_state(chunks, block, state)
                                     .map_err(map_collision_shape_error)?;
                                 let (boxes, count) = shape.collision_boxes();
