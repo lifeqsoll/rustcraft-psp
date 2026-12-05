@@ -7,7 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunk_mesh::ChunkMesh;
-use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig};
+use rustcraft_core::chunks::{
+    ChunkLifecycle, ChunkStore, ChunkStoreConfig, LIGHT_NIBBLE_BYTES, LightChannel,
+    LightSectionUpdate,
+};
 use rustcraft_core::streaming::{ChunkWindow, StreamingStep, StreamingTransition};
 use rustcraft_core::world::{BlockPos, ChunkPos, RegionPos};
 use rustcraft_core::worldgen::LegacyWorldType;
@@ -17,12 +20,13 @@ use rustcraft_platform_api::{
 };
 use rustcraft_save_anvil::{
     CachedRegion, CompressionKind, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
-    LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
+    LegacyChunkNbtMetadata, LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
     LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldPaths, NamedTag, NbtLimits,
-    NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag, build_legacy_generated_chunk_nbt,
-    commit_region_write, compress, encode, export_chunk_block_arrays, import_region_chunk,
+    NbtString, RegionFile, RegionLimits, RegionWriteLimits, ResidentBlockLightRebuild, Tag,
+    build_legacy_chunk_nbt, build_legacy_generated_chunk_nbt, commit_region_write, compress,
+    encode, export_chunk_block_arrays, export_chunk_light_arrays, import_region_chunk,
     legacy_152_block_light_properties, prepare_chunk_write, read_region_snapshot_recovering,
-    region_cache_hit, replace_region_cache,
+    rebuild_legacy_height_map, region_cache_hit, replace_region_cache,
 };
 
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
@@ -948,6 +952,172 @@ fn generated_chunk_document_saves_and_reloads_through_world_directory_paths() {
     assert_eq!(
         paths.region_paths(RegionPos::new(0, 0)).unwrap().file(),
         "CREATIVE/region/r.0.0.mca"
+    );
+}
+
+#[test]
+fn pending_runtime_lighting_roundtrips_through_host_disk_anvil_file() {
+    const POSITION: ChunkPos = ChunkPos::new(0, 0);
+    const TORCH: BlockPos = BlockPos::new(8, 15, 8);
+    let temp = TempWorld::create();
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    let config = ChunkStoreConfig::new(1, 16, 16 * 8192, 0)
+        .with_light_budget(16, 16 * LIGHT_NIBBLE_BYTES * 2);
+
+    let mut source = ChunkStore::new(config).unwrap();
+    let handle = source.request_chunk(POSITION).unwrap();
+    source.begin_chunk_load(handle).unwrap();
+    source
+        .load_block(handle, BlockPos::new(1, 1, 1), BlockState::from_raw(1))
+        .unwrap();
+
+    let block_light = [0; LIGHT_NIBBLE_BYTES];
+    let mut sky_light = [0; LIGHT_NIBBLE_BYTES];
+    sky_light[17 / 2] = 9 << 4;
+    source
+        .replace_section_lights(handle, 0, &block_light, &sky_light)
+        .unwrap();
+    source
+        .advance_lifecycle(handle, ChunkLifecycle::Lighting)
+        .unwrap();
+    source.clear_dirty_light_sections(handle, u16::MAX).unwrap();
+    source
+        .advance_lifecycle(handle, ChunkLifecycle::MeshPending)
+        .unwrap();
+    source
+        .advance_lifecycle(handle, ChunkLifecycle::Ready)
+        .unwrap();
+
+    source.set_block(TORCH, BlockState::from_raw(50)).unwrap();
+    let pending_mask = source.dirty_light_sections(handle).unwrap();
+    assert_ne!(pending_mask, 0, "placing a torch must queue relighting");
+
+    let mut rebuild = ResidentBlockLightRebuild::new(&source, &[handle]).unwrap();
+    let mut step_count = 0;
+    while !rebuild.is_complete() {
+        let progress = rebuild.step(&source, 16_384).unwrap();
+        assert!(progress.processed_operations <= 16_384);
+        step_count += 1;
+        assert!(step_count < 10_000, "bounded light rebuild must finish");
+    }
+    let rebuilt = rebuild.finish().unwrap();
+    assert_eq!(rebuilt.len(), 1);
+    let updates: Vec<_> = rebuilt[0]
+        .sections
+        .iter()
+        .map(|section| {
+            LightSectionUpdate::new(handle, section.y, &section.block_light, &section.sky_light)
+        })
+        .collect();
+    source.replace_section_lights_many(&updates).unwrap();
+    source
+        .clear_dirty_light_sections(handle, pending_mask)
+        .unwrap();
+    assert_eq!(source.dirty_light_sections(handle).unwrap(), 0);
+    assert_eq!(
+        source.section_light(handle, 0, LightChannel::Sky, 17),
+        Ok(9),
+        "the packed low nibble of the original SkyLight value must survive"
+    );
+    assert_eq!(
+        source.section_light(handle, 1, LightChannel::Block, 8 * 16 + 8),
+        Ok(13),
+        "BlockLight must reach the adjacent light-only section"
+    );
+
+    let blocks = export_chunk_block_arrays(&source, handle).unwrap();
+    assert_eq!(
+        blocks
+            .sections
+            .iter()
+            .map(|section| section.y)
+            .collect::<Vec<_>>(),
+        [0],
+        "section 1 must have lighting data but no block storage"
+    );
+    let lighting = export_chunk_light_arrays(&source, handle, &blocks).unwrap();
+    assert_eq!(
+        lighting.iter().map(|section| section.y).collect::<Vec<_>>(),
+        [0, 1],
+        "the block-free section carrying light must be written to NBT"
+    );
+    let saved_block_light = lighting[1].block_light.clone();
+    let saved_sky_light = lighting[0].sky_light.clone();
+    let height_map = rebuild_legacy_height_map(&blocks, &[0; 4096]).unwrap();
+    let document = build_legacy_chunk_nbt(
+        blocks,
+        lighting,
+        LegacyChunkNbtMetadata {
+            last_update: 0,
+            terrain_populated: false,
+            height_map: height_map.to_vec(),
+            biomes: vec![1; 256],
+            entities: Vec::new(),
+            tile_entities: Vec::new(),
+            pending_ticks: None,
+        },
+        NbtLimits::DEFAULT,
+    )
+    .unwrap();
+
+    paths.create_layout(&mut HostStorage::new(&temp.0)).unwrap();
+    {
+        let mut storage = HostStorage::new(&temp.0);
+        paths
+            .save_chunk_document(
+                &mut storage,
+                POSITION,
+                &document,
+                1,
+                RegionWriteLimits::DEFAULT,
+            )
+            .unwrap();
+        let file = paths.region_paths(POSITION.region_and_local().0).unwrap();
+        assert!(temp.0.join(file.file()).is_file());
+    }
+
+    let mut reopened_storage = HostStorage::new(&temp.0);
+    let reopened_region = paths
+        .load_region(
+            &mut reopened_storage,
+            RegionPos::new(0, 0),
+            RegionLimits::DEFAULT,
+        )
+        .unwrap()
+        .unwrap();
+    let mut reopened = ChunkStore::new(config).unwrap();
+    let imported = import_region_chunk(&reopened_region, POSITION, &mut reopened).unwrap();
+    assert_eq!(
+        imported.section_count, 2,
+        "the imported NBT record must retain its light-only section"
+    );
+    assert_eq!(
+        reopened.section_storage_kind(imported.handle, 1).unwrap(),
+        None
+    );
+    let mut actual_block_light = [0; LIGHT_NIBBLE_BYTES];
+    let mut actual_sky_light = [0; LIGHT_NIBBLE_BYTES];
+    reopened
+        .copy_section_lights(
+            imported.handle,
+            0,
+            &mut actual_block_light,
+            &mut actual_sky_light,
+        )
+        .unwrap();
+    assert_eq!(actual_sky_light.as_slice(), saved_sky_light.as_slice());
+    reopened
+        .copy_section_lights(
+            imported.handle,
+            1,
+            &mut actual_block_light,
+            &mut actual_sky_light,
+        )
+        .unwrap();
+    assert_eq!(actual_block_light.as_slice(), saved_block_light.as_slice());
+    assert_eq!(
+        reopened.section_light(imported.handle, 1, LightChannel::Block, 8 * 16 + 8),
+        Ok(13)
     );
 }
 
