@@ -879,6 +879,27 @@ fn bookshelf_blocks_mesh_as_full_cubes_with_legacy_face_materials() {
 }
 
 #[test]
+fn mossy_cobblestone_blocks_mesh_as_full_cubes_with_legacy_material() {
+    use rustcraft_core::texture_atlas::TextureTile;
+
+    for metadata in 0_u16..=15 {
+        let state = BlockState::from_raw(48 | (metadata << 12));
+        let mut chunks = store(1, 1, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks.set_block(BlockPos::new(1, 1, 1), state).unwrap();
+        make_ready(&mut chunks, handle);
+
+        let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+        assert_eq!(mesh.vertices().len(), 36, "state {:#06x}", state.raw());
+        assert!(
+            mesh.vertices()
+                .iter()
+                .all(|vertex| vertex.texture == TextureTile::MossyCobblestone)
+        );
+    }
+}
+
+#[test]
 fn chunk_mesh_culls_faces_across_section_boundaries() {
     let mut chunks = store(1, 2, 16_384);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();

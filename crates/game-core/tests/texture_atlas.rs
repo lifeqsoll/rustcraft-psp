@@ -162,6 +162,7 @@ fn saved_world_block_faces_get_original_152_material_tiles() {
         (15, TextureTile::IronOre),
         (16, TextureTile::CoalOre),
         (21, TextureTile::LapisOre),
+        (48, TextureTile::MossyCobblestone),
         (56, TextureTile::DiamondOre),
         (73, TextureTile::RedstoneOre),
         (82, TextureTile::Clay),
@@ -177,6 +178,8 @@ fn saved_world_block_faces_get_original_152_material_tiles() {
             "legacy ID {id}"
         );
     }
+    assert_eq!(TextureTile::Cobblestone.name(), "cobblestone");
+    assert_eq!(TextureTile::MossyCobblestone.name(), "mossy_cobblestone");
 }
 
 #[test]
