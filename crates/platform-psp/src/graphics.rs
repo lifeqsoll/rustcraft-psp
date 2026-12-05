@@ -19,6 +19,8 @@ use rustcraft_platform_api::{
     MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass, RenderVertex,
     Renderer, TextureData, TextureFormat, TextureHandle,
 };
+#[cfg(feature = "framebuffer-snapshot")]
+use rustcraft_platform_api::{OpenOptions, Storage, encode_rgb565_scanline, write_all};
 
 const SCREEN_WIDTH: u16 = 480;
 const SCREEN_HEIGHT: u16 = 272;
@@ -120,6 +122,8 @@ pub struct PspRenderer<
     frame_pass_draw_counts: [u32; 3],
     #[cfg(feature = "render-stats")]
     last_command_list_bytes: i32,
+    #[cfg(feature = "framebuffer-snapshot")]
+    framebuffer_snapshot_requested: bool,
 }
 
 impl<
@@ -188,6 +192,8 @@ impl<
             frame_pass_draw_counts: [0; 3],
             #[cfg(feature = "render-stats")]
             last_command_list_bytes: 0,
+            #[cfg(feature = "framebuffer-snapshot")]
+            framebuffer_snapshot_requested: false,
         };
         renderer.initialize_gu();
         Ok(renderer)
@@ -244,6 +250,63 @@ impl<
 
     pub const fn framebuffer_layout(&self) -> FramebufferLayout {
         self.framebuffer
+    }
+
+    /// Saves the next submitted world frame to the Memory Stick for display-path diagnosis.
+    #[cfg(feature = "framebuffer-snapshot")]
+    pub fn request_framebuffer_snapshot(&mut self) {
+        self.framebuffer_snapshot_requested = true;
+    }
+
+    #[cfg(feature = "framebuffer-snapshot")]
+    fn save_framebuffer_snapshot(&self, color_offset: u32) -> PlatformResult<()> {
+        use crate::framebuffer_snapshot::{SNAPSHOT_HEADER, SNAPSHOT_PATH};
+
+        let mut storage = crate::PspStorage;
+        let file = storage.open(
+            SNAPSHOT_PATH,
+            OpenOptions {
+                read: false,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )?;
+        let write_result = (|| {
+            write_all(&mut storage, file, &SNAPSHOT_HEADER)?;
+            let mut row_bytes = [0_u8; SCREEN_WIDTH as usize * 2];
+            // SAFETY: The completed GU frame is in the checked eDRAM color
+            // surface. The offset is an aligned layout offset and each row is
+            // bounded by the visible width and allocated frame height.
+            unsafe {
+                let pixels = sys::sceGeEdramGetAddr()
+                    .cast::<u16>()
+                    .add((color_offset / 2) as usize);
+                for y in 0..usize::from(SCREEN_HEIGHT) {
+                    let row = core::slice::from_raw_parts(
+                        pixels.add(y * usize::from(FRAME_STRIDE)),
+                        usize::from(SCREEN_WIDTH),
+                    );
+                    encode_rgb565_scanline(row, &mut row_bytes).map_err(|_| {
+                        error(Operation::Render, ErrorKind::InvalidValue, 0)
+                    })?;
+                    write_all(&mut storage, file, &row_bytes)?;
+                }
+            }
+            storage.flush(file)
+        })();
+        let close_result = storage.close(file);
+        write_result?;
+        close_result?;
+        psp::dprintln!(
+            "RUSTCRAFT_FRAMEBUFFER_SNAPSHOT path={} width={} height={} stride={} format=psm5650",
+            SNAPSHOT_PATH,
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+            FRAME_STRIDE
+        );
+        Ok(())
     }
 
     fn initialize_gu(&mut self) {
@@ -600,6 +663,8 @@ impl<
             .frame_started
             .take()
             .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
+        #[cfg(feature = "framebuffer-snapshot")]
+        let completed_color_offset = self.draw_offset;
         // SAFETY: sceGuFinish closes the direct list. The SDK uses its
         // uncached list alias; Wait ensures GE completion before next reuse.
         // The pinned sceGuSwapBuffers hardcodes Immediate mode, which PPSSPP
@@ -643,6 +708,11 @@ impl<
             .checked_sub(started)
             .ok_or_else(|| error(Operation::Render, ErrorKind::ClockRegression, 0))?;
         self.metrics.record_frame(elapsed)?;
+        #[cfg(feature = "framebuffer-snapshot")]
+        if self.framebuffer_snapshot_requested {
+            self.save_framebuffer_snapshot(completed_color_offset)?;
+            self.framebuffer_snapshot_requested = false;
+        }
         Ok(self.metrics)
     }
 }

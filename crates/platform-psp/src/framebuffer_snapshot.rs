@@ -1,0 +1,9 @@
+pub(crate) const SNAPSHOT_HEADER: [u8; 16] = [
+    b'R', b'C', b'P', b'S', b'F', b'B', b'0', b'1', // Format marker.
+    0xe0, 0x01, // 480 visible pixels.
+    0x10, 0x01, // 272 visible rows.
+    0x00, 0x02, // Source framebuffer stride: 512 pixels.
+    0x01, 0x00, // Pixel format marker: PSM5650 / RGB565.
+];
+
+pub(crate) const SNAPSHOT_PATH: &str = "PSP/SAVEDATA/RUSTCFT1/FRAMEBUFFER.RAW";

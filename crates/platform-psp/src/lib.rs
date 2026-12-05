@@ -22,6 +22,7 @@ use rustcraft_platform_api::{
 };
 
 mod graphics;
+mod framebuffer_snapshot;
 pub use graphics::{PspAudio, PspRenderer};
 
 type PspMonotonicClock = MonotonicClock<PspClock>;

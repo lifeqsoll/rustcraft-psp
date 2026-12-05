@@ -56,6 +56,26 @@ pub enum ErrorKind {
     Unsupported,
 }
 
+/// A row cannot be encoded into the supplied tightly packed RGB565 buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rgb565EncodeError {
+    OutputLengthMismatch,
+}
+
+/// Encodes one framebuffer scanline as tightly packed little-endian RGB565.
+///
+/// The source slice contains visible pixels only; framebuffer stride padding
+/// is deliberately handled by the caller and is not copied to the output.
+pub fn encode_rgb565_scanline(pixels: &[u16], output: &mut [u8]) -> Result<(), Rgb565EncodeError> {
+    if pixels.len().checked_mul(2) != Some(output.len()) {
+        return Err(Rgb565EncodeError::OutputLengthMismatch);
+    }
+    for (pixel, bytes) in pixels.iter().zip(output.chunks_exact_mut(2)) {
+        bytes.copy_from_slice(&pixel.to_le_bytes());
+    }
+    Ok(())
+}
+
 /// Platform failure with a stable operation/category and an optional raw code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlatformError {

@@ -3803,6 +3803,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     let mut render_stats_logged = false;
 
     log.startup_stage(storage, "interactive_ready");
+    #[cfg(feature = "framebuffer-snapshot")]
+    renderer.request_framebuffer_snapshot();
     psp::dprintln!(
         "RUSTCRAFT_INTERACTIVE_READY chunks={} sections={} vertices={} log={}",
         world.chunks.resident_chunk_count(),

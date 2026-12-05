@@ -23,5 +23,6 @@ inventory-preview = ["generated-world"]
 glass-preview = ["generated-world", "rustcraft-platform-psp/render-stats"]
 glass-preview-empty = ["generated-world", "rustcraft-platform-psp/render-stats"]
 glass-preview-opaque = ["generated-world", "rustcraft-platform-psp/render-stats"]
+framebuffer-snapshot = ["generated-world", "rustcraft-platform-psp/framebuffer-snapshot"]
 
 [workspace]
