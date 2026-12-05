@@ -259,8 +259,32 @@ impl<
     }
 
     #[cfg(feature = "framebuffer-snapshot")]
-    fn save_framebuffer_snapshot(&self, color_offset: u32) -> PlatformResult<()> {
+    fn save_framebuffer_snapshot(&self) -> PlatformResult<()> {
         use crate::framebuffer_snapshot::{SNAPSHOT_HEADER, SNAPSHOT_PATH};
+
+        let mut display_buffer = ptr::null_mut::<c_void>();
+        let mut buffer_width = 0_usize;
+        let mut pixel_format = DisplayPixelFormat::Psm5650;
+        // submit_frame queues the completed surface for the next VBlank; wait
+        // for that latch before asking the display API which buffer is active.
+        unsafe { sys::sceDisplayWaitVblankStart() };
+        // SAFETY: The output pointers are valid locals; Immediate reads the
+        // display surface latched after the just-completed submit.
+        let result = unsafe {
+            sys::sceDisplayGetFrameBuf(
+                &mut display_buffer,
+                &mut buffer_width,
+                &mut pixel_format,
+                DisplaySetBufSync::Immediate,
+            )
+        };
+        if result < 0
+            || display_buffer.is_null()
+            || buffer_width != usize::from(FRAME_STRIDE)
+            || !matches!(pixel_format, DisplayPixelFormat::Psm5650)
+        {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, result));
+        }
 
         let mut storage = crate::PspStorage;
         let file = storage.open(
@@ -277,15 +301,18 @@ impl<
             write_all(&mut storage, file, &SNAPSHOT_HEADER)?;
             let mut row_bytes = [0_u8; SCREEN_WIDTH as usize * 2];
             // SAFETY: The completed GU frame is in the checked eDRAM color
-            // surface. The offset is an aligned layout offset and each row is
-            // bounded by the visible width and allocated frame height.
+            // surface. sceGeEdramGetAddr returns the cached 0x04000000 alias;
+            // use the PSP's cache-through alias for CPU readback so stale
+            // cache lines cannot hide the GE's writes. The display pointer
+            // comes from sceDisplayGetFrameBuf and its row stride was checked.
             unsafe {
-                let pixels = sys::sceGeEdramGetAddr()
-                    .cast::<u16>()
-                    .add((color_offset / 2) as usize);
+                let cache_through = (display_buffer as u32 | 0x4000_0000) as *const u16;
                 for y in 0..usize::from(SCREEN_HEIGHT) {
+                    // The PSP display framebuffer's first memory row is the
+                    // bottom row; emit top-to-bottom like the SDK screenshot API.
+                    let source_y = usize::from(SCREEN_HEIGHT) - y - 1;
                     let row = core::slice::from_raw_parts(
-                        pixels.add(y * usize::from(FRAME_STRIDE)),
+                        cache_through.add(source_y * buffer_width),
                         usize::from(SCREEN_WIDTH),
                     );
                     encode_rgb565_scanline(row, &mut row_bytes).map_err(|_| {
@@ -663,8 +690,6 @@ impl<
             .frame_started
             .take()
             .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
-        #[cfg(feature = "framebuffer-snapshot")]
-        let completed_color_offset = self.draw_offset;
         // SAFETY: sceGuFinish closes the direct list. The SDK uses its
         // uncached list alias; Wait ensures GE completion before next reuse.
         // The pinned sceGuSwapBuffers hardcodes Immediate mode, which PPSSPP
@@ -710,7 +735,7 @@ impl<
         self.metrics.record_frame(elapsed)?;
         #[cfg(feature = "framebuffer-snapshot")]
         if self.framebuffer_snapshot_requested {
-            self.save_framebuffer_snapshot(completed_color_offset)?;
+            self.save_framebuffer_snapshot()?;
             self.framebuffer_snapshot_requested = false;
         }
         Ok(self.metrics)

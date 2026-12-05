@@ -3805,6 +3805,15 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     log.startup_stage(storage, "interactive_ready");
     #[cfg(feature = "framebuffer-snapshot")]
     renderer.request_framebuffer_snapshot();
+    #[cfg(feature = "framebuffer-snapshot")]
+    {
+        log.line(storage, "framebuffer_snapshot,stage=requested");
+        log.flush(storage);
+    }
+    #[cfg(feature = "framebuffer-snapshot")]
+    let mut snapshot_trace_loop_entered = false;
+    #[cfg(feature = "framebuffer-snapshot")]
+    let mut snapshot_trace_submit_logged = false;
     psp::dprintln!(
         "RUSTCRAFT_INTERACTIVE_READY chunks={} sections={} vertices={} log={}",
         world.chunks.resident_chunk_count(),
@@ -3815,6 +3824,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
 
     while !exit_requested {
         let events = lifecycle.poll_events()?;
+        #[cfg(feature = "framebuffer-snapshot")]
+        if !snapshot_trace_loop_entered {
+            log.line(storage, "framebuffer_snapshot,stage=loop_entered");
+            log.flush(storage);
+            snapshot_trace_loop_entered = true;
+        }
         if events.contains(LifecycleEvents::SUSPENDED) {
             log.line(storage, "lifecycle,suspended=true");
             log.flush(storage);
@@ -4846,7 +4861,26 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             );
             log.flush(storage);
         }
+        #[cfg(feature = "framebuffer-snapshot")]
+        let trace_first_submit = !snapshot_trace_submit_logged;
+        #[cfg(feature = "framebuffer-snapshot")]
+        if trace_first_submit {
+            log.line(storage, "framebuffer_snapshot,stage=before_first_submit");
+            log.flush(storage);
+            snapshot_trace_submit_logged = true;
+        }
         let submit_result = renderer.submit_frame();
+        #[cfg(feature = "framebuffer-snapshot")]
+        if trace_first_submit {
+            log.line(
+                storage,
+                format_args!(
+                    "framebuffer_snapshot,stage=after_first_submit,result={}",
+                    if submit_result.is_ok() { "ok" } else { "error" }
+                ),
+            );
+            log.flush(storage);
+        }
         #[cfg(any(
             feature = "glass-preview",
             feature = "glass-preview-empty",
