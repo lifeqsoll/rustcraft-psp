@@ -104,14 +104,14 @@ fn torch_is_selectable_from_the_decoration_catalog() {
 
 #[test]
 fn already_supported_cube_blocks_are_selectable_from_building_catalog() {
-    let expected = [19, 22, 48, 58].map(BlockState::from_raw);
+    let expected = [19, 22, 48, 58, 46, 47].map(BlockState::from_raw);
     let mut inventory = CreativeInventory::default();
     inventory.move_cursor(0, -1);
     inventory.move_cursor(1, 0);
     inventory.move_cursor(0, 1);
 
     assert_eq!(inventory.tab(), CreativeInventoryTab::Building);
-    let mut found = [false; 4];
+    let mut found = [false; 6];
     let rows = inventory
         .catalog_item_count()
         .div_ceil(CREATIVE_GRID_COLUMNS);
@@ -135,7 +135,7 @@ fn already_supported_cube_blocks_are_selectable_from_building_catalog() {
         }
     }
 
-    assert_eq!(found, [true; 4]);
+    assert_eq!(found, [true; 6]);
 }
 
 #[test]
