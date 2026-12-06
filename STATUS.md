@@ -2,7 +2,7 @@
 
 ## 2026-12-06 lightmap oracle slice
 
-The Rust core now reproduces the original 1.5.2 `GameRenderer.updateLightMap` 16×16 ABGR table for seven controlled conditions: day, night, gamma 0.5, Nether tint, lightning, torch flicker, and sunrise blending. A headless harness runs the verified client JAR and captures all 256 pixels per condition; a host differential test compares every output pixel. This closes only the bounded lookup-calculation slice. ChunkStore light samples are not yet applied to runtime chunk vertices, world-time/weather/effect inputs are not wired, and no PSP visual result is claimed. D02 remains **IN_PROGRESS**.
+The Rust core reproduces the original 1.5.2 `GameRenderer.updateLightMap` 16×16 table for seven controlled conditions: day, night, gamma 0.5, Nether tint, lightning, torch flicker, and sunrise blending. A headless harness runs the verified client JAR and captures all 256 pixels per condition; a host differential test compares every output pixel. The generated-world path now uses a fixed full-day Overworld table, samples resident SkyLight/BlockLight when meshing, and applies block-sampled, byte-quantized vertex tint. New chunks rebuild direct SkyLight; a loaded 3×3 pass propagates it around spawn and after generated streaming. Completed runtime light changes queue nonempty sections for remeshing. Focused host tests cover both-channel sampling, face shade composition, light revision staleness, and the original table fixtures. This is an incomplete renderer slice: Java's interpolated per-vertex lighting, dynamic time/weather/effects, SkyLight recalculation after block opacity edits, transient memory/time measurements on PSP, and PSP visuals remain open. D02 remains **IN_PROGRESS**.
 
 ## 2026-12-06 fluid mesh partial
 

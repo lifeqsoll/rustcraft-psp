@@ -7,6 +7,7 @@ use rustcraft_core::chunk_mesh::{
 };
 use rustcraft_core::chunks::{
     ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
+    LIGHT_NIBBLE_BYTES, LightChannel,
 };
 use rustcraft_core::debug_world::ChunkBackedDebugScene;
 use rustcraft_core::math::{Aabb, DVec3};
@@ -3021,5 +3022,69 @@ fn fence_connects_to_a_gate_across_the_chunk_boundary() {
             .map(|vertex| vertex.position[0])
             .fold(f32::NEG_INFINITY, f32::max),
         16.0
+    );
+}
+
+#[test]
+fn lightmapped_chunk_mesh_samples_both_chunk_light_channels_and_keeps_face_shading() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+    )
+    .unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let block = BlockPos::new(1, 1, 1);
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+
+    let packed_index = block.local().section_index();
+    let mut block_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+    block_light[packed_index / 2] |= 4 << ((packed_index % 2) * 4);
+    sky_light[packed_index / 2] |= 12 << ((packed_index % 2) * 4);
+    chunks
+        .replace_section_lights(handle, 0, &block_light, &sky_light)
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mut lightmap = [0xff00_0000; 256];
+    lightmap[12 * 16 + 4] = 0xff80_6040;
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+    let face_colors = mesh
+        .vertices()
+        .chunks_exact(6)
+        .map(|face| face[0].color)
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        face_colors,
+        [
+            0xff4d_3a26,
+            0xff4d_3a26,
+            0xff40_3020,
+            0xff80_6040,
+            0xff66_4d33,
+            0xff66_4d33,
+        ]
+    );
+    assert_eq!(
+        chunks.light_at(block, LightChannel::Sky),
+        Ok(12),
+        "test fixture uses the intended sky coordinate"
+    );
+    assert_eq!(
+        chunks.light_at(block, LightChannel::Block),
+        Ok(4),
+        "test fixture uses the intended block coordinate"
+    );
+    assert!(!mesh.is_stale(&chunks));
+
+    sky_light[packed_index / 2] = (sky_light[packed_index / 2]
+        & !(0x0f << ((packed_index % 2) * 4)))
+        | (13 << ((packed_index % 2) * 4));
+    chunks
+        .replace_section_lights(handle, 0, &block_light, &sky_light)
+        .unwrap();
+    assert!(
+        mesh.is_stale(&chunks),
+        "light changes invalidate tinted mesh data"
     );
 }

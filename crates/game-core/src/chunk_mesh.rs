@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::blocks::BlockState;
 use crate::chunks::{
     BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkMeshBoundaryToken, ChunkStore,
+    LightChannel,
 };
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
 use crate::streaming::ChunkWindow;
@@ -76,6 +77,13 @@ impl ChunkMeshYRange {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChunkMeshBuildScope<'a> {
+    visible_window: Option<(ChunkWindow, ChunkPos)>,
+    local_y_range: ChunkMeshYRange,
+    lightmap: Option<&'a [u32; 256]>,
+}
+
 impl From<ChunkError> for ChunkMeshError {
     fn from(error: ChunkError) -> Self {
         Self::Chunk(error)
@@ -95,6 +103,7 @@ pub struct ChunkMesh {
     translucent_vertices: Vec<MeshVertex>,
     source_revision: u64,
     source_light_revision: u64,
+    lightmap_fingerprint: u64,
     neighbor_tokens: [(ChunkPos, Option<ChunkMeshBoundaryToken>); 8],
     visible_neighbors: [bool; 8],
 }
@@ -106,7 +115,38 @@ impl ChunkMesh {
         section_y: u8,
         vertex_budget: usize,
     ) -> Result<Self, ChunkMeshError> {
-        Self::build_inner(chunks, handle, section_y, vertex_budget, None, 0, 16)
+        Self::build_inner(
+            chunks,
+            handle,
+            section_y,
+            vertex_budget,
+            ChunkMeshBuildScope {
+                visible_window: None,
+                local_y_range: ChunkMeshYRange::new(0, 16),
+                lightmap: None,
+            },
+        )
+    }
+
+    /// Builds a full section mesh using packed ChunkStore light coordinates.
+    pub fn build_with_lightmap(
+        chunks: &ChunkStore,
+        handle: ChunkHandle,
+        section_y: u8,
+        vertex_budget: usize,
+        lightmap: &[u32; 256],
+    ) -> Result<Self, ChunkMeshError> {
+        Self::build_inner(
+            chunks,
+            handle,
+            section_y,
+            vertex_budget,
+            ChunkMeshBuildScope {
+                visible_window: None,
+                local_y_range: ChunkMeshYRange::new(0, 16),
+                lightmap: Some(lightmap),
+            },
+        )
     }
 
     /// Builds a section mesh as it will be drawn in `window` after transition.
@@ -125,9 +165,34 @@ impl ChunkMesh {
             handle,
             section_y,
             vertex_budget,
-            Some((window, center)),
-            0,
-            16,
+            ChunkMeshBuildScope {
+                visible_window: Some((window, center)),
+                local_y_range: ChunkMeshYRange::new(0, 16),
+                lightmap: None,
+            },
+        )
+    }
+
+    /// Builds a section mesh in a visible window using packed ChunkStore light.
+    pub fn build_in_window_with_lightmap(
+        chunks: &ChunkStore,
+        handle: ChunkHandle,
+        section_y: u8,
+        vertex_budget: usize,
+        window: ChunkWindow,
+        center: ChunkPos,
+        lightmap: &[u32; 256],
+    ) -> Result<Self, ChunkMeshError> {
+        Self::build_inner(
+            chunks,
+            handle,
+            section_y,
+            vertex_budget,
+            ChunkMeshBuildScope {
+                visible_window: Some((window, center)),
+                local_y_range: ChunkMeshYRange::new(0, 16),
+                lightmap: Some(lightmap),
+            },
         )
     }
 
@@ -148,9 +213,34 @@ impl ChunkMesh {
             handle,
             section_y,
             vertex_budget,
-            Some((window, center)),
-            local_y_range.start,
-            local_y_range.end,
+            ChunkMeshBuildScope {
+                visible_window: Some((window, center)),
+                local_y_range,
+                lightmap: None,
+            },
+        )
+    }
+
+    /// Builds a bounded Y slice using packed ChunkStore light coordinates.
+    pub fn build_in_window_y_range_with_lightmap(
+        chunks: &ChunkStore,
+        handle: ChunkHandle,
+        section_y: u8,
+        vertex_budget: usize,
+        local_y_range: ChunkMeshYRange,
+        visible_window: (ChunkWindow, ChunkPos),
+        lightmap: &[u32; 256],
+    ) -> Result<Self, ChunkMeshError> {
+        Self::build_inner(
+            chunks,
+            handle,
+            section_y,
+            vertex_budget,
+            ChunkMeshBuildScope {
+                visible_window: Some(visible_window),
+                local_y_range,
+                lightmap: Some(lightmap),
+            },
         )
     }
 
@@ -167,6 +257,7 @@ impl ChunkMesh {
             || self.origin != part.origin
             || self.source_revision != part.source_revision
             || self.source_light_revision != part.source_light_revision
+            || self.lightmap_fingerprint != part.lightmap_fingerprint
             || self.neighbor_tokens != part.neighbor_tokens
             || self.visible_neighbors != part.visible_neighbors
         {
@@ -234,10 +325,15 @@ impl ChunkMesh {
         handle: ChunkHandle,
         section_y: u8,
         vertex_budget: usize,
-        visible_window: Option<(ChunkWindow, ChunkPos)>,
-        local_y_start: u8,
-        local_y_end: u8,
+        scope: ChunkMeshBuildScope<'_>,
     ) -> Result<Self, ChunkMeshError> {
+        let ChunkMeshBuildScope {
+            visible_window,
+            local_y_range,
+            lightmap,
+        } = scope;
+        let local_y_start = local_y_range.start;
+        let local_y_end = local_y_range.end;
         if usize::from(section_y) >= 16 {
             return Err(ChunkMeshError::Chunk(ChunkError::InvalidSectionY));
         }
@@ -263,6 +359,7 @@ impl ChunkMesh {
             chunks,
             visible_window,
         };
+        let lightmap_fingerprint = fingerprint_lightmap(lightmap);
         let neighbor_offsets = [
             (-1, 0),
             (1, 0),
@@ -329,6 +426,10 @@ impl ChunkMesh {
                         BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
                     };
                     let legacy_id = state.legacy_id().raw();
+                    if legacy_id == 0 {
+                        continue;
+                    }
+                    let light_color = sample_block_lightmap(chunks, block, lightmap)?;
                     if matches!(legacy_id, 85 | 113) {
                         let pass_budget = vertex_budget.saturating_sub(
                             vertices.len() + cutout_vertices.len() + translucent_vertices.len(),
@@ -340,6 +441,7 @@ impl ChunkMesh {
                             block,
                             origin,
                             state,
+                            light_color,
                         )?;
                         continue;
                     }
@@ -354,6 +456,7 @@ impl ChunkMesh {
                             block,
                             origin,
                             state,
+                            light_color,
                         )?;
                         continue;
                     }
@@ -367,6 +470,7 @@ impl ChunkMesh {
                             block,
                             origin,
                             state,
+                            light_color,
                         )?;
                         continue;
                     }
@@ -379,6 +483,7 @@ impl ChunkMesh {
                             block,
                             origin,
                             state.metadata(),
+                            light_color,
                         )?;
                         continue;
                     }
@@ -391,7 +496,7 @@ impl ChunkMesh {
                             block,
                             origin,
                             texture,
-                            color,
+                            multiply_vertex_color(color, light_color),
                             state.legacy_id().raw() == 31,
                         )?;
                         continue;
@@ -404,9 +509,12 @@ impl ChunkMesh {
                             pass_budget,
                             &mesh_world,
                             block,
-                            origin,
-                            state,
-                            kind,
+                            FluidMeshContext {
+                                origin,
+                                state,
+                                kind,
+                                light_color,
+                            },
                         )?;
                         continue;
                     }
@@ -487,6 +595,7 @@ impl ChunkMesh {
                                 block,
                                 state,
                                 origin,
+                                light_color,
                             };
                             if is_translucent_glass || is_translucent_ice {
                                 let pass_budget = vertex_budget
@@ -529,6 +638,7 @@ impl ChunkMesh {
             translucent_vertices,
             source_revision: chunks.section_revision(handle, section_y)?,
             source_light_revision: chunks.light_revision(handle)?,
+            lightmap_fingerprint,
             neighbor_tokens,
             visible_neighbors,
         })
@@ -601,6 +711,14 @@ enum FluidKind {
     Lava,
 }
 
+#[derive(Clone, Copy)]
+struct FluidMeshContext {
+    origin: BlockPos,
+    state: BlockState,
+    kind: FluidKind,
+    light_color: u32,
+}
+
 const FLUID_FACE_EPSILON: f32 = 0.001;
 
 impl FluidKind {
@@ -639,10 +757,14 @@ fn append_fluid_mesh(
     vertex_budget: usize,
     world: &MeshWorld<'_>,
     block: BlockPos,
-    origin: BlockPos,
-    state: BlockState,
-    kind: FluidKind,
+    context: FluidMeshContext,
 ) -> Result<(), ChunkMeshError> {
+    let FluidMeshContext {
+        origin,
+        state,
+        kind,
+        light_color,
+    } = context;
     let mut visible = [false; 6];
     for face in BlockFace::ALL {
         let (dx, dy, dz) = face.offset();
@@ -705,7 +827,7 @@ fn append_fluid_mesh(
             corners.map(|point| [base[0] + point[0], base[1] + point[1], base[2] + point[2]]),
             uv,
             texture,
-            color,
+            multiply_vertex_color(color, light_color),
         )?;
     }
 
@@ -721,7 +843,7 @@ fn append_fluid_mesh(
             ],
             [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
             kind.still_texture(),
-            shade_color(color, 0.5),
+            multiply_vertex_color(shade_color(color, 0.5), light_color),
         )?;
     }
 
@@ -799,7 +921,7 @@ fn append_fluid_mesh(
             corners.map(|point| [base[0] + point[0], base[1] + point[1], base[2] + point[2]]),
             uv,
             kind.flowing_texture(),
-            shade_color(color, shade),
+            multiply_vertex_color(shade_color(color, shade), light_color),
         )?;
     }
 
@@ -997,6 +1119,37 @@ fn shade_color(color: u32, shade: f32) -> u32 {
     let green = (((color >> 8) & 0xff) as f32 * shade + 0.5) as u32;
     let blue = ((color & 0xff) as f32 * shade + 0.5) as u32;
     alpha | (red << 16) | (green << 8) | blue
+}
+
+fn multiply_vertex_color(material: u32, light: u32) -> u32 {
+    let channel = |shift| {
+        let material = (material >> shift) & 0xff_u32;
+        let light = (light >> shift) & 0xff_u32;
+        (material * light + 127_u32) / 255_u32
+    };
+    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+fn sample_block_lightmap(
+    chunks: &ChunkStore,
+    block: BlockPos,
+    lightmap: Option<&[u32; 256]>,
+) -> Result<u32, ChunkMeshError> {
+    let Some(lightmap) = lightmap else {
+        return Ok(0xffff_ffff);
+    };
+    let sky = usize::from(chunks.light_at(block, LightChannel::Sky)?);
+    let block = usize::from(chunks.light_at(block, LightChannel::Block)?);
+    Ok(lightmap[sky * 16 + block])
+}
+
+fn fingerprint_lightmap(lightmap: Option<&[u32; 256]>) -> u64 {
+    let Some(lightmap) = lightmap else {
+        return 0;
+    };
+    lightmap.iter().fold(0xcbf2_9ce4_8422_2325, |hash, pixel| {
+        (hash ^ u64::from(*pixel)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 fn append_fluid_quad(
@@ -1287,6 +1440,7 @@ fn append_torch(
     block: BlockPos,
     origin: BlockPos,
     metadata: u8,
+    light_color: u32,
 ) -> Result<(), ChunkMeshError> {
     const HALF_WIDTH: f64 = 0.0625;
     const SHAFT_HEIGHT: f64 = 0.625;
@@ -1454,7 +1608,7 @@ fn append_torch(
                 position: [position[0] as f32, position[1] as f32, position[2] as f32],
                 uv,
                 texture: TextureTile::Torch,
-                color: 0xffff_ffff,
+                color: light_color,
             });
         }
     }
@@ -1609,6 +1763,7 @@ fn append_fence(
     block: BlockPos,
     origin: BlockPos,
     state: BlockState,
+    light_color: u32,
 ) -> Result<(), ChunkMeshError> {
     let texture = match state.legacy_id().raw() {
         85 => TextureTile::Fence,
@@ -1618,7 +1773,15 @@ fn append_fence(
     let connections = fence_connections(world, block, state.legacy_id().raw())?;
     let (boxes, count) = fence_collision_boxes(connections);
     for bounds in boxes.into_iter().take(count) {
-        append_fence_box(vertices, vertex_budget, block, origin, bounds, texture)?;
+        append_fence_box(
+            vertices,
+            vertex_budget,
+            block,
+            origin,
+            bounds,
+            texture,
+            light_color,
+        )?;
     }
     Ok(())
 }
@@ -1630,15 +1793,19 @@ fn append_fence_box(
     origin: BlockPos,
     bounds: LocalBlockAabb,
     texture: TextureTile,
+    light_color: u32,
 ) -> Result<(), ChunkMeshError> {
     append_local_aabb_mesh(
         vertices,
         vertex_budget,
         block,
         origin,
-        bounds,
-        texture,
-        [false; 6],
+        LocalAabbMeshStyle {
+            bounds,
+            texture,
+            skip_faces: [false; 6],
+            light_color,
+        },
     )
 }
 
@@ -1649,6 +1816,7 @@ fn append_snow_layer(
     block: BlockPos,
     origin: BlockPos,
     state: BlockState,
+    light_color: u32,
 ) -> Result<(), ChunkMeshError> {
     let metadata = state.metadata();
     if metadata > 7 {
@@ -1677,12 +1845,15 @@ fn append_snow_layer(
         vertex_budget,
         block,
         origin,
-        LocalBlockAabb {
-            min: [0.0; 3],
-            max: [1.0, height, 1.0],
+        LocalAabbMeshStyle {
+            bounds: LocalBlockAabb {
+                min: [0.0; 3],
+                max: [1.0, height, 1.0],
+            },
+            texture: TextureTile::Snow,
+            skip_faces,
+            light_color,
         },
-        TextureTile::Snow,
-        skip_faces,
     )
 }
 
@@ -1824,15 +1995,27 @@ mod snow_solid_render_tests {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LocalAabbMeshStyle {
+    bounds: LocalBlockAabb,
+    texture: TextureTile,
+    skip_faces: [bool; 6],
+    light_color: u32,
+}
+
 fn append_local_aabb_mesh(
     vertices: &mut Vec<MeshVertex>,
     vertex_budget: usize,
     block: BlockPos,
     origin: BlockPos,
-    bounds: LocalBlockAabb,
-    texture: TextureTile,
-    skip_faces: [bool; 6],
+    style: LocalAabbMeshStyle,
 ) -> Result<(), ChunkMeshError> {
+    let LocalAabbMeshStyle {
+        bounds,
+        texture,
+        skip_faces,
+        light_color,
+    } = style;
     let needed_vertices = skip_faces
         .iter()
         .filter(|skip| !**skip)
@@ -1923,7 +2106,7 @@ fn append_local_aabb_mesh(
                 position: [base[0] + point[0], base[1] + point[1], base[2] + point[2]],
                 uv,
                 texture,
-                color: 0xffff_ffff,
+                color: light_color,
             });
         }
     }
@@ -2056,6 +2239,7 @@ fn append_pane(
     block: BlockPos,
     origin: BlockPos,
     state: BlockState,
+    light_color: u32,
 ) -> Result<(), ChunkMeshError> {
     let pane_id = state.legacy_id().raw();
     let west = pane_connects_to(world, block, pane_id, (-1, 0, 0))?;
@@ -2090,6 +2274,7 @@ fn append_pane(
                 block,
                 state,
                 origin,
+                light_color,
             },
             &occupied,
             BlockFace::Down,
@@ -2104,6 +2289,7 @@ fn append_pane(
                 block,
                 state,
                 origin,
+                light_color,
             },
             &occupied,
             BlockFace::Up,
@@ -2115,6 +2301,7 @@ fn append_pane(
         block,
         state,
         origin,
+        light_color,
     };
     for x in 0..=16 {
         if (x == 0 && west) || (x == 16 && east) {
@@ -2354,7 +2541,7 @@ fn append_pane_face_rect(
             ],
             uv: uvs[corner_index],
             texture,
-            color: 0xffff_ffff,
+            color: context.light_color,
         });
     }
     Ok(())
@@ -2651,6 +2838,7 @@ struct BlockMeshContext {
     block: BlockPos,
     state: BlockState,
     origin: BlockPos,
+    light_color: u32,
 }
 
 impl BlockFace {
@@ -2873,7 +3061,7 @@ fn append_face_rect(
             ],
             uv,
             texture,
-            color: face_color,
+            color: multiply_vertex_color(face_color, context.light_color),
         });
     }
     Ok(())

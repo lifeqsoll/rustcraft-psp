@@ -1,9 +1,9 @@
 //! Minecraft Java Edition 1.5.2's two-coordinate block light lookup.
 //!
 //! The game keeps sky light and block light as separate 0..=15 coordinates,
-//! then combines them through an environment-dependent 16×16 ABGR table. This
-//! module reproduces the table calculation; it does not yet wire the result
-//! into the PSP chunk renderer.
+//! then combines them through an environment-dependent 16×16 ABGR table. The
+//! interactive renderer currently supplies a fixed daytime Overworld table;
+//! dynamic time, weather and effects are not connected yet.
 
 /// Dimension branch used by `GameRenderer.updateLightMap` in 1.5.2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,6 +16,26 @@ pub enum LightmapDimension {
     /// version-specific override.
     Other,
 }
+
+/// Base 1.5.2 dimension brightness values captured from `acn.a()`.
+pub const LIGHT_BRIGHTNESS_152: [f32; 16] = [
+    0.0,
+    0.017543858,
+    0.037037037,
+    0.058823526,
+    0.08333333,
+    0.11111113,
+    0.14285712,
+    0.1794872,
+    0.22222225,
+    0.2727273,
+    0.33333334,
+    0.40740743,
+    0.50000006,
+    0.61904764,
+    0.77777773,
+    1.0,
+];
 
 /// Inputs consumed while building one original 1.5.2 lightmap table.
 ///
@@ -33,6 +53,23 @@ pub struct LightmapInputs {
     pub sunrise_sunset: Option<f32>,
     pub gamma: f32,
     pub night_vision_strength: Option<f32>,
+}
+
+impl LightmapInputs {
+    /// Fixed full-day Overworld input used by the current generated-world path.
+    /// Dynamic world time, weather and effects are not wired to runtime yet.
+    pub const fn overworld_day() -> Self {
+        Self {
+            dimension_brightness: LIGHT_BRIGHTNESS_152,
+            sky_brightness: 1.0,
+            torch_flicker: 0.0,
+            lightning: false,
+            dimension: LightmapDimension::Overworld,
+            sunrise_sunset: None,
+            gamma: 0.0,
+            night_vision_strength: None,
+        }
+    }
 }
 
 /// Builds the exact 256-entry ABGR table used by the 1.5.2 renderer.

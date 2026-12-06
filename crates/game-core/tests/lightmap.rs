@@ -61,6 +61,10 @@ fn compare_fixture(
 
 #[test]
 fn all_256_pixels_match_original_152_for_controlled_environments() {
+    let day = LightmapInputs::overworld_day();
+    assert_eq!(day.dimension_brightness, fixture_brightness(DAY_GAMMA_0));
+    assert_eq!(build_legacy_lightmap(&day), fixture_pixels(DAY_GAMMA_0));
+
     compare_fixture(
         DAY_GAMMA_0,
         1.0,

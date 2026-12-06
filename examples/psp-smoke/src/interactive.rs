@@ -29,6 +29,7 @@ use rustcraft_core::{
         CreativeInventorySelection, CreativeInventoryTab, HOTBAR_SLOT_COUNT, ItemStack,
     },
     inventory_render::InventoryWidgetInvalidation,
+    lightmap::{LightmapInputs, build_legacy_lightmap},
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
     streaming::{
@@ -58,14 +59,16 @@ use rustcraft_platform_psp::{
 };
 use rustcraft_save_anvil::{
     CachedRegion, ChunkImportError, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
-    CreativeWorldSlots, LegacyChunkNbtMetadata, LegacyPlayerInventory, LegacyPlayerItemStack,
-    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths, LegacyWorldData,
-    LegacyWorldPaths, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
+    CreativeWorldSlots, LegacyChunkBlockArrays, LegacyChunkNbtMetadata, LegacyPlayerInventory,
+    LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths,
+    LegacySectionBlockArrays, LegacySectionLightArrays, LegacyWorldData, LegacyWorldPaths,
+    NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
     ResidentBlockLightError, ResidentBlockLightRebuild, WorldDirectoryError,
     build_legacy_chunk_nbt,
     export_chunk_block_arrays, export_chunk_light_arrays, import_region_chunk,
     legacy_152_block_light_properties, read_region_snapshot_recovering, rebuild_legacy_height_map,
-    region_cache_hit, replace_region_cache,
+    rebuild_legacy_skylight, rebuild_legacy_skylight_chunks, region_cache_hit,
+    replace_region_cache, LegacySkylightChunk,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -435,6 +438,7 @@ struct InteractiveWorld {
     pending_light_rebuild: Option<PendingLightRebuild>,
     light_scheduler: DirtyLightScheduler,
     failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
+    lightmap: [u32; 256],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -456,6 +460,8 @@ struct RuntimeLightReport {
     position: ChunkPos,
     dirty_sections: u16,
     chunks_rebuilt: usize,
+    changed_positions: [Option<ChunkPos>; 9],
+    changed_count: usize,
     skipped_unlit_edit: bool,
     elapsed_us: Option<u64>,
     operations: usize,
@@ -487,6 +493,7 @@ struct GeneratedWorldSession {
 #[derive(Clone, Copy, Debug)]
 enum StreamFailure {
     RegionFile(PlatformError),
+    Lighting(PlatformError),
     Import(ChunkImportError),
     Generation(TerrainGenerationError),
     ProtectedChunk(ChunkError),
@@ -518,6 +525,13 @@ impl Default for MeshUploadMeasurement {
             vertex_count: 0,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct MeshWindowContext<'a> {
+    window: ChunkWindow,
+    center: ChunkPos,
+    lightmap: &'a [u32; 256],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -661,6 +675,7 @@ impl InteractiveWorld {
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 failed_light_updates: [None; RESIDENT_CHUNKS],
+                lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
             },
             spawn,
         ))
@@ -695,6 +710,7 @@ impl InteractiveWorld {
         let mut generator =
             LegacyOverworldGenerator::new(seed, LegacyWorldType::Default).map_err(terrain_error)?;
         let mut region_cache = None;
+        let mut generated_any_chunk = false;
 
         loading.present(renderer, "terrain", 0, CHUNK_WINDOW_CHUNKS)?;
         log.line(storage, format_args!("generation,stage=begin,seed={seed}"));
@@ -770,6 +786,8 @@ impl InteractiveWorld {
                         .advance_lifecycle(handle, state)
                         .map_err(chunk_error)?;
                 }
+                rebuild_runtime_skylight_sections(&mut chunks, &[handle], heap)?;
+                generated_any_chunk = true;
                 chunk_handles.push(handle);
                 loading.present(
                     renderer,
@@ -788,6 +806,16 @@ impl InteractiveWorld {
                 );
                 log.flush(storage);
             }
+        }
+
+        // New in-memory terrain has no Anvil light arrays yet. Start with a
+        // direct per-chunk SkyLight rebuild above, then propagate across the
+        // loaded spawn neighborhood before its first mesh is constructed.
+        // Imported generated-world chunks keep their stored light arrays
+        // unless a newly generated chunk requires this local boundary update.
+        if generated_any_chunk {
+            let spawn_neighborhood = ready_chunk_neighborhood(&chunks, &chunk_handles, center)?;
+            rebuild_runtime_skylight_sections(&mut chunks, &spawn_neighborhood, heap)?;
         }
 
         let spawn = find_safe_spawn(&chunks, 0, 0)?;
@@ -852,6 +880,7 @@ impl InteractiveWorld {
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 failed_light_updates: [None; RESIDENT_CHUNKS],
+                lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
             },
             spawn,
         ))
@@ -1214,6 +1243,7 @@ impl InteractiveWorld {
             pending_light_rebuild: None,
             light_scheduler: DirtyLightScheduler::new(),
             failed_light_updates: [None; RESIDENT_CHUNKS],
+            lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
         })
     }
 
@@ -1227,11 +1257,14 @@ impl InteractiveWorld {
         upload_window_meshes_from_store(
             &self.chunks,
             &self.chunk_handles,
-            self.window,
             &mut self.meshes,
             renderer,
             texture,
-            self.streaming_transition.committed_center(),
+            MeshWindowContext {
+                window: self.window,
+                center: self.streaming_transition.committed_center(),
+                lightmap: &self.lightmap,
+            },
             loading,
         )
     }
@@ -1285,6 +1318,38 @@ impl InteractiveWorld {
                 queue.insert(stale_pending.section)?;
             }
             queue.prioritize(edited_section);
+        }
+        Ok(())
+    }
+
+    fn queue_mesh_sections_for_light_changes(
+        &self,
+        changed_positions: &[Option<ChunkPos>; 9],
+        changed_count: usize,
+        queue: &mut DirtyMeshQueue,
+    ) -> PlatformResult<()> {
+        let center = self.streaming_transition.committed_center();
+        for position in changed_positions.iter().take(changed_count).flatten() {
+            if !self.window.contains(center, *position) {
+                continue;
+            }
+            let Some(&handle) = self
+                .chunk_handles
+                .iter()
+                .find(|&&handle| self.chunks.position(handle).ok() == Some(*position))
+            else {
+                continue;
+            };
+            for section_y in 0..16 {
+                if self
+                    .chunks
+                    .section_storage_kind(handle, section_y)
+                    .map_err(chunk_error)?
+                    .is_some()
+                {
+                    queue.insert(DirtyMeshSection { chunk: handle, section_y })?;
+                }
+            }
         }
         Ok(())
     }
@@ -1358,14 +1423,14 @@ impl InteractiveWorld {
                 let end_y = start_y
                     .saturating_add(EDIT_MESH_Y_LAYERS_PER_FRAME)
                     .min(16);
-                let part = ChunkMesh::build_in_window_y_range(
+                let part = ChunkMesh::build_in_window_y_range_with_lightmap(
                     &self.chunks,
                     section.chunk,
                     section.section_y,
                     CHUNK_MESH_VERTEX_BUDGET,
                     ChunkMeshYRange::new(start_y, end_y),
-                    self.window,
-                    center,
+                    (self.window, center),
+                    &self.lightmap,
                 )
                 .map_err(mesh_error)?;
 
@@ -1604,8 +1669,7 @@ impl InteractiveWorld {
                         region_cache,
                         generator,
                         generated_paths,
-                        storage,
-                        heap,
+                        (storage, heap),
                         position,
                     )
                 })
@@ -1682,7 +1746,7 @@ impl InteractiveWorld {
             let chunks = &self.chunks;
             let chunk_handles = &self.chunk_handles;
             transition.preflight_meshes(center, || {
-                preflight_window_meshes(chunks, chunk_handles, self.window, center)
+                preflight_window_meshes(chunks, chunk_handles, self.window, center, &self.lightmap)
             })
         };
         match preflight {
@@ -1702,17 +1766,24 @@ impl InteractiveWorld {
             let chunk_handles = &self.chunk_handles;
             let meshes = &mut self.meshes;
             let renderer = &mut *renderer;
-            let window = self.window;
+            let mesh_window = MeshWindowContext {
+                window: self.window,
+                center,
+                lightmap: &self.lightmap,
+            };
+            let restore_mesh_window = MeshWindowContext {
+                center: old_center,
+                ..mesh_window
+            };
             transition.execute_mesh_commit(center, blocked_position, current_tick, |stage| {
                 match stage {
                     MeshReplacementStage::Replace => upload_window_meshes_timed(
                         chunks,
                         chunk_handles,
-                        window,
                         meshes,
                         renderer,
                         texture,
-                        center,
+                        mesh_window,
                         &mut upload_measurement,
                     ),
                     MeshReplacementStage::Commit => chunks
@@ -1723,11 +1794,10 @@ impl InteractiveWorld {
                         upload_window_meshes_from_store(
                             chunks,
                             chunk_handles,
-                            window,
                             meshes,
                             renderer,
                             texture,
-                            old_center,
+                            restore_mesh_window,
                             None,
                         )
                     }
@@ -1878,6 +1948,8 @@ impl InteractiveWorld {
                 position,
                 dirty_sections,
                 chunks_rebuilt: 0,
+                changed_positions: [None; 9],
+                changed_count: 0,
                 skipped_unlit_edit: true,
                 elapsed_us: None,
                 operations: 0,
@@ -1951,6 +2023,8 @@ impl InteractiveWorld {
                     position,
                     dirty_sections,
                     chunks_rebuilt: 0,
+                    changed_positions: [None; 9],
+                    changed_count: 0,
                     skipped_unlit_edit: false,
                     elapsed_us: None,
                     operations: 0,
@@ -2025,6 +2099,8 @@ impl InteractiveWorld {
                     position: pending.position,
                     dirty_sections: pending.dirty_sections,
                     chunks_rebuilt: 0,
+                    changed_positions: [None; 9],
+                    changed_count: 0,
                     skipped_unlit_edit: false,
                     elapsed_us,
                     operations,
@@ -2061,6 +2137,8 @@ impl InteractiveWorld {
                     position,
                     dirty_sections,
                     chunks_rebuilt: 0,
+                    changed_positions: [None; 9],
+                    changed_count: 0,
                     skipped_unlit_edit: false,
                     elapsed_us,
                     operations,
@@ -2111,6 +2189,8 @@ impl InteractiveWorld {
 
         let chunks_rebuilt = rebuild_result.as_ref().copied().unwrap_or(0);
         let result = rebuild_result.map(|_| ());
+        let mut changed_positions = [None; 9];
+        let mut changed_count = 0;
         if result.is_err() {
             self.remember_light_failure(
                 position,
@@ -2119,9 +2199,15 @@ impl InteractiveWorld {
                 self.chunks.light_section_count(),
             );
         } else {
-            for &chunk_handle in &neighborhood[..neighborhood_count] {
+            for (index, &chunk_handle) in neighborhood[..neighborhood_count].iter().enumerate() {
                 if let Ok(chunk_position) = self.chunks.position(chunk_handle) {
                     self.clear_light_failure(chunk_position);
+                    if self.chunks.light_revision(chunk_handle)
+                        != Ok(pending.light_revisions[index])
+                    {
+                        changed_positions[changed_count] = Some(chunk_position);
+                        changed_count += 1;
+                    }
                 }
             }
         }
@@ -2129,6 +2215,8 @@ impl InteractiveWorld {
             position,
             dirty_sections,
             chunks_rebuilt,
+            changed_positions,
+            changed_count,
             skipped_unlit_edit: false,
             elapsed_us,
             operations,
@@ -2241,13 +2329,17 @@ fn clear_world_meshes(
 fn upload_window_meshes_from_store(
     chunks: &ChunkStore,
     chunk_handles: &[ChunkHandle],
-    window: ChunkWindow,
     meshes: &mut Vec<WorldMesh>,
     renderer: &mut HardwareRenderer,
     texture: rustcraft_platform_api::TextureHandle,
-    center: ChunkPos,
+    context: MeshWindowContext<'_>,
     loading: Option<&mut WorldLoadingScreen>,
 ) -> PlatformResult<()> {
+    let MeshWindowContext {
+        window,
+        center,
+        lightmap,
+    } = context;
     let mut loading = loading;
     let total_sections = chunks.section_count();
     let mut completed_sections = 0;
@@ -2264,13 +2356,14 @@ fn upload_window_meshes_from_store(
             {
                 continue;
             }
-            let mesh = ChunkMesh::build_in_window(
+            let mesh = ChunkMesh::build_in_window_with_lightmap(
                 chunks,
                 chunk,
                 section_y,
                 CHUNK_MESH_VERTEX_BUDGET,
                 window,
                 center,
+                lightmap,
             )
             .map_err(mesh_error)?;
             for (source_vertices, pass) in [
@@ -2326,11 +2419,10 @@ fn upload_window_meshes_from_store(
 fn upload_window_meshes_timed(
     chunks: &ChunkStore,
     chunk_handles: &[ChunkHandle],
-    window: ChunkWindow,
     meshes: &mut Vec<WorldMesh>,
     renderer: &mut HardwareRenderer,
     texture: rustcraft_platform_api::TextureHandle,
-    center: ChunkPos,
+    context: MeshWindowContext<'_>,
     measurement: &mut MeshUploadMeasurement,
 ) -> PlatformResult<()> {
     let mut clock = PspClock;
@@ -2340,11 +2432,10 @@ fn upload_window_meshes_timed(
         upload_window_meshes_from_store(
             chunks,
             chunk_handles,
-            window,
             meshes,
             renderer,
             texture,
-            center,
+            context,
             None,
         )
     })();
@@ -2866,6 +2957,7 @@ fn preflight_window_meshes(
     chunk_handles: &[ChunkHandle],
     window: ChunkWindow,
     center: ChunkPos,
+    lightmap: &[u32; 256],
 ) -> PlatformResult<()> {
     let mut mesh_count = 0_usize;
     for &chunk in chunk_handles {
@@ -2881,13 +2973,14 @@ fn preflight_window_meshes(
             {
                 continue;
             }
-            let mesh = ChunkMesh::build_in_window(
+            let mesh = ChunkMesh::build_in_window_with_lightmap(
                 chunks,
                 chunk,
                 section_y,
                 CHUNK_MESH_VERTEX_BUDGET,
                 window,
                 center,
+                lightmap,
             )
             .map_err(mesh_error)?;
             mesh_count += usize::from(!mesh.vertices().is_empty());
@@ -2907,10 +3000,10 @@ fn load_streaming_chunk(
     region_cache: &mut Option<CachedRegion>,
     generator: &mut Option<LegacyOverworldGenerator>,
     generated_paths: Option<&LegacyWorldPaths>,
-    storage: &mut PspStorage,
-    heap: &mut HeapAccounting,
+    io: (&mut PspStorage, &mut HeapAccounting),
     position: ChunkPos,
 ) -> Result<(), StreamFailure> {
+    let (storage, heap) = io;
     if let Some(generator) = generator.as_mut() {
         if let Some(paths) = generated_paths {
             let region = position.region_and_local().0;
@@ -2959,7 +3052,13 @@ fn load_streaming_chunk(
                 .advance_lifecycle(handle, state)
                 .map_err(StreamFailure::ProtectedChunk)?;
         }
+        rebuild_runtime_skylight_sections(chunks, &[handle], heap)
+            .map_err(StreamFailure::Lighting)?;
         chunk_handles.push(handle);
+        let neighborhood = ready_chunk_neighborhood(chunks, chunk_handles, position)
+            .map_err(StreamFailure::Lighting)?;
+        rebuild_runtime_skylight_sections(chunks, &neighborhood, heap)
+            .map_err(StreamFailure::Lighting)?;
         return Ok(());
     }
 
@@ -2986,6 +3085,198 @@ fn load_streaming_chunk(
             Err(StreamFailure::Import(error))
         }
     }
+}
+
+fn ready_chunk_neighborhood(
+    chunks: &ChunkStore,
+    handles: &[ChunkHandle],
+    center: ChunkPos,
+) -> PlatformResult<Vec<ChunkHandle>> {
+    let mut neighborhood = Vec::new();
+    neighborhood
+        .try_reserve_exact(9)
+        .map_err(|_| allocation_error())?;
+    for &handle in handles {
+        if chunks.lifecycle(handle).map_err(chunk_error)? != ChunkLifecycle::Ready {
+            continue;
+        }
+        let position = chunks.position(handle).map_err(chunk_error)?;
+        if position.x.abs_diff(center.x) <= 1 && position.z.abs_diff(center.z) <= 1 {
+            neighborhood.push(handle);
+        }
+    }
+    if neighborhood.len() > 9 {
+        return Err(invalid_error(Operation::Memory));
+    }
+    Ok(neighborhood)
+}
+
+/// Rebuild and commit legacy SkyLight for one loaded chunk group.
+///
+/// Generated chunks have no Anvil light arrays until this bounded rebuild is
+/// performed. For streamed chunks the caller supplies the ready 3x3 resident
+/// neighborhood so sunlight can propagate across loaded chunk boundaries.
+fn rebuild_runtime_skylight_sections(
+    chunks: &mut ChunkStore,
+    handles: &[ChunkHandle],
+    heap: &mut HeapAccounting,
+) -> PlatformResult<()> {
+    if handles.is_empty() {
+        return Ok(());
+    }
+    if handles.len() > 9 {
+        return Err(invalid_error(Operation::Memory));
+    }
+
+    let scratch_bytes = skylight_rebuild_scratch_budget(chunks, handles)?;
+    heap.reserve(scratch_bytes)?;
+    let result = rebuild_runtime_skylight_sections_reserved(chunks, handles);
+    let release = heap.release(scratch_bytes);
+    match (result, release) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+fn skylight_rebuild_scratch_budget(
+    chunks: &ChunkStore,
+    handles: &[ChunkHandle],
+) -> PlatformResult<u64> {
+    let mut block_section_count = 0_u64;
+    let mut exported_light_section_count = 0_u64;
+    for &handle in handles {
+        for section_y in 0..16 {
+            let has_blocks = chunks
+                .section_storage_kind(handle, section_y)
+                .map_err(chunk_error)?
+                .is_some();
+            let has_light = chunks
+                .section_has_light_storage(handle, section_y)
+                .map_err(chunk_error)?;
+            if has_blocks {
+                block_section_count = block_section_count
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_error(Operation::Heap))?;
+            }
+            if has_blocks || has_light {
+                exported_light_section_count = exported_light_section_count
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_error(Operation::Heap))?;
+            }
+        }
+    }
+
+    // Bound exported arrays, Vec headers, the update list, and up to 2×
+    // capacity rounding for the legacy propagation VecDeque. This peak is
+    // transient but still counts against the project's 32 MiB heap ledger.
+    let block_array_bytes = block_section_count
+        .checked_mul(8192 + core::mem::size_of::<LegacySectionBlockArrays>() as u64)
+        .ok_or_else(|| invalid_error(Operation::Heap))?;
+    let light_array_bytes = exported_light_section_count
+        .checked_mul(4096 + core::mem::size_of::<LegacySectionLightArrays>() as u64)
+        .ok_or_else(|| invalid_error(Operation::Heap))?;
+    let update_bytes = block_section_count
+        .checked_mul(core::mem::size_of::<LightSectionUpdate<'static>>() as u64)
+        .ok_or_else(|| invalid_error(Operation::Heap))?;
+    let queue_bytes = block_section_count
+        .checked_mul(4096)
+        .and_then(|cells| cells.checked_mul(core::mem::size_of::<u32>() as u64))
+        .and_then(|bytes| bytes.checked_mul(2))
+        .ok_or_else(|| invalid_error(Operation::Heap))?;
+    let queued_bitmap_bytes = u64::try_from(handles.len())
+        .ok()
+        .and_then(|count| count.checked_mul(16 * 4096 / 8))
+        .ok_or_else(|| invalid_error(Operation::Heap))?;
+    let per_chunk_headers = u64::try_from(handles.len())
+        .ok()
+        .and_then(|count| {
+            count.checked_mul(
+                4096
+                    + core::mem::size_of::<LegacyChunkBlockArrays>() as u64
+                    + core::mem::size_of::<Vec<LegacySectionLightArrays>>() as u64,
+            )
+        })
+        .ok_or_else(|| invalid_error(Operation::Heap))?;
+    16_384_u64
+        .checked_add(block_array_bytes)
+        .and_then(|bytes| bytes.checked_add(light_array_bytes))
+        .and_then(|bytes| bytes.checked_add(update_bytes))
+        .and_then(|bytes| bytes.checked_add(queue_bytes))
+        .and_then(|bytes| bytes.checked_add(queued_bitmap_bytes))
+        .and_then(|bytes| bytes.checked_add(per_chunk_headers))
+        .ok_or_else(|| invalid_error(Operation::Heap))
+}
+
+fn rebuild_runtime_skylight_sections_reserved(
+    chunks: &mut ChunkStore,
+    handles: &[ChunkHandle],
+) -> PlatformResult<()> {
+
+    let mut block_arrays = Vec::new();
+    let mut light_arrays = Vec::new();
+    block_arrays
+        .try_reserve_exact(handles.len())
+        .map_err(|_| allocation_error())?;
+    light_arrays
+        .try_reserve_exact(handles.len())
+        .map_err(|_| allocation_error())?;
+    for &handle in handles {
+        let blocks = export_chunk_block_arrays(chunks, handle)
+            .map_err(|_| invalid_error(Operation::Read))?;
+        let mut lighting = export_chunk_light_arrays(chunks, handle, &blocks)
+            .map_err(|_| invalid_error(Operation::Read))?;
+        // The oracle skylight helper accepts only sections containing blocks.
+        // Preserve existing light-only sections without changing their data.
+        lighting.retain(|light| blocks.sections.iter().any(|block| block.y == light.y));
+        block_arrays.push(blocks);
+        light_arrays.push(lighting);
+    }
+
+    let mut opacity_by_block_id = [0_u8; 4096];
+    for (block_id, opacity) in opacity_by_block_id.iter_mut().enumerate().skip(1) {
+        if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
+            *opacity = properties.light_opacity;
+        }
+    }
+
+    if handles.len() == 1 {
+        rebuild_legacy_skylight(
+            &block_arrays[0],
+            &mut light_arrays[0],
+            &opacity_by_block_id,
+        )
+        .map_err(|_| invalid_error(Operation::Render))?;
+    } else {
+        let mut skylight_chunks = Vec::new();
+        skylight_chunks
+            .try_reserve_exact(handles.len())
+            .map_err(|_| allocation_error())?;
+        for (blocks, lighting) in block_arrays.iter().zip(&mut light_arrays) {
+            skylight_chunks.push(LegacySkylightChunk::new(blocks, lighting));
+        }
+        rebuild_legacy_skylight_chunks(&mut skylight_chunks, &opacity_by_block_id)
+            .map_err(|_| invalid_error(Operation::Render))?;
+    }
+
+    let update_count = light_arrays.iter().map(Vec::len).sum();
+    let mut updates = Vec::new();
+    updates
+        .try_reserve_exact(update_count)
+        .map_err(|_| allocation_error())?;
+    for (&handle, sections) in handles.iter().zip(&light_arrays) {
+        for section in sections {
+            updates.push(LightSectionUpdate::new(
+                handle,
+                section.y,
+                &section.block_light,
+                &section.sky_light,
+            ));
+        }
+    }
+    chunks
+        .replace_section_lights_many(&updates)
+        .map_err(chunk_error)
 }
 
 fn find_safe_spawn(chunks: &ChunkStore, center_x: i32, center_z: i32) -> PlatformResult<DVec3> {
@@ -4620,6 +4911,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             };
             let frame_elapsed_us = clock.now_micros()?.saturating_sub(lighting_started);
             let elapsed_us = report.elapsed_us.unwrap_or(frame_elapsed_us);
+            if report.result.is_ok() && !report.skipped_unlit_edit {
+                world.queue_mesh_sections_for_light_changes(
+                    &report.changed_positions,
+                    report.changed_count,
+                    &mut dirty_mesh_sections,
+                )?;
+            }
             match (report.skipped_unlit_edit, report.result) {
                 (true, Ok(())) => log.line(
                     storage,
