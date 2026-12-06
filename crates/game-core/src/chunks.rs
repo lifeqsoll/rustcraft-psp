@@ -194,6 +194,14 @@ pub(crate) struct ChunkMeshBoundaryToken {
     light_revision: u64,
 }
 
+/// Neighbor identity and light revision used by face-brightness sampling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ChunkLightToken {
+    handle: ChunkHandle,
+    lifecycle: ChunkLifecycle,
+    light_revision: u64,
+}
+
 /// A generation job token. It is single-use and becomes stale after completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GenerationJob {
@@ -660,6 +668,20 @@ impl ChunkStore {
             handle: self.handle_for_slot(index),
             lifecycle: chunk.lifecycle,
             boundary_revision: chunk.mesh_boundary_revisions[boundary][section_y],
+            light_revision: chunk.light_revision,
+        })
+    }
+
+    /// Current resident chunk token for light samples across a horizontal edge.
+    pub(crate) fn light_mesh_token(&self, position: ChunkPos) -> Option<ChunkLightToken> {
+        let index = self.find_chunk_slot(position)?;
+        let chunk = self.chunks[index]
+            .chunk
+            .as_ref()
+            .expect("slot lookup only returns resident chunks");
+        Some(ChunkLightToken {
+            handle: self.handle_for_slot(index),
+            lifecycle: chunk.lifecycle,
             light_revision: chunk.light_revision,
         })
     }

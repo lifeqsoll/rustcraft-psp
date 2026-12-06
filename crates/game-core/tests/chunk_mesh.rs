@@ -3035,11 +3035,23 @@ fn lightmapped_chunk_mesh_samples_both_chunk_light_channels_and_keeps_face_shadi
     let block = BlockPos::new(1, 1, 1);
     chunks.set_block(block, BlockState::from_raw(1)).unwrap();
 
-    let packed_index = block.local().section_index();
     let mut block_light = vec![0; LIGHT_NIBBLE_BYTES];
     let mut sky_light = vec![0; LIGHT_NIBBLE_BYTES];
-    block_light[packed_index / 2] |= 4 << ((packed_index % 2) * 4);
-    sky_light[packed_index / 2] |= 12 << ((packed_index % 2) * 4);
+    for (dx, dy, dz) in [
+        (0, 0, 0),
+        (-1, 0, 0),
+        (1, 0, 0),
+        (0, -1, 0),
+        (0, 1, 0),
+        (0, 0, -1),
+        (0, 0, 1),
+    ] {
+        let position = block.offset_checked(dx, dy, dz).unwrap();
+        let packed_index = position.local().section_index();
+        block_light[packed_index / 2] |= 4 << ((packed_index % 2) * 4);
+        sky_light[packed_index / 2] |= 12 << ((packed_index % 2) * 4);
+    }
+    let packed_index = block.local().section_index();
     chunks
         .replace_section_lights(handle, 0, &block_light, &sky_light)
         .unwrap();
@@ -3086,5 +3098,123 @@ fn lightmapped_chunk_mesh_samples_both_chunk_light_channels_and_keeps_face_shadi
     assert!(
         mesh.is_stale(&chunks),
         "light changes invalidate tinted mesh data"
+    );
+}
+
+#[test]
+fn full_cube_mesh_samples_light_from_the_adjacent_cell_for_each_face() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+    )
+    .unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let block = BlockPos::new(1, 1, 1);
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+
+    let block_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let center_index = block.local().section_index();
+    sky_light[center_index / 2] |= 15 << ((center_index % 2) * 4);
+    for ((dx, dy, dz), level) in [
+        ((-1, 0, 0), 1_u8),
+        ((1, 0, 0), 2),
+        ((0, -1, 0), 3),
+        ((0, 1, 0), 4),
+        ((0, 0, -1), 5),
+        ((0, 0, 1), 6),
+    ] {
+        let neighbor = block.offset_checked(dx, dy, dz).unwrap();
+        let index = neighbor.local().section_index();
+        sky_light[index / 2] |= level << ((index % 2) * 4);
+    }
+    chunks
+        .replace_section_lights(handle, 0, &block_light, &sky_light)
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mut lightmap = [0xff00_0000; 256];
+    for level in 1..=15_u32 {
+        let shade = level * 0x11;
+        lightmap[(level as usize) * 16] = 0xff00_0000 | (shade << 16) | (shade << 8) | shade;
+    }
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+    let face_colors = mesh
+        .vertices()
+        .chunks_exact(6)
+        .map(|face| face[0].color)
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        face_colors,
+        [
+            0xff0a_0a0a,
+            0xff14_1414,
+            0xff19_1919,
+            0xff44_4444,
+            0xff44_4444,
+            0xff52_5252,
+        ]
+    );
+}
+
+#[test]
+fn full_cube_mesh_tracks_neighbor_chunk_light_revision() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(2, 2, 8192, 1).with_light_budget(2, LIGHT_NIBBLE_BYTES * 4),
+    )
+    .unwrap();
+    let owner = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let neighbor = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    let block = BlockPos::new(15, 1, 1);
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+    let adjacent = block.offset_checked(1, 0, 0).unwrap();
+    let adjacent_index = adjacent.local().section_index();
+
+    let block_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let owner_sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut neighbor_sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+    neighbor_sky_light[adjacent_index / 2] |= 8 << ((adjacent_index % 2) * 4);
+    chunks
+        .replace_section_lights(owner, 0, &block_light, &owner_sky_light)
+        .unwrap();
+    chunks
+        .replace_section_lights(neighbor, 0, &block_light, &neighbor_sky_light)
+        .unwrap();
+    make_ready(&mut chunks, owner);
+    make_ready(&mut chunks, neighbor);
+
+    let mut lightmap = [0xff00_0000; 256];
+    lightmap[8 * 16] = 0xffff_ffff;
+    let window = rustcraft_core::streaming::ChunkWindow::new(0).unwrap();
+    let mesh = ChunkMesh::build_in_window_with_lightmap(
+        &chunks,
+        owner,
+        0,
+        4096,
+        window,
+        ChunkPos::new(0, 0),
+        &lightmap,
+    )
+    .unwrap();
+    let face_colors = mesh
+        .vertices()
+        .chunks_exact(6)
+        .map(|face| face[0].color)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        face_colors[1], 0xff99_9999,
+        "east face samples the resident neighbor chunk"
+    );
+    assert!(!mesh.is_stale(&chunks));
+
+    neighbor_sky_light[adjacent_index / 2] = (neighbor_sky_light[adjacent_index / 2]
+        & !(0x0f << ((adjacent_index % 2) * 4)))
+        | (9 << ((adjacent_index % 2) * 4));
+    chunks
+        .replace_section_lights(neighbor, 0, &block_light, &neighbor_sky_light)
+        .unwrap();
+    assert!(
+        mesh.is_stale(&chunks),
+        "neighbor light revisions invalidate dependent meshes"
     );
 }

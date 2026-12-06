@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use crate::blocks::BlockState;
 use crate::chunks::{
-    BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkMeshBoundaryToken, ChunkStore,
-    LightChannel,
+    BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkLightToken, ChunkMeshBoundaryToken,
+    ChunkStore, LightChannel,
 };
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
 use crate::streaming::ChunkWindow;
@@ -104,7 +104,9 @@ pub struct ChunkMesh {
     source_revision: u64,
     source_light_revision: u64,
     lightmap_fingerprint: u64,
+    uses_lightmap: bool,
     neighbor_tokens: [(ChunkPos, Option<ChunkMeshBoundaryToken>); 8],
+    light_neighbor_tokens: [(ChunkPos, Option<ChunkLightToken>); 4],
     visible_neighbors: [bool; 8],
 }
 
@@ -258,7 +260,9 @@ impl ChunkMesh {
             || self.source_revision != part.source_revision
             || self.source_light_revision != part.source_light_revision
             || self.lightmap_fingerprint != part.lightmap_fingerprint
+            || self.uses_lightmap != part.uses_lightmap
             || self.neighbor_tokens != part.neighbor_tokens
+            || self.light_neighbor_tokens != part.light_neighbor_tokens
             || self.visible_neighbors != part.visible_neighbors
         {
             return Err(ChunkMeshError::SourceChanged);
@@ -392,6 +396,23 @@ impl ChunkMesh {
                     .then(|| chunks.mesh_boundary_token(position, -dx, -dz, section_y))
                     .flatten(),
             );
+        }
+        let light_neighbor_offsets = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        let mut light_neighbor_tokens = [(ChunkPos::new(0, 0), None); 4];
+        if lightmap.is_some() {
+            for (index, (dx, dz)) in light_neighbor_offsets.into_iter().enumerate() {
+                let position = ChunkPos::new(
+                    chunk_position
+                        .x
+                        .checked_add(dx)
+                        .ok_or(ChunkMeshError::ArithmeticOverflow)?,
+                    chunk_position
+                        .z
+                        .checked_add(dz)
+                        .ok_or(ChunkMeshError::ArithmeticOverflow)?,
+                );
+                light_neighbor_tokens[index] = (position, chunks.light_mesh_token(position));
+            }
         }
         let mut vertices = Vec::new();
         let reserve_vertices = if local_y_start == 0 && local_y_end == 16 {
@@ -591,11 +612,21 @@ impl ChunkMesh {
                                 }
                             }
 
+                            if !visible.iter().flatten().any(|is_visible| *is_visible) {
+                                continue;
+                            }
+
+                            let face_light = if shape.is_full() {
+                                sample_face_lightmap(chunks, block, face, lightmap, light_color)?
+                            } else {
+                                light_color
+                            };
+
                             let context = BlockMeshContext {
                                 block,
                                 state,
                                 origin,
-                                light_color,
+                                light_color: face_light,
                             };
                             if is_translucent_glass || is_translucent_ice {
                                 let pass_budget = vertex_budget
@@ -639,7 +670,9 @@ impl ChunkMesh {
             source_revision: chunks.section_revision(handle, section_y)?,
             source_light_revision: chunks.light_revision(handle)?,
             lightmap_fingerprint,
+            uses_lightmap: lightmap.is_some(),
             neighbor_tokens,
+            light_neighbor_tokens,
             visible_neighbors,
         })
     }
@@ -680,7 +713,7 @@ impl ChunkMesh {
             return true;
         }
         let mesh_chunk = ChunkPos::new(self.origin.x.div_euclid(16), self.origin.z.div_euclid(16));
-        self.neighbor_tokens.iter().zip(self.visible_neighbors).any(
+        let boundary_stale = self.neighbor_tokens.iter().zip(self.visible_neighbors).any(
             |((position, token), visible)| {
                 visible
                     && chunks.mesh_boundary_token(
@@ -690,7 +723,13 @@ impl ChunkMesh {
                         self.section_y,
                     ) != *token
             },
-        )
+        );
+        boundary_stale
+            || (self.uses_lightmap
+                && self
+                    .light_neighbor_tokens
+                    .iter()
+                    .any(|(position, token)| chunks.light_mesh_token(*position) != *token))
     }
 
     pub fn view(&self) -> MeshView<'_> {
@@ -1143,6 +1182,29 @@ fn sample_block_lightmap(
     Ok(lightmap[sky * 16 + block])
 }
 
+fn sample_face_lightmap(
+    chunks: &ChunkStore,
+    block: BlockPos,
+    face: BlockFace,
+    lightmap: Option<&[u32; 256]>,
+    fallback: u32,
+) -> Result<u32, ChunkMeshError> {
+    if lightmap.is_none() {
+        return Ok(fallback);
+    }
+    let (dx, dy, dz) = face.offset();
+    let neighbor = block
+        .offset_checked(dx, dy, dz)
+        .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+    match sample_block_lightmap(chunks, neighbor, lightmap) {
+        Ok(color) => Ok(color),
+        Err(ChunkMeshError::Chunk(ChunkError::ChunkNotResident | ChunkError::BlockOutOfBounds)) => {
+            Ok(fallback)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn fingerprint_lightmap(lightmap: Option<&[u32; 256]>) -> u64 {
     let Some(lightmap) = lightmap else {
         return 0;
@@ -1234,6 +1296,10 @@ impl BlockShape {
 
     pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    const fn is_full(self) -> bool {
+        self.0 == u8::MAX
     }
 
     pub(crate) fn occupied(self, x: u8, y: u8, z: u8) -> bool {
