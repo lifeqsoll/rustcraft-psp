@@ -769,14 +769,16 @@ fn append_fluid_mesh(
         let top_left = match face {
             BlockFace::North => heights[3],
             BlockFace::South => heights[1],
-            BlockFace::West => heights[0],
+            // West face vertices run from z=1 to z=0, so their left/right UV
+            // endpoints are opposite the corner array's z=0/z=1 order.
+            BlockFace::West => heights[1],
             BlockFace::East => heights[3],
             BlockFace::Down | BlockFace::Up => unreachable!(),
         };
         let top_right = match face {
             BlockFace::North => heights[0],
             BlockFace::South => heights[2],
-            BlockFace::West => heights[1],
+            BlockFace::West => heights[0],
             BlockFace::East => heights[2],
             BlockFace::Down | BlockFace::Up => unreachable!(),
         };

@@ -1643,7 +1643,7 @@ fn approximate_vertex_sets(vertices: &[[f32; 5]]) -> Vec<[f32; 5]> {
 
 #[test]
 fn liquid_mesh_vertices_match_the_minecraft_152_render_oracle() {
-    let cases: [FluidOracleCase; 4] = [
+    let cases: [FluidOracleCase; 11] = [
         ("water_source", &[(8, 64, 8, 9)]),
         (
             "water_flow_east",
@@ -1651,10 +1651,38 @@ fn liquid_mesh_vertices_match_the_minecraft_152_render_oracle() {
         ),
         ("lava_source", &[(8, 64, 8, 11)]),
         ("water_fall", &[(8, 64, 8, 8 | (8 << 12)), (8, 65, 8, 9)]),
+        ("water_source_seam", &[(8, 64, 8, 9), (9, 64, 8, 9)]),
+        ("water_lava_seam", &[(8, 64, 8, 9), (9, 64, 8, 11)]),
+        (
+            "water_flow_south",
+            &[(8, 64, 8, 8 | (1 << 12)), (8, 64, 9, 9)],
+        ),
+        (
+            "water_flow_west",
+            &[(8, 64, 8, 8 | (1 << 12)), (7, 64, 8, 9)],
+        ),
+        (
+            "water_level_gradient",
+            &[
+                (8, 64, 8, 8 | (4 << 12)),
+                (8, 64, 7, 8 | (1 << 12)),
+                (9, 64, 8, 8 | (7 << 12)),
+                (8, 64, 9, 8 | (2 << 12)),
+                (7, 64, 8, 8 | (8 << 12)),
+            ],
+        ),
+        (
+            "water_stone_occlusion",
+            &[(8, 64, 8, 9), (8, 64, 7, 1), (8, 63, 8, 1)],
+        ),
+        (
+            "lava_flow_east",
+            &[(8, 64, 8, 10 | (2 << 12)), (9, 64, 8, 11)],
+        ),
     ];
 
     for (case, placements) in cases {
-        let mut chunks = store(1, 16, 8192);
+        let mut chunks = store(1, 16, 16 * 8192);
         let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
         for &(x, y, z, raw_state) in placements {
             chunks
@@ -1689,6 +1717,19 @@ fn liquid_mesh_vertices_match_the_minecraft_152_render_oracle() {
             "{case}: unique Rust/Java position+UV vertex count differs"
         );
         for expected in &java_unique {
+            let nearest = rust_unique.iter().min_by(|left, right| {
+                let left_distance = left
+                    .iter()
+                    .zip(expected)
+                    .map(|(left, right)| (left - right).abs())
+                    .sum::<f32>();
+                let right_distance = right
+                    .iter()
+                    .zip(expected)
+                    .map(|(left, right)| (left - right).abs())
+                    .sum::<f32>();
+                left_distance.total_cmp(&right_distance)
+            });
             assert!(
                 rust_unique.iter().any(|actual| {
                     actual
@@ -1696,7 +1737,7 @@ fn liquid_mesh_vertices_match_the_minecraft_152_render_oracle() {
                         .zip(expected)
                         .all(|(left, right)| (left - right).abs() <= 0.000_1)
                 }),
-                "{case}: missing Java 1.5.2 vertex {expected:?}"
+                "{case}: missing Java 1.5.2 vertex {expected:?}; nearest Rust vertex {nearest:?}"
             );
         }
     }
