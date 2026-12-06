@@ -20,6 +20,12 @@ physical PSP-3000 validation has yet been made with this change. Continue A05
 with an isolated profile and compare a framebuffer capture with the screen
 photo while the artifact is visible; PPSSPP is not hardware evidence.
 
+## Current PPSSPP smoke
+
+The exact A05 package from source `f65c4fdc27ee74de40103806c9760df13e2d9c2f` entered a copied seed-3 Anvil world under PPSSPP 1.20.4. The runtime reached `interactive_ready`, loaded the center chunk from Anvil, logged 162 diagnostic rows with no guest or host error markers, and left the copied source region unchanged. The captured world view is private project evidence. This confirms the emulator startup/world path only; it cannot establish whether the PSP-3000 blue-band artifact is fixed.
+
+The 2026-12-07 follow-up fog capture is inconclusive: the forced camera view is dominated by nearby stone walls and provides no distant terrain horizon against which to judge the fog. No fog visual PASS is claimed.
+
 ## Existing hardware-path audit
 
 Earlier source review covered framebuffer bounds/stride, PSM5650 surfaces,

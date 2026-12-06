@@ -8,7 +8,7 @@ Host debug/release workspace suites, strict workspace Clippy, generated-world ho
 
 ## 2026-12-07 PSP startup framebuffer initialization — source fix, hardware cause unverified
 
-The PSP GU setup enabled scanout of the configured back page before either color page had been initialized. Startup could therefore expose old eDRAM contents. Initialization now clears both 16-bit pages before enabling the display and restores the front page as the first draw target. This is a narrow startup fix; it does not explain the moving in-game blue band. The host layout regression, workspace tests, strict Clippy, and a generated-world PSP target build pass. A fresh isolated `MEMSIZE=1` EBOOT is being packaged for physical startup/render verification; no physical PSP PASS is claimed.
+The PSP GU setup enabled scanout of the configured back page before either color page had been initialized. Startup could therefore expose old eDRAM contents. Initialization now clears both 16-bit pages before enabling the display and restores the front page as the first draw target. This is a narrow startup fix; it does not explain the moving in-game blue band. The host layout regression, workspace tests, strict Clippy, and generated-world PSP target build pass. EBOOT `dist/RustCraft-PSP-A05-Startup-Clear-20261207-r1/EBOOT.PBP` (source `f65c4fdc27ee74de40103806c9760df13e2d9c2f`, SHA-256 `f1df5061395c4eadd074f4d5ebf6577a4a027dcf6ea6ede2bbb4c18ef9bddfd2`, `MEMSIZE=1`) entered a copied seed-3 Anvil world in PPSSPP 1.20.4 with no diagnostic errors and left the source region unchanged. This is emulator-only evidence; no physical PSP PASS is claimed. The moving in-game blue band remains unresolved.
 
 ## 2026-12-06 block visibility fix r29 — physical retest pending
 
