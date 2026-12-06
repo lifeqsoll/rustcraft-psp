@@ -31,6 +31,13 @@ pub(crate) fn move_many_to_front<T: Copy + Eq>(items: &mut [T], targets: &[T]) -
     front
 }
 
+pub(crate) fn pending_mesh_should_yield_to_edit<T: Copy + Eq>(
+    pending: T,
+    edit_dependencies: &[Option<T>],
+) -> bool {
+    !edit_dependencies.contains(&Some(pending))
+}
+
 /// Keeps progressive slices of one mesh on the same baked lightmap revision.
 pub(crate) struct MeshLightmapSnapshot([u32; 256]);
 
@@ -62,6 +69,7 @@ pub(crate) const fn continue_priority_mesh_batch(
 mod tests {
     use super::{
         MeshLightmapSnapshot, continue_priority_mesh_batch, move_many_to_front, move_to_front,
+        pending_mesh_should_yield_to_edit,
     };
 
     #[test]
@@ -116,6 +124,19 @@ mod tests {
         assert!(!continue_priority_mesh_batch(true, 4_000, 1, 16, 4_000));
         assert!(!continue_priority_mesh_batch(true, 1, 16, 16, 4_000));
         assert!(!continue_priority_mesh_batch(false, 1, 1, 16, 4_000));
+    }
+
+    #[test]
+    fn unrelated_in_progress_mesh_yields_to_block_edit_dependencies() {
+        let dependencies = [Some(4), Some(8), Some(12)];
+
+        assert!(pending_mesh_should_yield_to_edit(2, &dependencies));
+        assert!(!pending_mesh_should_yield_to_edit(8, &dependencies));
+    }
+
+    #[test]
+    fn pending_mesh_yields_when_an_edit_has_no_dependency_match() {
+        assert!(pending_mesh_should_yield_to_edit(3_u8, &[]));
     }
 
     #[test]

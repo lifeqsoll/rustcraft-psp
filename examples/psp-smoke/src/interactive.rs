@@ -1,7 +1,7 @@
 //! Interactive PSP world runner for imported saves, seeded terrain and diagnostics.
 
+use crate::mesh_edit_queue::{MeshLightmapSnapshot, pending_mesh_should_yield_to_edit};
 use crate::render_layer_mode::RenderLayerMode;
-use crate::mesh_edit_queue::MeshLightmapSnapshot;
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{fmt, fmt::Write};
 
@@ -1347,7 +1347,7 @@ impl InteractiveWorld {
         &mut self,
         edited: BlockPos,
         queue: &mut DirtyMeshQueue,
-    ) -> PlatformResult<()> {
+    ) -> PlatformResult<bool> {
         let center = self.streaming_transition.committed_center();
         let edited_chunk = edited.chunk();
         let edited_section_y = u8::try_from(edited.y.div_euclid(16)).ok();
@@ -1384,6 +1384,26 @@ impl InteractiveWorld {
             }
         }
 
+        // Do not let a background lightmap rebuild keep an unrelated partial
+        // mesh ahead of a gameplay edit. Requeue its section behind the edit's
+        // dependency set; the partial vertex buffer is intentionally dropped
+        // because retaining it would require a second in-flight mesh slot.
+        let mut preempted_pending_mesh = false;
+        if affected_count > 0
+            && let Some(pending_section) = self
+                .pending_mesh_build
+                .as_ref()
+                .map(|pending| pending.section)
+            && pending_mesh_should_yield_to_edit(
+                pending_section,
+                &affected_sections[..affected_count],
+            )
+        {
+            self.pending_mesh_build = None;
+            queue.insert(pending_section)?;
+            preempted_pending_mesh = true;
+        }
+
         if let Some(edited_section) = edited_mesh_section {
             let pending_is_stale = self
                 .pending_mesh_build
@@ -1403,7 +1423,8 @@ impl InteractiveWorld {
                 Some(edited_section),
             );
         }
-        queue.prioritize(&affected_sections[..affected_count])
+        queue.prioritize(&affected_sections[..affected_count])?;
+        Ok(preempted_pending_mesh)
     }
 
     fn queue_mesh_sections_for_light_changes(
@@ -4900,7 +4921,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                         } else {
                                             skip_unlit_block_light_edit = true;
                                         }
-                                        world.queue_mesh_sections_for_edit(
+                                        let mesh_preempted = world.queue_mesh_sections_for_edit(
                                             hit.block,
                                             &mut dirty_mesh_sections,
                                         )?;
@@ -4910,7 +4931,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                         log.line(
                                             storage,
                                             format_args!(
-                                                "block_broken,tick={tick},x={},y={},z={},mesh_pending={},elapsed_us={elapsed_us}",
+                                                "block_broken,tick={tick},x={},y={},z={},mesh_pending={},mesh_preempted={mesh_preempted},elapsed_us={elapsed_us}",
                                                 hit.block.x,
                                                 hit.block.y,
                                                 hit.block.z,
@@ -4956,7 +4977,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                         } else {
                                             skip_unlit_block_light_edit = true;
                                         }
-                                        world.queue_mesh_sections_for_edit(
+                                        let mesh_preempted = world.queue_mesh_sections_for_edit(
                                             position,
                                             &mut dirty_mesh_sections,
                                         )?;
@@ -4966,7 +4987,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                         log.line(
                                             storage,
                                             format_args!(
-                                                "block_placed,tick={tick},state={},count={},x={},y={},z={},mesh_pending={},elapsed_us={elapsed_us}",
+                                                "block_placed,tick={tick},state={},count={},x={},y={},z={},mesh_pending={},mesh_preempted={mesh_preempted},elapsed_us={elapsed_us}",
                                                 selected.block_state().raw(),
                                                 selected.count(),
                                                 position.x,
