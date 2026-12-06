@@ -1008,8 +1008,8 @@ fn snow_layer_keeps_shared_faces_against_snow_and_stairs() {
 }
 
 #[test]
-fn full_height_snow_culls_its_top_face_against_a_normal_cube_but_short_layers_do_not() {
-    for (metadata, expected_snow_vertices) in [(0_u16, 36_usize), (7, 30)] {
+fn snow_layer_always_keeps_its_top_face_visible_like_java_152() {
+    for metadata in 0_u16..=7 {
         let mesh = build_block_scene(&[
             (BlockPos::new(1, 1, 1), 78 | (metadata << 12)),
             (BlockPos::new(1, 2, 1), 1),
@@ -1020,7 +1020,7 @@ fn full_height_snow_culls_its_top_face_against_a_normal_cube_but_short_layers_do
             .filter(|vertex| vertex.texture == TextureTile::Snow)
             .count();
 
-        assert_eq!(snow_vertices, expected_snow_vertices, "metadata {metadata}");
+        assert_eq!(snow_vertices, 36, "metadata {metadata}");
     }
 }
 

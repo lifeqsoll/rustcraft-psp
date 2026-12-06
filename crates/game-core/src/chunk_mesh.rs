@@ -1199,10 +1199,9 @@ fn append_snow_layer(
     let height = f64::from(metadata + 1) / 8.0;
     let mut skip_faces = [false; 6];
     for (face_index, face) in BlockFace::ALL.into_iter().enumerate() {
-        // Block.shouldRenderFace returns early for the upper face while the
-        // snow bounds stop below the block boundary. At metadata 7, maxY is
-        // exactly 1 and the ordinary normal-cube neighbor check applies.
-        if matches!(face, BlockFace::Up) && metadata < 7 {
+        // SnowLayerBlock.shouldRenderFace always returns true for its upper
+        // face in Java 1.5.2, including metadata 7.
+        if matches!(face, BlockFace::Up) {
             continue;
         }
         let (dx, dy, dz) = face.offset();
@@ -1230,12 +1229,66 @@ fn append_snow_layer(
 }
 
 fn snow_neighbor_is_normal_cube(state: BlockState) -> bool {
-    match state.legacy_id().raw() {
-        // Glass and Ice have full visual bounds but are not normal opaque cubes.
-        20 | 79 => false,
-        // Double wooden slabs are full cubes only for the four valid species.
-        125 => state.metadata() <= 3,
-        id => pane_neighbor_is_opaque(id),
+    legacy_block_is_solid_render(state.legacy_id().raw())
+}
+
+fn legacy_block_is_solid_render(id: u16) -> bool {
+    matches!(
+        id,
+        1..=5
+            | 7
+            | 12..=19
+            | 21..=25
+            | 35
+            | 41..=43
+            | 45..=49
+            | 56..=58
+            | 61..=62
+            | 73..=74
+            | 80
+            | 82
+            | 84
+            | 86..=89
+            | 91
+            | 95
+            | 97..=100
+            | 103
+            | 110
+            | 112
+            | 121
+            | 123..=125
+            | 129
+            | 133
+            | 137
+            | 152..=153
+            | 155
+            | 158
+    )
+}
+
+#[cfg(test)]
+mod snow_solid_render_tests {
+    use super::{BlockState, snow_neighbor_is_normal_cube};
+
+    const JAVA_1_5_2_SOLID_RENDER_IDS: &[u16] = &[
+        1, 2, 3, 4, 5, 7, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 35, 41, 42, 43, 45,
+        46, 47, 48, 49, 56, 57, 58, 61, 62, 73, 74, 80, 82, 84, 86, 87, 88, 89, 91, 95, 97, 98, 99,
+        100, 103, 110, 112, 121, 123, 124, 125, 129, 133, 137, 152, 153, 155, 158,
+    ];
+
+    #[test]
+    fn snow_neighbor_predicate_matches_the_java_152_block_registry() {
+        for id in 0_u16..=255 {
+            let expected = JAVA_1_5_2_SOLID_RENDER_IDS.contains(&id);
+            for metadata in [0_u16, 1, 7, 15] {
+                let state = BlockState::from_raw(id | (metadata << 12));
+                assert_eq!(
+                    snow_neighbor_is_normal_cube(state),
+                    expected,
+                    "legacy block ID {id}, metadata {metadata}"
+                );
+            }
+        }
     }
 }
 
