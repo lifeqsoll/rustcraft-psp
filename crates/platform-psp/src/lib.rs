@@ -21,8 +21,10 @@ use rustcraft_platform_api::{
     PlatformResult, RawInput, SeekFrom, Storage,
 };
 
-mod graphics;
 mod framebuffer_snapshot;
+mod graphics;
+#[cfg(feature = "framebuffer-snapshot")]
+pub use graphics::FramebufferAudit;
 pub use graphics::{PspAudio, PspRenderer};
 
 type PspMonotonicClock = MonotonicClock<PspClock>;

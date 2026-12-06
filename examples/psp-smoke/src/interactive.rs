@@ -126,7 +126,7 @@ const LOG_MAX_BYTES: u64 = 256 * 1024;
 macro_rules! savedata_path {
     ($relative:literal) => {
         if cfg!(feature = "framebuffer-snapshot") {
-            concat!("ms0:/PSP/SAVEDATA/RCPSF001/", $relative)
+            concat!("ms0:/PSP/SAVEDATA/RCPSF016/", $relative)
         } else {
             concat!("ms0:/PSP/SAVEDATA/RUSTCFT1/", $relative)
         }
@@ -134,7 +134,7 @@ macro_rules! savedata_path {
 }
 const LOG_PATH: &str = savedata_path!("DIAG.CSV");
 const LOG_DIRECTORY: &str = if cfg!(feature = "framebuffer-snapshot") {
-    "ms0:/PSP/SAVEDATA/RCPSF001"
+    "ms0:/PSP/SAVEDATA/RCPSF016"
 } else {
     "ms0:/PSP/SAVEDATA/RUSTCFT1"
 };
@@ -3976,8 +3976,22 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
             log.flush(storage);
-            renderer.capture_current_framebuffer_snapshot()?;
+            let audit = renderer.capture_current_framebuffer_snapshot()?;
             mapped.quick_actions_requested = false;
+            log.line(
+                storage,
+                format_args!(
+                    "framebuffer_audit,expected_offset={},actual_offset={},draw_offset={},stride_pixels={},format={:?},command_list_bytes={},matches_expected={}",
+                    audit.expected_display_offset,
+                    audit.actual_display_offset,
+                    audit.draw_offset,
+                    audit.buffer_width_pixels,
+                    audit.pixel_format,
+                    audit.last_command_list_bytes,
+                    audit.expected_display_offset == audit.actual_display_offset
+                ),
+            );
+            log.flush(storage);
             log.line(storage, "framebuffer_snapshot,stage=previous_display_captured");
             log.flush(storage);
         }

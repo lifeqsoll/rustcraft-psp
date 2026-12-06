@@ -117,8 +117,21 @@ pub struct PspRenderer<
     texture_binding_cache: TextureBindingCache,
     #[cfg(feature = "render-stats")]
     frame_pass_draw_counts: [u32; 3],
-    #[cfg(feature = "render-stats")]
+    #[cfg(any(feature = "render-stats", feature = "framebuffer-snapshot"))]
     last_command_list_bytes: i32,
+}
+
+/// State of the PSP display path at the instant a framebuffer snapshot was
+/// captured. This is diagnostic evidence only; it does not change presentation.
+#[cfg(feature = "framebuffer-snapshot")]
+#[derive(Clone, Copy, Debug)]
+pub struct FramebufferAudit {
+    pub expected_display_offset: u32,
+    pub actual_display_offset: u32,
+    pub draw_offset: u32,
+    pub buffer_width_pixels: usize,
+    pub pixel_format: DisplayPixelFormat,
+    pub last_command_list_bytes: i32,
 }
 
 impl<
@@ -213,7 +226,7 @@ impl<
             texture_binding_cache: TextureBindingCache::new(),
             #[cfg(feature = "render-stats")]
             frame_pass_draw_counts: [0; 3],
-            #[cfg(feature = "render-stats")]
+            #[cfg(any(feature = "render-stats", feature = "framebuffer-snapshot"))]
             last_command_list_bytes: 0,
         };
         renderer.initialize_gu();
@@ -288,7 +301,7 @@ impl<
 
     /// Saves the next submitted world frame to the Memory Stick for display-path diagnosis.
     #[cfg(feature = "framebuffer-snapshot")]
-    pub fn capture_current_framebuffer_snapshot(&self) -> PlatformResult<()> {
+    pub fn capture_current_framebuffer_snapshot(&self) -> PlatformResult<FramebufferAudit> {
         if self.frame_started.is_some() {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
@@ -296,7 +309,7 @@ impl<
     }
 
     #[cfg(feature = "framebuffer-snapshot")]
-    fn save_framebuffer_snapshot(&self) -> PlatformResult<()> {
+    fn save_framebuffer_snapshot(&self) -> PlatformResult<FramebufferAudit> {
         use crate::framebuffer_snapshot::{SNAPSHOT_HEADER, SNAPSHOT_PATH};
 
         let mut display_buffer = ptr::null_mut::<c_void>();
@@ -393,13 +406,24 @@ impl<
         write_result?;
         close_result?;
         psp::dprintln!(
-            "RUSTCRAFT_FRAMEBUFFER_SNAPSHOT path={} width={} height={} stride={} format=psm5650",
+            "RUSTCRAFT_FRAMEBUFFER_SNAPSHOT path={} width={} height={} stride={} format=psm5650 expected_offset={} actual_offset={} draw_offset={} command_bytes={}",
             SNAPSHOT_PATH,
             SCREEN_WIDTH,
             SCREEN_HEIGHT,
-            FRAME_STRIDE
+            FRAME_STRIDE,
+            self.display_offset,
+            display_offset,
+            self.draw_offset,
+            self.last_command_list_bytes
         );
-        Ok(())
+        Ok(FramebufferAudit {
+            expected_display_offset: self.display_offset,
+            actual_display_offset: display_offset,
+            draw_offset: self.draw_offset,
+            buffer_width_pixels: buffer_width,
+            pixel_format,
+            last_command_list_bytes: self.last_command_list_bytes,
+        })
     }
 
     fn initialize_gu(&mut self) {
@@ -801,7 +825,7 @@ impl<
         // let the next render pass overwrite the still-displayed surface.
         unsafe {
             let list_bytes = sys::sceGuFinish();
-            #[cfg(feature = "render-stats")]
+            #[cfg(any(feature = "render-stats", feature = "framebuffer-snapshot"))]
             {
                 self.last_command_list_bytes = list_bytes;
             }
