@@ -546,6 +546,8 @@ impl ChunkMesh {
                     let block_id = state.legacy_id().raw();
                     let is_translucent_glass = block_id == 20;
                     let is_translucent_ice = block_id == 79;
+                    let ao_enabled = shape.is_full() && legacy_ambient_occlusion_enabled(block_id);
+                    let mut ao_neighborhood = None;
 
                     for face in BlockFace::ALL {
                         for plane in face.planes() {
@@ -621,6 +623,22 @@ impl ChunkMesh {
                             } else {
                                 light_color
                             };
+                            let ambient_occlusion = if ao_enabled {
+                                let samples = match ao_neighborhood {
+                                    Some(samples) => samples,
+                                    None => {
+                                        let samples = sample_ambient_occlusion_neighborhood(
+                                            &mesh_world,
+                                            block,
+                                        )?;
+                                        ao_neighborhood = Some(samples);
+                                        samples
+                                    }
+                                };
+                                Some(sample_face_ambient_occlusion(samples, face))
+                            } else {
+                                None
+                            };
 
                             let context = BlockMeshContext {
                                 block,
@@ -638,6 +656,7 @@ impl ChunkMesh {
                                     face,
                                     plane,
                                     visible,
+                                    ambient_occlusion,
                                 )?;
                             } else {
                                 let pass_budget = vertex_budget.saturating_sub(
@@ -650,6 +669,7 @@ impl ChunkMesh {
                                     face,
                                     plane,
                                     visible,
+                                    ambient_occlusion,
                                 )?;
                             }
                         }
@@ -1203,6 +1223,90 @@ fn sample_face_lightmap(
         }
         Err(error) => Err(error),
     }
+}
+
+#[derive(Clone, Copy)]
+struct AmbientOcclusionNeighborhood {
+    solid_bits: u32,
+}
+
+impl AmbientOcclusionNeighborhood {
+    fn is_solid(self, (dx, dy, dz): (i32, i32, i32)) -> bool {
+        debug_assert!((-1..=1).contains(&dx));
+        debug_assert!((-1..=1).contains(&dy));
+        debug_assert!((-1..=1).contains(&dz));
+        let index = ((dy + 1) * 9 + (dz + 1) * 3 + dx + 1) as u32;
+        self.solid_bits & (1 << index) != 0
+    }
+}
+
+fn sample_ambient_occlusion_neighborhood(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+) -> Result<AmbientOcclusionNeighborhood, ChunkMeshError> {
+    let mut samples = AmbientOcclusionNeighborhood { solid_bits: 0 };
+    for dy in -1..=1 {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let position = block
+                    .offset_checked(dx, dy, dz)
+                    .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+                let is_solid = match world.block(position) {
+                    BlockQuery::Loaded(state) => {
+                        legacy_block_is_solid_for_ambient_occlusion(state.legacy_id().raw())
+                    }
+                    BlockQuery::Unloaded | BlockQuery::OutOfBounds => false,
+                    BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+                };
+                if is_solid {
+                    let index = ((dy + 1) * 9 + (dz + 1) * 3 + dx + 1) as u32;
+                    samples.solid_bits |= 1 << index;
+                }
+            }
+        }
+    }
+    Ok(samples)
+}
+
+fn sample_face_ambient_occlusion(
+    samples: AmbientOcclusionNeighborhood,
+    face: BlockFace,
+) -> [f32; 4] {
+    let normal = face.offset();
+    let (u_axis, v_axis) = face.tile_axes();
+    let mut shades = [1.0; 4];
+    for (index, (u, v)) in [(0_u8, 0_u8), (1, 0), (1, 1), (0, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut u_offset = [0; 3];
+        let mut v_offset = [0; 3];
+        u_offset[u_axis] = if u == 0 { -1 } else { 1 };
+        v_offset[v_axis] = if v == 0 { -1 } else { 1 };
+        let side_u = add_offsets(normal, u_offset);
+        let side_v = add_offsets(normal, v_offset);
+        let diagonal = add_offsets(side_u, v_offset);
+        let solid_samples = u8::from(samples.is_solid(normal))
+            + u8::from(samples.is_solid(side_u))
+            + u8::from(samples.is_solid(side_v))
+            + u8::from(samples.is_solid(diagonal));
+        shades[index] = 1.0 - f32::from(solid_samples) * 0.2;
+    }
+    shades
+}
+
+const fn add_offsets(left: (i32, i32, i32), right: [i32; 3]) -> (i32, i32, i32) {
+    (left.0 + right[0], left.1 + right[1], left.2 + right[2])
+}
+
+fn interpolate_face_ambient_occlusion(shades: [f32; 4], u: f32, v: f32) -> f32 {
+    shades[0] * (1.0 - u) * (1.0 - v)
+        + shades[1] * u * (1.0 - v)
+        + shades[2] * u * v
+        + shades[3] * (1.0 - u) * v
 }
 
 fn fingerprint_lightmap(lightmap: Option<&[u32; 256]>) -> u64 {
@@ -3003,6 +3107,7 @@ fn append_visible_rectangles(
     face: BlockFace,
     plane: u8,
     mut visible: [[bool; 2]; 2],
+    ambient_occlusion: Option<[f32; 4]>,
 ) -> Result<(), ChunkMeshError> {
     for v0 in 0..2 {
         for u0 in 0..2 {
@@ -3031,6 +3136,7 @@ fn append_visible_rectangles(
                 face,
                 plane,
                 (u0, u0 + width, v0, v0 + height),
+                ambient_occlusion,
             )?;
         }
     }
@@ -3044,6 +3150,7 @@ fn append_face_rect(
     face: BlockFace,
     plane: u8,
     (u0, u1, v0, v1): (usize, usize, usize, usize),
+    ambient_occlusion: Option<[f32; 4]>,
 ) -> Result<(), ChunkMeshError> {
     let new_len = vertices
         .len()
@@ -3106,6 +3213,7 @@ fn append_face_rect(
     let u_extent = u1 - u0;
     let v_extent = v1 - v0;
     let face_color = legacy_face_shade(face);
+    let (u_axis, v_axis) = face.tile_axes();
     // Chunk-face positions use v=0 at the block's lower edge, while the
     // atlas is uploaded in top-to-bottom image row order (GU v=0 samples its
     // first row). Reverse V here so a block's upper edge samples the texture's
@@ -3127,7 +3235,15 @@ fn append_face_rect(
             ],
             uv,
             texture,
-            color: multiply_vertex_color(face_color, context.light_color),
+            color: multiply_vertex_color(
+                ambient_occlusion.map_or(face_color, |shades| {
+                    shade_color(
+                        face_color,
+                        interpolate_face_ambient_occlusion(shades, corner[u_axis], corner[v_axis]),
+                    )
+                }),
+                context.light_color,
+            ),
         });
     }
     Ok(())
@@ -3141,6 +3257,93 @@ const fn legacy_face_shade(face: BlockFace) -> u32 {
         BlockFace::Up => 0xffff_ffff,
         BlockFace::West | BlockFace::East => 0xff99_9999,
         BlockFace::North | BlockFace::South => 0xffcc_cccc,
+    }
+}
+
+/// Matches the original 1.5.2 `Block.IS_TRANSLUCENT` dispatch flag: when it is
+/// false and ambient occlusion is enabled, normal full cubes use the minimum
+/// AO path. Partial source shapes are still deferred to the maximum-AO path.
+const fn legacy_ambient_occlusion_enabled(id: u16) -> bool {
+    !matches!(
+        id,
+        0 | 6 | 27..=28 | 31..=32 | 37..=40 | 50..=51 | 55 | 59 | 65..=66 | 69 | 75..=78 | 83
+            | 90 | 93..=94 | 104..=106 | 111 | 115 | 119 | 127 | 131..=132 | 140..=144
+            | 149..=150 | 157
+    )
+}
+
+/// Legacy `Block.isSolid(id)` registry behavior used by WorldView's solid-block
+/// query and consequently by Block.getAmbientOcclusionLight.
+const fn legacy_block_is_solid_for_ambient_occlusion(id: u16) -> bool {
+    matches!(
+        id,
+        1..=5
+            | 7
+            | 12..=17
+            | 19
+            | 21..=25
+            | 35
+            | 41..=43
+            | 45
+            | 47..=49
+            | 52
+            | 56..=58
+            | 61..=62
+            | 73..=74
+            | 80
+            | 82
+            | 84
+            | 86..=88
+            | 91
+            | 95
+            | 97..=100
+            | 103
+            | 110
+            | 112
+            | 120..=121
+            | 123..=125
+            | 129
+            | 133
+            | 137
+            | 153
+            | 155
+            | 158
+    )
+}
+
+#[cfg(test)]
+mod ambient_occlusion_registry_tests {
+    use super::{legacy_ambient_occlusion_enabled, legacy_block_is_solid_for_ambient_occlusion};
+
+    const JAVA_152_SOLID_BLOCK_MASK: [u64; 4] = [
+        0x6713_ae08_03eb_f0be,
+        0x3b01_409e_89d5_0600,
+        0x0000_0000_4a00_0222,
+        0x0000_0000_0000_0000,
+    ];
+    const JAVA_152_AO_ENABLED_MASK: [u64; 4] = [
+        0xf773_fe1e_67ff_ffbe,
+        0x7f77_78ff_9bf7_87d9,
+        0xffff_ffff_df9e_0fe7,
+        0xffff_ffff_ffff_ffff,
+    ];
+
+    #[test]
+    fn ambient_occlusion_block_flags_match_java_152_ids_zero_through_255() {
+        for id in 0_u16..=255 {
+            let word = usize::from(id / 64);
+            let bit = 1_u64 << (id % 64);
+            assert_eq!(
+                legacy_block_is_solid_for_ambient_occlusion(id),
+                JAVA_152_SOLID_BLOCK_MASK[word] & bit != 0,
+                "Block.isSolid for legacy ID {id}"
+            );
+            assert_eq!(
+                legacy_ambient_occlusion_enabled(id),
+                JAVA_152_AO_ENABLED_MASK[word] & bit != 0,
+                "AO source eligibility for legacy ID {id}"
+            );
+        }
     }
 }
 

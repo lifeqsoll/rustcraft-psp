@@ -3158,6 +3158,122 @@ fn full_cube_mesh_samples_light_from_the_adjacent_cell_for_each_face() {
 }
 
 #[test]
+fn full_cube_ambient_occlusion_darkens_only_the_occluded_corner() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+    )
+    .unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(1))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(2, 2, 2), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let lightmap = [0xffff_ffff; 256];
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+
+    // The center block's top face is face 3 in the original face order.
+    // Vertex 2 is the (+X,+Z) corner, whose diagonal AO sample is the second cube.
+    assert_eq!(mesh.vertices()[3 * 6 + 2].position, [2.0, 2.0, 2.0]);
+    assert_eq!(mesh.vertices()[3 * 6 + 2].color, 0xffcc_cccc);
+    assert_eq!(mesh.vertices()[3 * 6 + 1].color, 0xffff_ffff);
+    assert_eq!(mesh.vertices()[11].color, 0xff7a_7a7a);
+    assert_eq!(mesh.vertices()[5 * 6 + 2].color, 0xffa3_a3a3);
+}
+
+#[test]
+fn full_cube_ambient_occlusion_averages_two_side_occluders_at_corner() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+    )
+    .unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for block in [
+        BlockPos::new(1, 1, 1),
+        BlockPos::new(2, 2, 1),
+        BlockPos::new(1, 2, 2),
+    ] {
+        chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+    }
+    make_ready(&mut chunks, handle);
+
+    let lightmap = [0xffff_ffff; 256];
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+    assert_eq!(mesh.vertices()[3 * 6 + 2].color, 0xff99_9999);
+}
+
+#[test]
+fn diagonal_chunk_occluder_darkens_and_invalidates_full_cube_ambient_occlusion() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(2, 2, 16384, 2)).unwrap();
+    let owner = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let diagonal = chunks.request_chunk(ChunkPos::new(1, 1)).unwrap();
+    let block = BlockPos::new(15, 1, 15);
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+    let diagonal_corner = BlockPos::new(16, 2, 16);
+    chunks
+        .set_block(diagonal_corner, BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, owner);
+    make_ready(&mut chunks, diagonal);
+
+    let mesh = ChunkMesh::build(&chunks, owner, 0, 4096).unwrap();
+    assert_eq!(mesh.vertices()[3 * 6 + 2].color, 0xffcc_cccc);
+    assert!(!mesh.is_stale(&chunks));
+
+    chunks
+        .set_block(diagonal_corner, BlockState::from_raw(0))
+        .unwrap();
+    assert!(mesh.is_stale(&chunks));
+}
+
+#[test]
+fn full_cube_top_corner_ambient_occlusion_matches_all_java_sample_masks() {
+    let occluders = [
+        BlockPos::new(2, 2, 1),
+        BlockPos::new(1, 2, 2),
+        BlockPos::new(2, 2, 2),
+    ];
+    let expected_colors = [
+        0xffff_ffff,
+        0xffcc_cccc,
+        0xffcc_cccc,
+        0xff99_9999,
+        0xffcc_cccc,
+        0xff99_9999,
+        0xff99_9999,
+        0xff66_6666,
+    ];
+
+    for mask in 0_u8..8 {
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+        )
+        .unwrap();
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        chunks
+            .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(1))
+            .unwrap();
+        for (bit, block) in occluders.iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                chunks.set_block(*block, BlockState::from_raw(1)).unwrap();
+            }
+        }
+        make_ready(&mut chunks, handle);
+
+        let lightmap = [0xffff_ffff; 256];
+        let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+        assert_eq!(
+            mesh.vertices()[3 * 6 + 2].color,
+            expected_colors[usize::from(mask)],
+            "top (+X,+Z) corner with sample mask {mask:03b}"
+        );
+    }
+}
+
+#[test]
 fn full_cube_mesh_tracks_neighbor_chunk_light_revision() {
     let mut chunks = ChunkStore::new(
         ChunkStoreConfig::new(2, 2, 8192, 1).with_light_budget(2, LIGHT_NIBBLE_BYTES * 4),
