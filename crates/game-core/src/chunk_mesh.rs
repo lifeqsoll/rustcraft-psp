@@ -1053,7 +1053,7 @@ fn fence_connects_to(
     match world.block(neighbor) {
         BlockQuery::Loaded(state) => {
             let id = state.legacy_id().raw();
-            Ok(id == fence_id || id == 107 || pane_neighbor_is_opaque(id))
+            Ok(id == fence_id || id == 107 || legacy_neighbor_occlusion_heuristic(id))
         }
         BlockQuery::Unloaded | BlockQuery::OutOfBounds => Ok(false),
         BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
@@ -1268,7 +1268,7 @@ fn legacy_block_is_solid_render(id: u16) -> bool {
 
 #[cfg(test)]
 mod snow_solid_render_tests {
-    use super::{BlockState, snow_neighbor_is_normal_cube};
+    use super::{BlockState, pane_neighbor_connects, snow_neighbor_is_normal_cube};
 
     const JAVA_1_5_2_SOLID_RENDER_IDS: &[u16] = &[
         1, 2, 3, 4, 5, 7, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 35, 41, 42, 43, 45,
@@ -1287,6 +1287,18 @@ mod snow_solid_render_tests {
                     expected,
                     "legacy block ID {id}, metadata {metadata}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn pane_neighbor_connectivity_matches_the_java_152_registry() {
+        for pane_id in [101_u16, 102] {
+            for id in 0_u16..=255 {
+                let expected =
+                    id == pane_id || id == 20 || JAVA_1_5_2_SOLID_RENDER_IDS.contains(&id);
+                let actual = pane_neighbor_connects(pane_id, id);
+                assert_eq!(actual, expected, "pane ID {pane_id}, neighbor ID {id}");
             }
         }
     }
@@ -1410,7 +1422,7 @@ fn pane_connects_to(
     match world.block(neighbor) {
         BlockQuery::Loaded(state) => {
             let id = state.legacy_id().raw();
-            Ok(id == pane_id || id == 20 || pane_neighbor_is_opaque(id))
+            Ok(pane_neighbor_connects(pane_id, id))
         }
         BlockQuery::Unloaded | BlockQuery::OutOfBounds => Ok(false),
         BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
@@ -1442,7 +1454,11 @@ fn pane_bounds_for_world(
     Ok((min, max))
 }
 
-fn pane_neighbor_is_opaque(id: u16) -> bool {
+fn pane_neighbor_connects(pane_id: u16, neighbor_id: u16) -> bool {
+    neighbor_id == pane_id || neighbor_id == 20 || legacy_block_is_solid_render(neighbor_id)
+}
+
+fn legacy_neighbor_occlusion_heuristic(id: u16) -> bool {
     matches!(
         id,
         1..=5
@@ -1478,7 +1494,7 @@ fn pane_face_occluded(
     match world.block(neighbor) {
         BlockQuery::Loaded(state) => {
             let id = state.legacy_id().raw();
-            Ok(id == pane_id || pane_neighbor_is_opaque(id))
+            Ok(id == pane_id || legacy_neighbor_occlusion_heuristic(id))
         }
         BlockQuery::Unloaded => Ok(false),
         BlockQuery::OutOfBounds => Ok(true),
