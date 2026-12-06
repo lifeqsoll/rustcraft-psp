@@ -491,11 +491,24 @@ fn identical_adjacent_panes_connect_without_an_internal_end_face() {
 }
 
 #[test]
-fn vertically_adjacent_panes_keep_shared_faces_against_non_solid_render_neighbors() {
+fn vertically_adjacent_same_panes_cull_shared_faces_like_java_152() {
     let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 101), (BlockPos::new(1, 2, 1), 101)])
         .expect("vertically adjacent legacy panes must mesh");
 
-    assert_eq!(mesh.cutout_vertices().len(), 72);
+    assert_eq!(mesh.cutout_vertices().len(), 60);
+}
+
+#[test]
+fn pane_top_face_culling_respects_solid_render_neighbors() {
+    let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 101), (BlockPos::new(1, 2, 1), 1)])
+        .expect("legacy pane next to a solid-render block must mesh");
+    let pane_vertices = mesh
+        .cutout_vertices()
+        .iter()
+        .filter(|vertex| vertex.texture as u8 == 91)
+        .count();
+
+    assert_eq!(pane_vertices, 30);
 }
 
 #[test]
