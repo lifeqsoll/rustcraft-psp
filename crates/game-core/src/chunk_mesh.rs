@@ -813,13 +813,6 @@ impl FluidKind {
             Self::Lava => TextureTile::LavaFlow,
         }
     }
-
-    const fn color(self) -> u32 {
-        match self {
-            Self::Water => 0xff3f_76e4,
-            Self::Lava => 0xffff_ffff,
-        }
-    }
 }
 
 fn append_fluid_mesh(
@@ -873,7 +866,10 @@ fn append_fluid_mesh(
         (block.y - origin.y) as f32,
         (block.z - origin.z) as f32,
     ];
-    let color = kind.color();
+    // Java 1.5.2 emits white fluid vertex colors; the original atlas supplies
+    // the water blue and lava orange. Keep face shading and sampled light as
+    // separate multipliers so fluid textures are not tinted a second time.
+    let color = 0xffff_ffff;
 
     if visible[fluid_face_index(BlockFace::Up)] {
         let flow = fluid_flow_angle(world, block, state, kind)?;

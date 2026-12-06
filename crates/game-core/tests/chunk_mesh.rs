@@ -148,7 +148,7 @@ fn make_ready(chunks: &mut ChunkStore, handle: ChunkHandle) {
 type FluidOraclePlacement = (i32, i32, i32, u16);
 type FluidOracleCase = (&'static str, &'static [FluidOraclePlacement]);
 
-fn java_152_liquid_vertices(case: &str) -> Vec<[f32; 5]> {
+fn java_152_liquid_vertices(case: &str) -> Vec<[f32; 8]> {
     let mut vertices = Vec::new();
     let mut expected_count = None;
     for line in include_str!("fixtures/mc152_fluid_mesh_vertices_v1.tsv").lines() {
@@ -171,7 +171,10 @@ fn java_152_liquid_vertices(case: &str) -> Vec<[f32; 5]> {
                 let z = fields.next().expect("z").parse().expect("valid z");
                 let u = fields.next().expect("u").parse().expect("valid u");
                 let v = fields.next().expect("v").parse().expect("valid v");
-                vertices.push([x, y, z, u, v]);
+                let red = fields.next().expect("red").parse().expect("valid red");
+                let green = fields.next().expect("green").parse().expect("valid green");
+                let blue = fields.next().expect("blue").parse().expect("valid blue");
+                vertices.push([x, y, z, u, v, red, green, blue]);
             }
             _ => {}
         }
@@ -1677,6 +1680,22 @@ fn approximate_vertex_sets(vertices: &[[f32; 5]]) -> Vec<[f32; 5]> {
     unique
 }
 
+fn approximate_shaded_vertex_sets(vertices: &[[f32; 8]]) -> Vec<[f32; 8]> {
+    const EPSILON: f32 = 0.000_1;
+    let mut unique = Vec::new();
+    for &vertex in vertices {
+        if !unique.iter().any(|known: &[f32; 8]| {
+            known
+                .iter()
+                .zip(vertex)
+                .all(|(left, right)| (left - right).abs() <= EPSILON)
+        }) {
+            unique.push(vertex);
+        }
+    }
+    unique
+}
+
 #[test]
 fn liquid_mesh_vertices_match_the_minecraft_152_render_oracle() {
     let cases: [FluidOracleCase; 11] = [
@@ -1738,20 +1757,65 @@ fn liquid_mesh_vertices_match_the_minecraft_152_render_oracle() {
                     vertex.position[2],
                     vertex.uv[0],
                     vertex.uv[1],
+                    ((vertex.color >> 16) & 0xff) as f32 / 255.0,
+                    ((vertex.color >> 8) & 0xff) as f32 / 255.0,
+                    (vertex.color & 0xff) as f32 / 255.0,
                 ]
             })
             .collect();
         let java_vertices: Vec<_> = java_vertices
             .iter()
-            .map(|vertex| [vertex[0], vertex[1] - 64.0, vertex[2], vertex[3], vertex[4]])
+            .map(|vertex| {
+                [
+                    vertex[0],
+                    vertex[1] - 64.0,
+                    vertex[2],
+                    vertex[3],
+                    vertex[4],
+                    vertex[5],
+                    vertex[6],
+                    vertex[7],
+                ]
+            })
             .collect();
-        let rust_unique = approximate_vertex_sets(&rust_vertices);
-        let java_unique = approximate_vertex_sets(&java_vertices);
+        let rust_positions_uv: Vec<_> = rust_vertices
+            .iter()
+            .map(|vertex| [vertex[0], vertex[1], vertex[2], vertex[3], vertex[4]])
+            .collect();
+        let java_positions_uv: Vec<_> = java_vertices
+            .iter()
+            .map(|vertex| [vertex[0], vertex[1], vertex[2], vertex[3], vertex[4]])
+            .collect();
+        let rust_unique = approximate_vertex_sets(&rust_positions_uv);
+        let java_unique = approximate_vertex_sets(&java_positions_uv);
+        let rust_shaded_unique = approximate_shaded_vertex_sets(&rust_vertices);
+        let java_shaded_unique = approximate_shaded_vertex_sets(&java_vertices);
         assert_eq!(
             rust_unique.len(),
             java_unique.len(),
             "{case}: unique Rust/Java position+UV vertex count differs"
         );
+        assert_eq!(
+            rust_shaded_unique.len(),
+            java_shaded_unique.len(),
+            "{case}: unique Rust/Java shaded vertex count differs"
+        );
+        for expected in &java_shaded_unique {
+            let has_matching_color = rust_shaded_unique.iter().any(|actual| {
+                actual[..5]
+                    .iter()
+                    .zip(&expected[..5])
+                    .all(|(left, right)| (left - right).abs() <= 0.000_1)
+                    && actual[5..]
+                        .iter()
+                        .zip(&expected[5..])
+                        .all(|(left, right)| (left - right).abs() <= 1.0 / 255.0)
+            });
+            assert!(
+                has_matching_color,
+                "{case}: missing Java position/UV/color tuple {expected:?}"
+            );
+        }
         for expected in &java_unique {
             let nearest = rust_unique.iter().min_by(|left, right| {
                 let left_distance = left
@@ -3098,6 +3162,54 @@ fn lightmapped_chunk_mesh_samples_both_chunk_light_channels_and_keeps_face_shadi
     assert!(
         mesh.is_stale(&chunks),
         "light changes invalidate tinted mesh data"
+    );
+}
+
+#[test]
+fn liquid_mesh_uses_chunk_light_channels_and_rebuilds_after_light_changes() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+    )
+    .unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let block = BlockPos::new(1, 1, 1);
+    chunks.set_block(block, BlockState::from_raw(9)).unwrap();
+
+    let mut block_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let packed_index = block.local().section_index();
+    block_light[packed_index / 2] |= 15 << ((packed_index % 2) * 4);
+    sky_light[packed_index / 2] |= 15 << ((packed_index % 2) * 4);
+    chunks
+        .replace_section_lights(handle, 0, &block_light, &sky_light)
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mut lightmap = [0xff00_0000; 256];
+    lightmap[15 * 16 + 15] = 0xff80_6040;
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+    assert_eq!(mesh.translucent_vertices().len(), 36);
+    assert!(
+        mesh.translucent_vertices()[..6]
+            .iter()
+            .all(|vertex| vertex.color == 0xff80_6040)
+    );
+    assert!(!mesh.is_stale(&chunks));
+
+    block_light[packed_index / 2] = (block_light[packed_index / 2]
+        & !(0x0f << ((packed_index % 2) * 4)))
+        | (7 << ((packed_index % 2) * 4));
+    chunks
+        .replace_section_lights(handle, 0, &block_light, &sky_light)
+        .unwrap();
+    assert!(mesh.is_stale(&chunks));
+
+    lightmap[15 * 16 + 7] = 0xff40_3020;
+    let rebuilt = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+    assert!(
+        rebuilt.translucent_vertices()[..6]
+            .iter()
+            .all(|vertex| vertex.color == 0xff40_3020)
     );
 }
 
