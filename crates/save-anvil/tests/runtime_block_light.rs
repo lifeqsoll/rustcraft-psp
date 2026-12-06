@@ -1,7 +1,10 @@
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig, LIGHT_NIBBLE_BYTES};
 use rustcraft_core::world::{BlockPos, ChunkPos};
-use rustcraft_save_anvil::rebuild_resident_chunk_block_light;
+use rustcraft_save_anvil::{
+    ResidentBlockLightRebuild, legacy_152_block_light_properties,
+    rebuild_resident_chunk_block_light,
+};
 
 fn ready_store_with(block_id: u16) -> (ChunkStore, rustcraft_core::chunks::ChunkHandle) {
     let mut chunks = ChunkStore::new(
@@ -68,5 +71,63 @@ fn unsupported_registered_block_fails_before_returning_partial_lighting() {
     assert_eq!(
         chunks.section_light(handle, 0, rustcraft_core::chunks::LightChannel::Sky, 0),
         Ok(15)
+    );
+}
+
+#[test]
+fn resident_rebuild_can_relight_skylight_with_a_per_step_budget() {
+    let (mut chunks, handle) = ready_store_with(0);
+    for z in 0..16 {
+        for x in 0..16 {
+            if (x, z) != (8, 8) {
+                chunks
+                    .set_block(BlockPos::new(x, 8, z), BlockState::from_raw(1))
+                    .unwrap();
+            }
+        }
+    }
+    let opacity = core::array::from_fn(|id| {
+        legacy_152_block_light_properties(id as u16)
+            .map_or(0, |properties| properties.light_opacity)
+    });
+    let run_rebuild = |chunks: &ChunkStore, handle| {
+        let mut rebuild =
+            ResidentBlockLightRebuild::new_with_skylight(chunks, &[handle], &opacity).unwrap();
+        let mut total_operations = 0;
+        loop {
+            let progress = rebuild.step(chunks, 64).unwrap();
+            assert!(progress.processed_operations <= 64);
+            total_operations += progress.processed_operations;
+            if progress.complete {
+                break;
+            }
+            assert!(progress.processed_operations > 0);
+        }
+        assert!(total_operations > 64);
+        rebuild.finish().unwrap()
+    };
+    let below = 7 * 16 * 16 + 8 * 16 + 8;
+    let above = 9 * 16 * 16 + 8 * 16 + 8;
+
+    let opened = run_rebuild(&chunks, handle);
+    assert_eq!(opened[0].sections[0].sky_light[below / 2] & 0x0f, 15);
+    assert_eq!(opened[0].sections[0].sky_light[above / 2] & 0x0f, 15);
+
+    chunks
+        .set_block(BlockPos::new(8, 8, 8), BlockState::from_raw(1))
+        .unwrap();
+    let closed = run_rebuild(&chunks, handle);
+    assert_eq!(closed[0].sections[0].sky_light[below / 2] & 0x0f, 0);
+
+    chunks
+        .set_block(BlockPos::new(8, 8, 8), BlockState::from_raw(0))
+        .unwrap();
+    let reopened = run_rebuild(&chunks, handle);
+    assert_eq!(reopened[0].sections[0].sky_light[below / 2] & 0x0f, 15);
+    assert!(
+        reopened[0].sections[0]
+            .block_light
+            .iter()
+            .all(|&value| value == 0)
     );
 }

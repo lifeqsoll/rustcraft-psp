@@ -8,14 +8,14 @@ fn resolve_save_profile(
         (Some(profile), _) => profile,
         (None, false) => "RUSTCFT1",
         (None, true) => {
-            return Err("RUSTCRAFT_SAVE_PROFILE must be explicit for framebuffer-snapshot builds")
+            return Err("RUSTCRAFT_SAVE_PROFILE must be explicit for framebuffer-snapshot builds");
         }
     };
     if profile.is_empty()
         || profile.len() > 32
-        || !profile
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-')
+        || !profile.bytes().all(|byte| {
+            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
     {
         return Err("save profile must be one safe ASCII directory name");
     }

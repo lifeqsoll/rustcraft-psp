@@ -3,7 +3,8 @@
 use crate::{
     ChunkExportError, LegacyBlockLightChunkAccess, LegacyBlockLightError, LegacyBlockLightPhase,
     LegacyBlockLightProgress, LegacyBlockLightRebuild, LegacyChunkBlockArrays,
-    LegacySectionBlockArrays, LegacySectionLightArrays,
+    LegacySectionBlockArrays, LegacySectionLightArrays, LegacySkylightChunkAccess,
+    LegacySkylightError, LegacySkylightPhase, LegacySkylightRebuild,
 };
 use alloc::vec::Vec;
 use rustcraft_core::chunks::{
@@ -17,6 +18,7 @@ use rustcraft_core::world::BlockPos;
 pub enum ResidentBlockLightError {
     Export(ChunkExportError),
     Propagation(LegacyBlockLightError),
+    Skylight(LegacySkylightError),
     AllocationFailed,
     InvalidSectionSet,
     RebuildIncomplete,
@@ -71,10 +73,31 @@ impl LegacyBlockLightChunkAccess for ResidentBlockLightWorkspace {
     }
 }
 
+impl LegacySkylightChunkAccess for ResidentBlockLightWorkspace {
+    fn chunk_count(&self) -> usize {
+        self.handles.len()
+    }
+
+    fn block_arrays(&self, chunk_index: usize) -> &LegacyChunkBlockArrays {
+        &self.block_arrays[chunk_index]
+    }
+
+    fn lighting_arrays(&self, chunk_index: usize) -> &[LegacySectionLightArrays] {
+        &self.lighting_arrays[chunk_index]
+    }
+
+    fn lighting_arrays_mut(&mut self, chunk_index: usize) -> &mut [LegacySectionLightArrays] {
+        &mut self.lighting_arrays[chunk_index]
+    }
+}
+
 /// Cooperative rebuild that owns its snapshots until the caller commits them.
 pub struct ResidentBlockLightRebuild {
     workspace: ResidentBlockLightWorkspace,
     rebuild: Option<LegacyBlockLightRebuild>,
+    skylight: Option<LegacySkylightRebuild>,
+    skylight_opacity: Option<[u8; 4096]>,
+    block_rebuild_complete: bool,
     snapshot_phase: ResidentSnapshotPhase,
     snapshot_chunk: usize,
     snapshot_section_y: usize,
@@ -95,6 +118,24 @@ impl ResidentBlockLightRebuild {
         chunks: &ChunkStore,
         handles: &[ChunkHandle],
     ) -> Result<Self, ResidentBlockLightError> {
+        Self::new_inner(chunks, handles, None)
+    }
+
+    /// Rebuild BlockLight and then SkyLight from the same revision-checked
+    /// resident snapshot under one per-step operation budget.
+    pub fn new_with_skylight(
+        chunks: &ChunkStore,
+        handles: &[ChunkHandle],
+        opacity_by_block_id: &[u8; 4096],
+    ) -> Result<Self, ResidentBlockLightError> {
+        Self::new_inner(chunks, handles, Some(*opacity_by_block_id))
+    }
+
+    fn new_inner(
+        chunks: &ChunkStore,
+        handles: &[ChunkHandle],
+        skylight_opacity: Option<[u8; 4096]>,
+    ) -> Result<Self, ResidentBlockLightError> {
         let workspace = resident_block_light_workspace(chunks, handles)?;
         let snapshot_phase = if handles.is_empty() {
             ResidentSnapshotPhase::Complete
@@ -104,6 +145,9 @@ impl ResidentBlockLightRebuild {
         Ok(Self {
             workspace,
             rebuild: None,
+            skylight: None,
+            skylight_opacity,
+            block_rebuild_complete: false,
             snapshot_phase,
             snapshot_chunk: 0,
             snapshot_section_y: 0,
@@ -114,7 +158,18 @@ impl ResidentBlockLightRebuild {
     }
 
     pub const fn is_complete(&self) -> bool {
-        matches!(self.rebuild.as_ref(), Some(rebuild) if rebuild.is_complete())
+        if !self.block_rebuild_complete
+            && !matches!(self.rebuild.as_ref(), Some(rebuild) if rebuild.is_complete())
+        {
+            return false;
+        }
+        if self.skylight_opacity.is_some() {
+            return false;
+        }
+        match self.skylight.as_ref() {
+            Some(rebuild) => rebuild.is_complete(),
+            None => true,
+        }
     }
 
     pub fn step(
@@ -231,7 +286,9 @@ impl ResidentBlockLightRebuild {
             }
         }
 
-        if let Some(rebuild) = self.rebuild.as_mut() {
+        if !self.block_rebuild_complete
+            && let Some(rebuild) = self.rebuild.as_mut()
+        {
             let progress = rebuild
                 .step(
                     &mut self.workspace,
@@ -240,10 +297,57 @@ impl ResidentBlockLightRebuild {
                 .map_err(ResidentBlockLightError::Propagation)?;
             processed_operations =
                 processed_operations.saturating_add(progress.processed_operations);
+            if progress.complete {
+                // The two rebuilders use similarly sized bounded queues. Drop
+                // BlockLight scratch before reserving SkyLight scratch.
+                self.block_rebuild_complete = true;
+                self.rebuild = None;
+            } else {
+                return Ok(LegacyBlockLightProgress {
+                    phase: progress.phase,
+                    processed_operations,
+                    complete: false,
+                });
+            }
+        }
+
+        if self.block_rebuild_complete {
+            if self.skylight.is_none()
+                && let Some(opacity_by_block_id) = self.skylight_opacity.take()
+            {
+                self.skylight = Some(
+                    LegacySkylightRebuild::new(&self.workspace, &opacity_by_block_id)
+                        .map_err(ResidentBlockLightError::Skylight)?,
+                );
+            }
+            if let Some(rebuild) = self.skylight.as_mut() {
+                let progress = rebuild
+                    .step(
+                        &mut self.workspace,
+                        operation_budget.saturating_sub(processed_operations),
+                    )
+                    .map_err(ResidentBlockLightError::Skylight)?;
+                processed_operations =
+                    processed_operations.saturating_add(progress.processed_operations);
+                let phase = match progress.phase {
+                    LegacySkylightPhase::RebuildColumns => LegacyBlockLightPhase::RebuildSkyColumns,
+                    LegacySkylightPhase::Seed => LegacyBlockLightPhase::SeedSkyLight,
+                    LegacySkylightPhase::Propagate => LegacyBlockLightPhase::PropagateSkyLight,
+                    LegacySkylightPhase::Complete => LegacyBlockLightPhase::Complete,
+                };
+                if progress.complete {
+                    self.skylight = None;
+                }
+                return Ok(LegacyBlockLightProgress {
+                    phase,
+                    processed_operations,
+                    complete: progress.complete && self.skylight_opacity.is_none(),
+                });
+            }
             return Ok(LegacyBlockLightProgress {
-                phase: progress.phase,
+                phase: LegacyBlockLightPhase::Complete,
                 processed_operations,
-                complete: progress.complete,
+                complete: true,
             });
         }
 
@@ -260,21 +364,25 @@ impl ResidentBlockLightRebuild {
 
     /// Approximate owned heap capacity for the PSP runtime quota tracker.
     pub fn memory_bytes(&self) -> usize {
-        self.workspace.memory_bytes().saturating_add(
-            self.rebuild
-                .as_ref()
-                .map_or(0, LegacyBlockLightRebuild::memory_bytes),
-        )
+        self.workspace
+            .memory_bytes()
+            .saturating_add(
+                self.rebuild
+                    .as_ref()
+                    .map_or(0, LegacyBlockLightRebuild::memory_bytes),
+            )
+            .saturating_add(
+                self.skylight
+                    .as_ref()
+                    .map_or(0, LegacySkylightRebuild::memory_bytes),
+            )
+            .saturating_add(self.skylight_opacity.as_ref().map_or(0, |_| 4096))
     }
 
     pub fn finish(self) -> Result<Vec<ResidentChunkBlockLight>, ResidentBlockLightError> {
         if !self.is_complete() {
             return Err(ResidentBlockLightError::RebuildIncomplete);
         }
-        let rebuild = self
-            .rebuild
-            .ok_or(ResidentBlockLightError::RebuildIncomplete)?;
-        drop(rebuild);
         let ResidentBlockLightWorkspace {
             handles,
             origins: _,

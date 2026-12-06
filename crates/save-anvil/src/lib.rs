@@ -76,7 +76,8 @@ pub use runtime_block_light::{
     rebuild_resident_chunks_block_light,
 };
 pub use sky_light::{
-    LegacySkylightChunk, LegacySkylightError, rebuild_legacy_skylight,
+    LegacySkylightChunk, LegacySkylightChunkAccess, LegacySkylightError, LegacySkylightPhase,
+    LegacySkylightProgress, LegacySkylightRebuild, rebuild_legacy_skylight,
     rebuild_legacy_skylight_chunks,
 };
 pub use transaction::{

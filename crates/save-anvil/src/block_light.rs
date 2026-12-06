@@ -94,6 +94,9 @@ pub enum LegacyBlockLightPhase {
     ClearLight,
     SeedEmitters,
     Propagate,
+    RebuildSkyColumns,
+    SeedSkyLight,
+    PropagateSkyLight,
     Complete,
 }
 
@@ -458,6 +461,11 @@ impl LegacyBlockLightRebuild {
                     processed_operations += 1;
                 }
                 LegacyBlockLightPhase::Complete => {}
+                LegacyBlockLightPhase::RebuildSkyColumns
+                | LegacyBlockLightPhase::SeedSkyLight
+                | LegacyBlockLightPhase::PropagateSkyLight => {
+                    return Err(LegacyBlockLightError::InvalidSectionSet);
+                }
             }
         }
 

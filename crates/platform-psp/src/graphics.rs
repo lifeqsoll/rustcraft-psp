@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::{ffi::c_void, mem::size_of, ptr};
 
+use crate::vram_address::{physical_address, uncached_pointer};
 use psp::{
     audio::{AudioChannel, AudioFormat},
     cache::dcache_writeback_range,
@@ -19,7 +20,6 @@ use rustcraft_platform_api::{
     RenderPassSequence, RenderVertex, Renderer, TextureBindingCache, TextureData, TextureFormat,
     TextureHandle, TextureRegionData,
 };
-use crate::vram_address::{physical_address, uncached_pointer};
 #[cfg(feature = "framebuffer-snapshot")]
 use rustcraft_platform_api::{OpenOptions, Storage, encode_u16_frame_top_down, write_all};
 
@@ -306,7 +306,10 @@ impl<
 
     /// Saves the next submitted world frame to the Memory Stick for display-path diagnosis.
     #[cfg(feature = "framebuffer-snapshot")]
-    pub fn capture_current_framebuffer_snapshot(&self, path: &str) -> PlatformResult<FramebufferAudit> {
+    pub fn capture_current_framebuffer_snapshot(
+        &self,
+        path: &str,
+    ) -> PlatformResult<FramebufferAudit> {
         if self.frame_started.is_some() {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }

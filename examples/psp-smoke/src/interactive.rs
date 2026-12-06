@@ -13,9 +13,7 @@ use rustcraft_core::{
         place_chunk_block, player_interaction_tick,
     },
     blocks::{BlockState, LegacyBlockId},
-    chunk_mesh::{
-        ChunkMesh, ChunkMeshError, ChunkMeshYRange, section_may_depend_on_block_edit,
-    },
+    chunk_mesh::{ChunkMesh, ChunkMeshError, ChunkMeshYRange, section_may_depend_on_block_edit},
     chunks::{
         BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
         DirtyLightScheduler, GenerationOutcome, LightChannel, LightSectionUpdate,
@@ -40,8 +38,7 @@ use rustcraft_core::{
     texture_atlas::{
         HOTBAR_BACKGROUND_RECT, HOTBAR_SELECTED_RECT, HOTBAR_SLOT_SPACING, HotbarBlockFace,
         LiquidTextureAnimation, TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH,
-        TextureTile,
-        project_legacy_152_item_block_vertex,
+        TextureTile, project_legacy_152_item_block_vertex,
     },
     world::{BlockPos, ChunkPos, RegionPos},
     world_weather::WorldWeather,
@@ -65,15 +62,13 @@ use rustcraft_save_anvil::{
     CachedRegion, ChunkImportError, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
     CreativeWorldSlots, LegacyChunkBlockArrays, LegacyChunkNbtMetadata, LegacyPlayerInventory,
     LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths,
-    LegacySectionBlockArrays, LegacySectionLightArrays, LegacyWorldData, LegacyWorldPaths,
-    LegacyWorldTime,
-    NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
-    ResidentBlockLightError, ResidentBlockLightRebuild, WorldDirectoryError,
-    build_legacy_chunk_nbt,
-    export_chunk_block_arrays, export_chunk_light_arrays, import_region_chunk,
-    legacy_152_block_light_properties, read_region_snapshot_recovering, rebuild_legacy_height_map,
-    rebuild_legacy_skylight, rebuild_legacy_skylight_chunks, region_cache_hit,
-    replace_region_cache, LegacySkylightChunk,
+    LegacySectionBlockArrays, LegacySectionLightArrays, LegacySkylightChunk, LegacyWorldData,
+    LegacyWorldPaths, LegacyWorldTime, NbtLimits, NbtString, RegionFile, RegionLimits,
+    RegionWriteLimits, ResidentBlockLightError, ResidentBlockLightRebuild, WorldDirectoryError,
+    build_legacy_chunk_nbt, export_chunk_block_arrays, export_chunk_light_arrays,
+    import_region_chunk, legacy_152_block_light_properties, read_region_snapshot_recovering,
+    rebuild_legacy_height_map, rebuild_legacy_skylight, rebuild_legacy_skylight_chunks,
+    region_cache_hit, replace_region_cache,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -485,6 +480,7 @@ struct InteractiveWorld {
     pending_mesh_build: Option<PendingMeshBuild>,
     pending_light_rebuild: Option<PendingLightRebuild>,
     light_scheduler: DirtyLightScheduler,
+    pending_skylight_centers: [Option<ChunkPos>; RESIDENT_CHUNKS],
     failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
     lightmap: [u32; 256],
 }
@@ -511,6 +507,7 @@ struct RuntimeLightReport {
     changed_positions: [Option<ChunkPos>; 9],
     changed_count: usize,
     skipped_unlit_edit: bool,
+    skylight_requested: bool,
     elapsed_us: Option<u64>,
     operations: usize,
     result: Result<(), RuntimeLightError>,
@@ -526,6 +523,7 @@ struct PendingLightRebuild {
     light_revisions: [u64; 9],
     captured_dirty: [(ChunkHandle, u16); 9],
     count: usize,
+    skylight_center: Option<ChunkPos>,
     target_revision: u64,
     started_at_us: u64,
     operations: usize,
@@ -725,6 +723,7 @@ impl InteractiveWorld {
                 pending_mesh_build: None,
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
+                pending_skylight_centers: [None; RESIDENT_CHUNKS],
                 failed_light_updates: [None; RESIDENT_CHUNKS],
                 lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
             },
@@ -932,15 +931,16 @@ impl InteractiveWorld {
                 pending_mesh_build: None,
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
+                pending_skylight_centers: [None; RESIDENT_CHUNKS],
                 failed_light_updates: [None; RESIDENT_CHUNKS],
-            lightmap: build_legacy_lightmap(&LightmapInputs::overworld_for_weather(
-                day_time,
-                0.0,
-                weather.previous_rain(),
-                weather.rain(),
-                weather.previous_thunder(),
-                weather.thunder(),
-            )),
+                lightmap: build_legacy_lightmap(&LightmapInputs::overworld_for_weather(
+                    day_time,
+                    0.0,
+                    weather.previous_rain(),
+                    weather.rain(),
+                    weather.previous_thunder(),
+                    weather.thunder(),
+                )),
             },
             spawn,
         ))
@@ -1129,7 +1129,7 @@ impl InteractiveWorld {
 
     fn finish_pending_light_before_save(&mut self) -> PlatformResult<()> {
         for _ in 0..RESIDENT_CHUNKS {
-            let mut pending = false;
+            let mut pending = self.has_pending_skylight();
             for &handle in &self.chunk_handles {
                 let position = self.chunks.position(handle).map_err(chunk_error)?;
                 if self
@@ -1149,8 +1149,7 @@ impl InteractiveWorld {
                 return Ok(());
             }
 
-            let Some(report) =
-                self.rebuild_one_dirty_light_chunk(true, false, usize::MAX, 0)
+            let Some(report) = self.rebuild_one_dirty_light_chunk(true, false, usize::MAX, 0)
             else {
                 continue;
             };
@@ -1172,6 +1171,9 @@ impl InteractiveWorld {
             {
                 return Err(invalid_error(Operation::Write));
             }
+        }
+        if self.has_pending_skylight() {
+            return Err(invalid_error(Operation::Write));
         }
         Ok(())
     }
@@ -1302,6 +1304,7 @@ impl InteractiveWorld {
             pending_mesh_build: None,
             pending_light_rebuild: None,
             light_scheduler: DirtyLightScheduler::new(),
+            pending_skylight_centers: [None; RESIDENT_CHUNKS],
             failed_light_updates: [None; RESIDENT_CHUNKS],
             lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
         })
@@ -1480,7 +1483,10 @@ impl InteractiveWorld {
                     .map_err(chunk_error)?
                     .is_some()
                 {
-                    queue.insert(DirtyMeshSection { chunk: handle, section_y })?;
+                    queue.insert(DirtyMeshSection {
+                        chunk: handle,
+                        section_y,
+                    })?;
                 }
             }
         }
@@ -1555,9 +1561,7 @@ impl InteractiveWorld {
             let mut slices_completed = 0_u8;
             let mut section_mesh = None;
             loop {
-                let end_y = start_y
-                    .saturating_add(EDIT_MESH_Y_LAYERS_PER_FRAME)
-                    .min(16);
+                let end_y = start_y.saturating_add(EDIT_MESH_Y_LAYERS_PER_FRAME).min(16);
                 let mesh_lightmap = self
                     .pending_mesh_build
                     .as_ref()
@@ -2015,8 +2019,47 @@ impl InteractiveWorld {
         })
     }
 
-    /// Rebuilds one loaded 3×3 neighborhood's BlockLight per frame at most.
-    /// Failed revisions stay dirty but are not retried until block contents change.
+    fn queue_skylight_rebuild(&mut self, center: ChunkPos) -> PlatformResult<()> {
+        if self.pending_skylight_centers.contains(&Some(center)) {
+            return Ok(());
+        }
+        let slot = self
+            .pending_skylight_centers
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or_else(|| invalid_error(Operation::Memory))?;
+        *slot = Some(center);
+        Ok(())
+    }
+
+    fn pending_skylight_center(&self) -> Option<ChunkPos> {
+        self.pending_skylight_centers
+            .iter()
+            .flatten()
+            .copied()
+            .find(|center| {
+                self.chunk_handles.iter().any(|&handle| {
+                    self.chunks.position(handle) == Ok(*center)
+                        && self.chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready)
+                })
+            })
+    }
+
+    fn has_pending_skylight(&self) -> bool {
+        self.pending_skylight_centers.iter().any(Option::is_some)
+    }
+
+    fn clear_pending_skylight(&mut self, center: ChunkPos) {
+        for pending in &mut self.pending_skylight_centers {
+            if *pending == Some(center) {
+                *pending = None;
+            }
+        }
+    }
+
+    /// Rebuilds one loaded 3×3 neighborhood's light per frame at most.
+    /// Opacity edits include the cooperative direct/propagated SkyLight pass.
+    /// Failed revisions stay dirty but are not retried until inputs change.
     fn rebuild_one_dirty_light_chunk(
         &mut self,
         force_rebuild: bool,
@@ -2072,12 +2115,14 @@ impl InteractiveWorld {
             }
         }
         let has_failed_light_work = self.failed_light_updates.iter().any(Option::is_some);
-        if can_skip_block_light_rebuild_for_edit(
-            skip_if_unlit_edit,
-            force_rebuild,
-            full_rebuild_pending,
-            has_failed_light_work,
-        ) {
+        if !self.has_pending_skylight()
+            && can_skip_block_light_rebuild_for_edit(
+                skip_if_unlit_edit,
+                force_rebuild,
+                full_rebuild_pending,
+                has_failed_light_work,
+            )
+        {
             let (handle, dirty_sections) = first_dirty?;
             let position = self.chunks.position(handle).ok()?;
             for &candidate in self.chunk_handles.iter().take(count) {
@@ -2098,6 +2143,7 @@ impl InteractiveWorld {
                 changed_positions: [None; 9],
                 changed_count: 0,
                 skipped_unlit_edit: true,
+                skylight_requested: false,
                 elapsed_us: None,
                 operations: 0,
                 result: Ok(()),
@@ -2108,9 +2154,17 @@ impl InteractiveWorld {
             return None;
         }
 
-        let (handle, dirty_sections) = self
-            .light_scheduler
-            .next_ready_dirty_chunk(&self.chunks, &self.chunk_handles[..count])?;
+        let skylight_center = self.pending_skylight_center();
+        let (handle, dirty_sections) = if let Some(center) = skylight_center {
+            let handle = self.chunk_handles.iter().copied().find(|&handle| {
+                self.chunks.position(handle) == Ok(center)
+                    && self.chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready)
+            })?;
+            (handle, self.chunks.dirty_light_sections(handle).ok()?)
+        } else {
+            self.light_scheduler
+                .next_ready_dirty_chunk(&self.chunks, &self.chunk_handles[..count])?
+        };
         let position = self.chunks.position(handle).ok()?;
         let block_revision = self.chunks.revision(handle).ok()?;
         let light_bytes = self.chunks.light_bytes();
@@ -2154,10 +2208,24 @@ impl InteractiveWorld {
             return None;
         }
 
-        let job = match ResidentBlockLightRebuild::new(
-            &self.chunks,
-            &neighborhood[..neighborhood_count],
-        ) {
+        let mut opacity_by_block_id = [0_u8; 4096];
+        if skylight_center.is_some() {
+            for (block_id, opacity) in opacity_by_block_id.iter_mut().enumerate().skip(1) {
+                if let Some(properties) = legacy_152_block_light_properties(block_id as u16) {
+                    *opacity = properties.light_opacity;
+                }
+            }
+        }
+        let rebuild = if skylight_center.is_some() {
+            ResidentBlockLightRebuild::new_with_skylight(
+                &self.chunks,
+                &neighborhood[..neighborhood_count],
+                &opacity_by_block_id,
+            )
+        } else {
+            ResidentBlockLightRebuild::new(&self.chunks, &neighborhood[..neighborhood_count])
+        };
+        let job = match rebuild {
             Ok(job) => job,
             Err(error) => {
                 self.remember_light_failure(
@@ -2173,6 +2241,7 @@ impl InteractiveWorld {
                     changed_positions: [None; 9],
                     changed_count: 0,
                     skipped_unlit_edit: false,
+                    skylight_requested: skylight_center.is_some(),
                     elapsed_us: None,
                     operations: 0,
                     result: Err(RuntimeLightError::Rebuild(error)),
@@ -2189,6 +2258,7 @@ impl InteractiveWorld {
             light_revisions,
             captured_dirty,
             count: neighborhood_count,
+            skylight_center,
             target_revision: block_revision,
             started_at_us: now_us,
             operations: 0,
@@ -2197,14 +2267,19 @@ impl InteractiveWorld {
     }
 
     fn light_rebuild_snapshot_is_current(&self, pending: &PendingLightRebuild) -> bool {
+        if pending
+            .skylight_center
+            .is_some_and(|center| !self.pending_skylight_centers.contains(&Some(center)))
+        {
+            return false;
+        }
         for index in 0..pending.count {
             let handle = pending.neighborhood[index];
             if self.chunks.position(handle) != Ok(pending.positions[index])
                 || self.chunks.lifecycle(handle) != Ok(ChunkLifecycle::Ready)
                 || self.chunks.revision(handle) != Ok(pending.revisions[index])
                 || self.chunks.light_revision(handle) != Ok(pending.light_revisions[index])
-                || self.chunks.dirty_light_sections(handle)
-                    != Ok(pending.captured_dirty[index].1)
+                || self.chunks.dirty_light_sections(handle) != Ok(pending.captured_dirty[index].1)
             {
                 return false;
             }
@@ -2249,6 +2324,7 @@ impl InteractiveWorld {
                     changed_positions: [None; 9],
                     changed_count: 0,
                     skipped_unlit_edit: false,
+                    skylight_requested: pending.skylight_center.is_some(),
                     elapsed_us,
                     operations,
                     result: Err(RuntimeLightError::Rebuild(error)),
@@ -2277,6 +2353,7 @@ impl InteractiveWorld {
         let neighborhood = pending.neighborhood;
         let captured_dirty = pending.captured_dirty;
         let neighborhood_count = pending.count;
+        let skylight_center = pending.skylight_center;
         let rebuilt = match pending.job.finish() {
             Ok(rebuilt) => rebuilt,
             Err(error) => {
@@ -2287,6 +2364,7 @@ impl InteractiveWorld {
                     changed_positions: [None; 9],
                     changed_count: 0,
                     skipped_unlit_edit: false,
+                    skylight_requested: skylight_center.is_some(),
                     elapsed_us,
                     operations,
                     result: Err(RuntimeLightError::Rebuild(error)),
@@ -2336,6 +2414,11 @@ impl InteractiveWorld {
 
         let chunks_rebuilt = rebuild_result.as_ref().copied().unwrap_or(0);
         let result = rebuild_result.map(|_| ());
+        if result.is_ok()
+            && let Some(center) = skylight_center
+        {
+            self.clear_pending_skylight(center);
+        }
         let mut changed_positions = [None; 9];
         let mut changed_count = 0;
         if result.is_err() {
@@ -2365,6 +2448,7 @@ impl InteractiveWorld {
             changed_positions,
             changed_count,
             skipped_unlit_edit: false,
+            skylight_requested: skylight_center.is_some(),
             elapsed_us,
             operations,
             result,
@@ -3352,8 +3436,7 @@ fn skylight_rebuild_scratch_budget(
         .ok()
         .and_then(|count| {
             count.checked_mul(
-                4096
-                    + core::mem::size_of::<LegacyChunkBlockArrays>() as u64
+                4096 + core::mem::size_of::<LegacyChunkBlockArrays>() as u64
                     + core::mem::size_of::<Vec<LegacySectionLightArrays>>() as u64,
             )
         })
@@ -3372,7 +3455,6 @@ fn rebuild_runtime_skylight_sections_reserved(
     chunks: &mut ChunkStore,
     handles: &[ChunkHandle],
 ) -> PlatformResult<()> {
-
     let mut block_arrays = Vec::new();
     let mut light_arrays = Vec::new();
     block_arrays
@@ -3401,12 +3483,8 @@ fn rebuild_runtime_skylight_sections_reserved(
     }
 
     if handles.len() == 1 {
-        rebuild_legacy_skylight(
-            &block_arrays[0],
-            &mut light_arrays[0],
-            &opacity_by_block_id,
-        )
-        .map_err(|_| invalid_error(Operation::Render))?;
+        rebuild_legacy_skylight(&block_arrays[0], &mut light_arrays[0], &opacity_by_block_id)
+            .map_err(|_| invalid_error(Operation::Render))?;
     } else {
         let mut skylight_chunks = Vec::new();
         skylight_chunks
@@ -4452,8 +4530,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
             log.flush(storage);
-            let audit = renderer
-                .capture_current_framebuffer_snapshot(savedata_path!("FRAMEBUFFER.RAW"))?;
+            let audit =
+                renderer.capture_current_framebuffer_snapshot(savedata_path!("FRAMEBUFFER.RAW"))?;
             mapped.quick_actions_requested = false;
             log.line(
                 storage,
@@ -4469,7 +4547,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
             log.flush(storage);
-            log.line(storage, "framebuffer_snapshot,stage=previous_display_captured");
+            log.line(
+                storage,
+                "framebuffer_snapshot,stage=previous_display_captured",
+            );
             log.flush(storage);
         }
         if mapped.pause_requested {
@@ -4835,9 +4916,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 .first_tick
                 .and_then(|first| first.checked_add(u64::from(tick_offset)))
                 .ok_or_else(|| invalid_error(Operation::Clock))?;
-            if !pause_open
-                && let Some(session) = generated_session.as_mut()
-            {
+            if !pause_open && let Some(session) = generated_session.as_mut() {
                 session.world_time.tick();
                 session
                     .world_weather
@@ -5015,20 +5094,20 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                         target = resolved.target;
                         match resolved.action {
                             PlayerInteractionAction::Attack(hit) => {
-                                let previous_emission = match world.chunks.block(hit.block) {
-                                    BlockQuery::Loaded(state) => {
-                                        legacy_152_block_light_properties(
-                                            state.legacy_id().raw(),
-                                        )
-                                        .map_or(0, |properties| properties.light_emission)
-                                    }
-                                    _ => 0,
-                                };
+                                let previous_properties =
+                                    legacy_152_block_light_properties(hit.state.legacy_id().raw());
+                                let previous_emission = previous_properties
+                                    .map_or(0, |properties| properties.light_emission);
+                                let skylight_changed = previous_properties
+                                    .is_none_or(|properties| properties.light_opacity != 0);
                                 let edit_started = clock.now_micros()?;
                                 match break_chunk_block(&mut world.chunks, hit) {
                                     Ok(()) => {
-                                        let adjacent_light = world
-                                            .block_light_at_or_adjacent_to_edit(hit.block)?;
+                                        if skylight_changed {
+                                            world.queue_skylight_rebuild(hit.block.chunk())?;
+                                        }
+                                        let adjacent_light =
+                                            world.block_light_at_or_adjacent_to_edit(hit.block)?;
                                         if block_edit_may_change_block_light(
                                             previous_emission,
                                             0,
@@ -5079,12 +5158,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                     selected.block_state(),
                                 ) {
                                     Ok(position) => {
-                                        let new_emission = legacy_152_block_light_properties(
+                                        let new_properties = legacy_152_block_light_properties(
                                             selected.block_state().legacy_id().raw(),
-                                        )
-                                        .map_or(0, |properties| properties.light_emission);
-                                        let adjacent_light = world
-                                            .block_light_at_or_adjacent_to_edit(position)?;
+                                        );
+                                        let new_emission = new_properties
+                                            .map_or(0, |properties| properties.light_emission);
+                                        if new_properties
+                                            .is_none_or(|properties| properties.light_opacity != 0)
+                                        {
+                                            world.queue_skylight_rebuild(position.chunk())?;
+                                        }
+                                        let adjacent_light =
+                                            world.block_light_at_or_adjacent_to_edit(position)?;
                                         if block_edit_may_change_block_light(
                                             0,
                                             new_emission,
@@ -5206,10 +5291,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 (false, Ok(())) => log.line(
                     storage,
                     format_args!(
-                        "lighting,rebuild=complete,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},dirty_sections_count={},operations={},elapsed_us={elapsed_us}",
+                        "lighting,rebuild=complete,x={},z={},chunks_rebuilt={},skylight_requested={},dirty_mask=0x{:04x},dirty_sections_count={},operations={},elapsed_us={elapsed_us}",
                         report.position.x,
                         report.position.z,
                         report.chunks_rebuilt,
+                        report.skylight_requested,
                         report.dirty_sections,
                         report.dirty_sections.count_ones(),
                         report.operations
@@ -5218,10 +5304,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 (_, Err(error)) => log.line(
                     storage,
                     format_args!(
-                        "lighting,rebuild=deferred,x={},z={},chunks_rebuilt={},dirty_mask=0x{:04x},operations={},elapsed_us={elapsed_us},error={error:?}",
+                        "lighting,rebuild=deferred,x={},z={},chunks_rebuilt={},skylight_requested={},dirty_mask=0x{:04x},operations={},elapsed_us={elapsed_us},error={error:?}",
                         report.position.x,
                         report.position.z,
                         report.chunks_rebuilt,
+                        report.skylight_requested,
                         report.dirty_sections,
                         report.operations
                     ),
@@ -5455,74 +5542,74 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 squared_distance(right.sort_center, eye)
                     .total_cmp(&squared_distance(left.sort_center, eye))
             });
-        #[cfg(any(
-            feature = "glass-preview",
-            feature = "glass-preview-empty",
-            feature = "glass-preview-opaque"
-        ))]
-        if !render_stats_logged {
-            log.render_diagnostic(storage, &renderer, "before_world_meshes");
-        }
-        for mesh in world
-            .meshes
-            .iter()
-            .filter(|mesh| mesh.pass != RenderPass::Translucent)
-        {
-            draw_world_mesh(
-                &world.chunks,
-                &mut renderer,
-                mesh,
-                player_view.render_origin,
-            )?;
-        }
-        #[cfg(any(
-            feature = "glass-preview",
-            feature = "glass-preview-empty",
-            feature = "glass-preview-opaque"
-        ))]
-        if !render_stats_logged {
-            log.render_diagnostic(storage, &renderer, "after_opaque_cutout");
-        }
-        if let Some(mesh) = dropped_item_mesh {
-            renderer.draw_mesh(mesh, &Matrix4::identity())?;
-        }
-        if let Some(hit) = target {
-            let origin = player_view.render_origin;
-            let transform = Matrix4::translation(
-                (i64::from(hit.block.x) - i64::from(origin.x)) as f32,
-                (i64::from(hit.block.y) - i64::from(origin.y)) as f32,
-                (i64::from(hit.block.z) - i64::from(origin.z)) as f32,
-            )?;
-            renderer.draw_mesh(selection_mesh, &transform)?;
-        }
-        #[cfg(any(
-            feature = "glass-preview",
-            feature = "glass-preview-empty",
-            feature = "glass-preview-opaque"
-        ))]
-        if !render_stats_logged {
-            log.render_diagnostic(storage, &renderer, "before_world_translucent");
-        }
-        for mesh in world
-            .meshes
-            .iter()
-            .filter(|mesh| mesh.pass == RenderPass::Translucent)
-        {
-            draw_world_mesh(
-                &world.chunks,
-                &mut renderer,
-                mesh,
-                player_view.render_origin,
-            )?;
-        }
-        #[cfg(any(
-            feature = "glass-preview",
-            feature = "glass-preview-empty",
-            feature = "glass-preview-opaque"
-        ))]
-        if !render_stats_logged {
-            log.render_diagnostic(storage, &renderer, "after_world_translucent");
-        }
+            #[cfg(any(
+                feature = "glass-preview",
+                feature = "glass-preview-empty",
+                feature = "glass-preview-opaque"
+            ))]
+            if !render_stats_logged {
+                log.render_diagnostic(storage, &renderer, "before_world_meshes");
+            }
+            for mesh in world
+                .meshes
+                .iter()
+                .filter(|mesh| mesh.pass != RenderPass::Translucent)
+            {
+                draw_world_mesh(
+                    &world.chunks,
+                    &mut renderer,
+                    mesh,
+                    player_view.render_origin,
+                )?;
+            }
+            #[cfg(any(
+                feature = "glass-preview",
+                feature = "glass-preview-empty",
+                feature = "glass-preview-opaque"
+            ))]
+            if !render_stats_logged {
+                log.render_diagnostic(storage, &renderer, "after_opaque_cutout");
+            }
+            if let Some(mesh) = dropped_item_mesh {
+                renderer.draw_mesh(mesh, &Matrix4::identity())?;
+            }
+            if let Some(hit) = target {
+                let origin = player_view.render_origin;
+                let transform = Matrix4::translation(
+                    (i64::from(hit.block.x) - i64::from(origin.x)) as f32,
+                    (i64::from(hit.block.y) - i64::from(origin.y)) as f32,
+                    (i64::from(hit.block.z) - i64::from(origin.z)) as f32,
+                )?;
+                renderer.draw_mesh(selection_mesh, &transform)?;
+            }
+            #[cfg(any(
+                feature = "glass-preview",
+                feature = "glass-preview-empty",
+                feature = "glass-preview-opaque"
+            ))]
+            if !render_stats_logged {
+                log.render_diagnostic(storage, &renderer, "before_world_translucent");
+            }
+            for mesh in world
+                .meshes
+                .iter()
+                .filter(|mesh| mesh.pass == RenderPass::Translucent)
+            {
+                draw_world_mesh(
+                    &world.chunks,
+                    &mut renderer,
+                    mesh,
+                    player_view.render_origin,
+                )?;
+            }
+            #[cfg(any(
+                feature = "glass-preview",
+                feature = "glass-preview-empty",
+                feature = "glass-preview-opaque"
+            ))]
+            if !render_stats_logged {
+                log.render_diagnostic(storage, &renderer, "after_world_translucent");
+            }
         }
         if render_layer_mode.draws_ui() {
             renderer.begin_overlay_passes()?;
@@ -5563,14 +5650,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     renderer.draw_mesh(mesh, &hud_transform)?;
                 }
             }
-        #[cfg(any(
-            feature = "glass-preview",
-            feature = "glass-preview-empty",
-            feature = "glass-preview-opaque"
-        ))]
-        if !render_stats_logged {
-            log.render_diagnostic(storage, &renderer, "after_hud");
-        }
+            #[cfg(any(
+                feature = "glass-preview",
+                feature = "glass-preview-empty",
+                feature = "glass-preview-opaque"
+            ))]
+            if !render_stats_logged {
+                log.render_diagnostic(storage, &renderer, "after_hud");
+            }
         }
 
         let frame_started = last_frame_started;
@@ -5645,14 +5732,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         {
             let save_started = clock.now_micros()?;
             let save_result = save_generated_session(
-                storage,
-                &mut world,
-                &mut heap,
-                session,
-                spawn,
-                &player,
-                &hotbar,
-                log,
+                storage, &mut world, &mut heap, session, spawn, &player, &hotbar, log,
             );
             let elapsed_us = clock.now_micros()?.saturating_sub(save_started);
             match save_result {
@@ -5734,14 +5814,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         log.flush(storage);
         let save_started = clock.now_micros()?;
         if let Err(error) = save_generated_session(
-            storage,
-            &mut world,
-            &mut heap,
-            session,
-            spawn,
-            &player,
-            &hotbar,
-            log,
+            storage, &mut world, &mut heap, session, spawn, &player, &hotbar, log,
         ) {
             log.line(
                 storage,
@@ -5878,8 +5951,12 @@ fn make_hud(
             )
         ))?;
         text.push(format_args!("NUB/DPAD MOVE UP:TABS DOWN:GRID/HOTBAR"))?;
-        text.push(format_args!("CROSS:PICK 1; MOVE DOWN TO BAR; CROSS:STORE 1"))?;
-        text.push(format_args!("L:STACK R:HALF SQUARE+CROSS:QUICK CIRCLE:CLOSE"))?;
+        text.push(format_args!(
+            "CROSS:PICK 1; MOVE DOWN TO BAR; CROSS:STORE 1"
+        ))?;
+        text.push(format_args!(
+            "L:STACK R:HALF SQUARE+CROSS:QUICK CIRCLE:CLOSE"
+        ))?;
         return Ok(text);
     }
     if !visible {
@@ -5966,7 +6043,14 @@ fn creative_block_name(legacy_id: u16) -> &'static str {
 fn default_hud() -> PlatformResult<HudText> {
     let mut text = HudText::new();
     text.push(format_args!("RUSTCRAFT PSP 152"))?;
-    text.push(format_args!("SELECT {} START PAUSE", if cfg!(feature = "framebuffer-snapshot") { "CAPTURE" } else { "QUICK" }))?;
+    text.push(format_args!(
+        "SELECT {} START PAUSE",
+        if cfg!(feature = "framebuffer-snapshot") {
+            "CAPTURE"
+        } else {
+            "QUICK"
+        }
+    ))?;
     Ok(text)
 }
 

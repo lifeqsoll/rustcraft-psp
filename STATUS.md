@@ -1,5 +1,11 @@
 # RustCraft PSP status
 
+## 2026-12-07 opacity-edit SkyLight runtime — host verified, gameplay unverified
+
+Opacity-changing block placement and mining now enqueue a cooperative SkyLight rebuild. It recomputes direct columns and six-neighbor propagation in bounded steps, shares a revision-checked snapshot with the runtime BlockLight rebuild, and publishes the arrays together only after completion. Pending lighting is drained before Anvil save. Existing Java 1.5.2 fixture values are reused across before → placement → removal to catch stale lateral light; a resident ChunkStore test covers closing and reopening a roof opening.
+
+Host debug/release suites and strict Clippy passed, and the generated-world PSP release target compiles. The generated-world PSP release target builds. A fresh `MEMSIZE=1` EBOOT is the next artifact check. No PPSSPP block-edit trace or physical PSP timing has verified this runtime path yet. D02 remains IN_PROGRESS; see [`docs/compat/legacy-lighting.md`](docs/compat/legacy-lighting.md) and the private run evidence.
+
 ## 2026-12-06 block visibility fix r29 — physical retest pending
 
 The owner tested r28 on a PSP-3000. The world reached `interactive_ready`; the owner reported no visual artifact in that session, but placed and mined blocks did not appear to change on screen. The captured log records 6 successful `block_placed` events and 8 `block_broken` events with zero interaction rejections, while the mesh-refresh queue stayed at 93 pending sections during every edit. The final HOME exit and save were recorded as clean. The earlier file-not-found line belongs to the previous r27 run appended to the same log; the r28 session itself has no runtime error.
