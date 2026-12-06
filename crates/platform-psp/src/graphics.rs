@@ -18,6 +18,7 @@ use rustcraft_platform_api::{
     MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass, RenderVertex,
     Renderer, TextureBindingCache, TextureData, TextureFormat, TextureHandle,
 };
+use crate::vram_address::{physical_address, uncached_pointer};
 #[cfg(feature = "framebuffer-snapshot")]
 use rustcraft_platform_api::{OpenOptions, Storage, encode_u16_frame_top_down, write_all};
 
@@ -192,10 +193,13 @@ impl<
         )?;
         // SAFETY: sceGeEdramGetAddr returns the base of the eDRAM region whose
         // capacity was used to validate the framebuffer and texture arena.
-        let texture_vram_base = unsafe { sys::sceGeEdramGetAddr().cast::<u8>() };
-        if texture_vram_base.is_null() {
+        let texture_vram_direct = unsafe { sys::sceGeEdramGetAddr() };
+        if texture_vram_direct.is_null() {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
+        // CPU writes to eDRAM must bypass D-cache. The GE command builder later
+        // strips the segment bits and encodes the same physical texture offset.
+        let texture_vram_base = uncached_pointer(texture_vram_direct);
         let texture_arena_bytes = texture_arena.reserved_bytes();
 
         let mut textures = Vec::new();
@@ -349,8 +353,8 @@ impl<
             .checked_mul(size_of::<u16>())
             .and_then(|bytes| u32::try_from(bytes).ok())
             .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
-        let edram_physical = self.texture_vram_base as u32 & 0x1fff_ffff;
-        let display_physical = display_buffer as u32 & 0x1fff_ffff;
+        let edram_physical = physical_address(self.texture_vram_base as u32);
+        let display_physical = physical_address(display_buffer as u32);
         let display_offset = display_physical
             .checked_sub(edram_physical)
             .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
@@ -372,8 +376,8 @@ impl<
         // framebuffer layout above. Normalize the PSP address to physical
         // memory and read it through the cache-through alias.
         unsafe {
-            let cache_through = (display_physical | 0x4000_0000) as *const u16;
-            let source = core::slice::from_raw_parts(cache_through, source_pixels);
+            let cache_through = uncached_pointer(display_physical as usize as *mut u16);
+            let source = core::slice::from_raw_parts(cache_through.cast_const(), source_pixels);
             encode_u16_frame_top_down(source, buffer_width, width, height, &mut frame_bytes)
                 .map_err(|encode_error| {
                     let kind =
@@ -844,10 +848,11 @@ impl<
                 ));
             }
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
-            let direct_vram = sys::sceGeEdramGetAddr().cast::<u8>();
-            let new_display = direct_vram.add(self.draw_offset as usize);
+            // Pass the scanout buffer through the cache-through alias used by
+            // the pinned PSP SDK framebuffer/debug implementations.
+            let new_display = self.texture_vram_base.add(self.draw_offset as usize);
             let set_result = sys::sceDisplaySetFrameBuf(
-                new_display,
+                new_display.cast_const(),
                 usize::from(FRAME_STRIDE),
                 DisplayPixelFormat::Psm5650,
                 DisplaySetBufSync::NextFrame,

@@ -23,6 +23,7 @@ use rustcraft_platform_api::{
 
 mod framebuffer_snapshot;
 mod graphics;
+mod vram_address;
 #[cfg(feature = "framebuffer-snapshot")]
 pub use graphics::FramebufferAudit;
 pub use graphics::{PspAudio, PspRenderer};
