@@ -1,6 +1,12 @@
 # RustCraft PSP status
 
-## 2026-12-06 render-audit r22 candidate
+## 2026-12-06 block visibility fix r29 — physical retest pending
+
+The owner tested r28 on a PSP-3000. The world reached `interactive_ready`; the owner reported no visual artifact in that session, but placed and mined blocks did not appear to change on screen. The captured log records 6 successful `block_placed` events and 8 `block_broken` events with zero interaction rejections, while the mesh-refresh queue stayed at 93 pending sections during every edit. The final HOME exit and save were recorded as clean. The earlier file-not-found line belongs to the previous r27 run appended to the same log; the r28 session itself has no runtime error.
+
+The runtime previously discarded a partial section-mesh build whenever the time-of-day lightmap changed. r29 keeps each partial build on its captured lightmap and queues the newest lightmap for a follow-up refresh, allowing edits to finish meshing. Commit `9b5603cb407cd72a561486494b018751c5746f2a` builds `dist/RustCraft-PSP-Hardware-Audit-20261206-r29/EBOOT.PBP` (SHA-256 `274af0f00817b80649cdb8f8ea362d86f283c352833eed91424ed282b94beba4`, `MEMSIZE=1`, embedded PRX verified). It is installed at `PSP/GAME/RCPS00031/EBOOT.PBP`; the previous r28 EBOOT is backed up privately, and save/asset manifests were unchanged. The fix still needs physical confirmation that edited blocks become visible. The moving blue-band report also remains unresolved.
+
+## Historical: 2026-12-06 render-audit r22 candidate
 
 The fresh PSP candidate at `dist/RustCraft-PSP-Render-Audit-20261206-r22/EBOOT.PBP` is built from `29fd73b418dd4c090b3cbf51c565817d366e4dfb`, uses Disc ID `RCPS00027` / save profile `RCPSF027`, packages with `MEMSIZE=1`, and has SHA-256 `16e4f5c3f7ba71a71d0a4a366d5836e3d0869849122e796d306868b288e90a3e`. It includes full-cube per-face light sampling and neighbor light-revision invalidation. No PPSSPP or physical PSP run has been made for r22; the moving blue bands are not declared fixed. Physical capture steps are beside the EBOOT in `TESTING.md`.
 
