@@ -125,19 +125,16 @@ const GENERATED_AUTOSAVE_INTERVAL_MICROS: u64 = 60_000_000;
 const LOG_MAX_BYTES: u64 = 256 * 1024;
 macro_rules! savedata_path {
     ($relative:literal) => {
-        if cfg!(feature = "framebuffer-snapshot") {
-            concat!("ms0:/PSP/SAVEDATA/RCPSF019/", $relative)
-        } else {
-            concat!("ms0:/PSP/SAVEDATA/RUSTCFT1/", $relative)
-        }
+        concat!(
+            "ms0:/PSP/SAVEDATA/",
+            env!("RUSTCRAFT_SAVE_PROFILE"),
+            "/",
+            $relative
+        )
     };
 }
 const LOG_PATH: &str = savedata_path!("DIAG.CSV");
-const LOG_DIRECTORY: &str = if cfg!(feature = "framebuffer-snapshot") {
-    "ms0:/PSP/SAVEDATA/RCPSF019"
-} else {
-    "ms0:/PSP/SAVEDATA/RUSTCFT1"
-};
+const LOG_DIRECTORY: &str = concat!("ms0:/PSP/SAVEDATA/", env!("RUSTCRAFT_SAVE_PROFILE"));
 const REGION_DIRECTORY: &str = savedata_path!("WORLD/region/");
 const TEXTURE_ATLAS_PATH: &str = savedata_path!("WORLD/atlas.rgba");
 const HOTBAR_TEXTURE_PATH: &str = savedata_path!("WORLD/hotbar.rgba");
@@ -3976,7 +3973,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             );
             log.flush(storage);
-            let audit = renderer.capture_current_framebuffer_snapshot()?;
+            let audit = renderer
+                .capture_current_framebuffer_snapshot(savedata_path!("FRAMEBUFFER.RAW"))?;
             mapped.quick_actions_requested = false;
             log.line(
                 storage,

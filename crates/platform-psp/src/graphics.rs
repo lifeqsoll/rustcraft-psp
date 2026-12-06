@@ -305,16 +305,16 @@ impl<
 
     /// Saves the next submitted world frame to the Memory Stick for display-path diagnosis.
     #[cfg(feature = "framebuffer-snapshot")]
-    pub fn capture_current_framebuffer_snapshot(&self) -> PlatformResult<FramebufferAudit> {
+    pub fn capture_current_framebuffer_snapshot(&self, path: &str) -> PlatformResult<FramebufferAudit> {
         if self.frame_started.is_some() {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
-        self.save_framebuffer_snapshot()
+        self.save_framebuffer_snapshot(path)
     }
 
     #[cfg(feature = "framebuffer-snapshot")]
-    fn save_framebuffer_snapshot(&self) -> PlatformResult<FramebufferAudit> {
-        use crate::framebuffer_snapshot::{SNAPSHOT_HEADER, SNAPSHOT_PATH};
+    fn save_framebuffer_snapshot(&self, path: &str) -> PlatformResult<FramebufferAudit> {
+        use crate::framebuffer_snapshot::SNAPSHOT_HEADER;
 
         let mut display_buffer = ptr::null_mut::<c_void>();
         let mut buffer_width = 0_usize;
@@ -392,7 +392,7 @@ impl<
 
         let mut storage = crate::PspStorage;
         let file = storage.open(
-            SNAPSHOT_PATH,
+            path,
             OpenOptions {
                 read: false,
                 write: true,
@@ -411,7 +411,7 @@ impl<
         close_result?;
         psp::dprintln!(
             "RUSTCRAFT_FRAMEBUFFER_SNAPSHOT path={} width={} height={} stride={} format=psm5650 expected_offset={} actual_offset={} draw_offset={} command_bytes={}",
-            SNAPSHOT_PATH,
+            path,
             SCREEN_WIDTH,
             SCREEN_HEIGHT,
             FRAME_STRIDE,

@@ -52,6 +52,12 @@ YAW and PITCH values each frame. The diagnostics HUD and CSV include both angle
 values. These settings are configurable in code and do not change the control
 layout.
 
+Builds with the `framebuffer-snapshot` feature must set
+`RUSTCRAFT_SAVE_PROFILE` to a new, isolated Memory Stick save directory. That
+single build-time profile is used for the world, staged assets, diagnostics,
+and framebuffer snapshot. The build intentionally fails if the profile is
+omitted; never point a diagnostic EBOOT at an existing save directory.
+
 ### PPSSPP on a computer
 
 The default PPSSPP keyboard mapping sends the arrow keys to the D-pad. Bind movement to the analog stick in **Settings → Controls → Control Mapping** (for example, W/S/A/D to Analog Stick Up/Down/Left/Right); bind L/R, Cross, Circle, Square, Triangle, Start and Select as needed. The game itself only receives PSP buttons and analog-stick input. The L/R chord window is 80 ms; a quick single-trigger tap changes one slot on release, while a held trigger changes one slot after the chord window. Holding a trigger never repeats. A recognized L+R chord suppresses both slot actions for that chord.
