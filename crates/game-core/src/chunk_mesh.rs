@@ -1485,7 +1485,6 @@ fn legacy_neighbor_occlusion_heuristic(id: u16) -> bool {
 fn pane_face_occluded(
     world: &MeshWorld<'_>,
     block: BlockPos,
-    pane_id: u16,
     offset: (i32, i32, i32),
 ) -> Result<bool, ChunkMeshError> {
     let neighbor = block
@@ -1494,7 +1493,7 @@ fn pane_face_occluded(
     match world.block(neighbor) {
         BlockQuery::Loaded(state) => {
             let id = state.legacy_id().raw();
-            Ok(id == pane_id || legacy_neighbor_occlusion_heuristic(id))
+            Ok(legacy_block_is_solid_render(id))
         }
         BlockQuery::Unloaded => Ok(false),
         BlockQuery::OutOfBounds => Ok(true),
@@ -1545,8 +1544,8 @@ fn append_pane(
         fill_pane_cells(&mut occupied, 7, 16, 7, 9);
     }
 
-    let top_occluded = pane_face_occluded(world, block, pane_id, (0, 1, 0))?;
-    let bottom_occluded = pane_face_occluded(world, block, pane_id, (0, -1, 0))?;
+    let top_occluded = pane_face_occluded(world, block, (0, 1, 0))?;
+    let bottom_occluded = pane_face_occluded(world, block, (0, -1, 0))?;
     if !bottom_occluded {
         append_pane_cap(
             vertices,

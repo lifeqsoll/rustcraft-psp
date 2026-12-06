@@ -491,6 +491,14 @@ fn identical_adjacent_panes_connect_without_an_internal_end_face() {
 }
 
 #[test]
+fn vertically_adjacent_panes_keep_shared_faces_against_non_solid_render_neighbors() {
+    let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 101), (BlockPos::new(1, 2, 1), 101)])
+        .expect("vertically adjacent legacy panes must mesh");
+
+    assert_eq!(mesh.cutout_vertices().len(), 72);
+}
+
+#[test]
 fn glass_pane_connects_to_the_original_full_glass_block() {
     let mesh = build_pane_scene(&[(BlockPos::new(1, 1, 1), 102), (BlockPos::new(2, 1, 1), 20)])
         .expect("glass pane next to full glass must mesh");
