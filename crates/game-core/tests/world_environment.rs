@@ -128,3 +128,56 @@ fn weather_lightmap_inputs_apply_the_same_interpolated_world_strengths() {
         rustcraft_core::lightmap::legacy_overworld_sky_brightness(day_time, partial)
     );
 }
+
+#[test]
+fn storm_lightmap_table_changes_need_mesh_refresh_budgeting() {
+    use rustcraft_core::{
+        java_compat::JavaRandom,
+        lightmap::build_legacy_lightmap,
+        world_weather::{WorldWeather, WorldWeatherRuntimeSnapshot},
+    };
+
+    let mut weather = WorldWeather::from_runtime_snapshot(WorldWeatherRuntimeSnapshot {
+        rain_time: 1,
+        raining: false,
+        thunder_time: 1,
+        thundering: false,
+        previous_rain: 0.0,
+        rain: 0.0,
+        previous_thunder: 0.0,
+        thunder: 0.0,
+    });
+    let mut random = JavaRandom::new(1_523_000);
+    let mut previous_table = build_legacy_lightmap(&LightmapInputs::overworld_for_time(6_000, 0.0));
+    let mut changed_tables = 0usize;
+    let mut changed_pixels = 0usize;
+    let mut first_100_ticks = None;
+
+    for tick in 1..=120 {
+        weather.tick(true, &mut random).unwrap();
+        let table = build_legacy_lightmap(&LightmapInputs::overworld_for_weather(
+            6_000,
+            0.0,
+            weather.previous_rain(),
+            weather.rain(),
+            weather.previous_thunder(),
+            weather.thunder(),
+        ));
+        let pixel_changes = table
+            .iter()
+            .zip(previous_table.iter())
+            .filter(|(current, previous)| current != previous)
+            .count();
+        if pixel_changes != 0 {
+            changed_tables += 1;
+            changed_pixels += pixel_changes;
+        }
+        previous_table = table;
+        if tick == 100 {
+            first_100_ticks = Some((changed_tables, changed_pixels));
+        }
+    }
+
+    assert_eq!(first_100_ticks, Some((99, 10_589)));
+    assert_eq!((changed_tables, changed_pixels), (101, 10_708));
+}
