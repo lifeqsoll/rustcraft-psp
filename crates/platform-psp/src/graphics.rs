@@ -15,8 +15,9 @@ use psp::{
 };
 use rustcraft_platform_api::{
     Audio, Camera, Clock, ErrorKind, FrameMetrics, FramebufferLayout, Matrix4, MeshData,
-    MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass, RenderVertex,
-    Renderer, TextureBindingCache, TextureData, TextureFormat, TextureHandle,
+    MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass,
+    RenderPassSequence, RenderVertex, Renderer, TextureBindingCache, TextureData, TextureFormat,
+    TextureHandle,
 };
 use crate::vram_address::{physical_address, uncached_pointer};
 #[cfg(feature = "framebuffer-snapshot")]
@@ -114,7 +115,7 @@ pub struct PspRenderer<
     clock: crate::PspMonotonicClock,
     frame_started: Option<u64>,
     metrics: FrameMetrics,
-    last_pass: Option<RenderPass>,
+    pass_order: RenderPassSequence,
     texture_binding_cache: TextureBindingCache,
     #[cfg(feature = "render-stats")]
     frame_pass_draw_counts: [u32; 3],
@@ -226,7 +227,7 @@ impl<
             clock: crate::PspMonotonicClock::new(crate::PspClock),
             frame_started: None,
             metrics: FrameMetrics::default(),
-            last_pass: None,
+            pass_order: RenderPassSequence::new(),
             texture_binding_cache: TextureBindingCache::new(),
             #[cfg(feature = "render-stats")]
             frame_pass_draw_counts: [0; 3],
@@ -269,7 +270,7 @@ impl<
         if self.frame_started.is_none() {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
-        self.last_pass = None;
+        self.pass_order.begin_group();
         Ok(())
     }
 
@@ -692,7 +693,7 @@ impl<
             sys::sceGumLoadIdentity();
         }
         self.frame_started = Some(started);
-        self.last_pass = None;
+        self.pass_order.begin_group();
         #[cfg(feature = "render-stats")]
         {
             self.frame_pass_draw_counts = [0; 3];
@@ -707,7 +708,7 @@ impl<
         self.ensure_command_list_room(DRAW_COMMAND_WORD_BUDGET + COMMAND_LIST_TAIL_WORD_BUDGET)?;
         let slot = self.mesh_slot(mesh)?;
         let pass = slot.pass.expect("validated mesh slot has a pass");
-        if self.last_pass.is_some_and(|last| pass < last) {
+        if !self.pass_order.allows(pass) {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
         let texture = slot
@@ -736,7 +737,7 @@ impl<
         // back before submission. Texture pointers refer to eDRAM slots bounded
         // by the checked framebuffer texture arena. Render submission is fenced.
         unsafe {
-            if self.last_pass != Some(pass) {
+            if self.pass_order.current() != Some(pass) {
                 match pass {
                     RenderPass::Opaque => {
                         sys::sceGuDepthMask(0);
@@ -813,7 +814,7 @@ impl<
             self.frame_pass_draw_counts[pass_index] =
                 self.frame_pass_draw_counts[pass_index].saturating_add(1);
         }
-        self.last_pass = Some(pass);
+        self.pass_order.record(pass);
         Ok(())
     }
 

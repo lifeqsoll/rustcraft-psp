@@ -1101,6 +1101,36 @@ pub enum RenderPass {
     Translucent,
 }
 
+/// Tracks the required nondecreasing render-pass order within one submission
+/// group. Renderers can start a new group for overlays that must be drawn over
+/// the completed world or other UI layers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RenderPassSequence {
+    last: Option<RenderPass>,
+}
+
+impl RenderPassSequence {
+    pub const fn new() -> Self {
+        Self { last: None }
+    }
+
+    pub fn begin_group(&mut self) {
+        self.last = None;
+    }
+
+    pub const fn current(&self) -> Option<RenderPass> {
+        self.last
+    }
+
+    pub fn allows(&self, pass: RenderPass) -> bool {
+        self.last.is_none_or(|last| pass >= last)
+    }
+
+    pub fn record(&mut self, pass: RenderPass) {
+        self.last = Some(pass);
+    }
+}
+
 /// A borrowed triangle-list mesh with an optional uploaded texture.
 ///
 /// Renderers may cull back faces; visible exterior faces use counter-clockwise
@@ -1460,4 +1490,33 @@ pub trait Renderer {
 /// Bounded PCM submission interface, independent of simulation ticking.
 pub trait Audio {
     fn queue_pcm(&mut self, block: Pcm16Block<'_>) -> PlatformResult<()>;
+}
+
+#[cfg(test)]
+mod render_pass_sequence_tests {
+    use super::{RenderPass, RenderPassSequence};
+
+    #[test]
+    fn pass_order_is_monotonic_within_a_group() {
+        let mut sequence = RenderPassSequence::new();
+        assert!(sequence.allows(RenderPass::Opaque));
+        sequence.record(RenderPass::Opaque);
+        assert!(sequence.allows(RenderPass::Cutout));
+        sequence.record(RenderPass::Cutout);
+        assert!(sequence.allows(RenderPass::Translucent));
+        sequence.record(RenderPass::Translucent);
+        assert!(!sequence.allows(RenderPass::Cutout));
+    }
+
+    #[test]
+    fn new_group_allows_cutout_hud_after_translucent_inventory() {
+        let mut sequence = RenderPassSequence::new();
+        sequence.record(RenderPass::Translucent);
+        assert!(!sequence.allows(RenderPass::Cutout));
+
+        sequence.begin_group();
+        assert!(sequence.allows(RenderPass::Cutout));
+        sequence.record(RenderPass::Cutout);
+        assert_eq!(sequence.current(), Some(RenderPass::Cutout));
+    }
 }

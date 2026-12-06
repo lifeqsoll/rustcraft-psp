@@ -5433,7 +5433,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     renderer.draw_mesh(mesh, &hud_transform)?;
                 }
                 // The inventory HUD contains the control legend; show it below
-                // the panel while the regular gameplay HUD is hidden.
+                // the panel while the regular gameplay HUD is hidden. The
+                // panel and cursor use the translucent pass, so start a new
+                // pass-order group before drawing this cutout HUD mesh.
+                renderer.begin_overlay_passes()?;
                 renderer.draw_mesh(hud_mesh, &hud_transform)?;
                 if inventory_trace_pending {
                     log.line(storage, "inventory_trace,stage=overlay_draw_complete");
