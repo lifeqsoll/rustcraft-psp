@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::blocks::BlockState;
 use crate::chunks::{
-    BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkMeshToken, ChunkStore,
+    BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkMeshBoundaryToken, ChunkStore,
 };
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
 use crate::streaming::ChunkWindow;
@@ -95,7 +95,7 @@ pub struct ChunkMesh {
     translucent_vertices: Vec<MeshVertex>,
     source_revision: u64,
     source_light_revision: u64,
-    neighbor_tokens: [(ChunkPos, Option<ChunkMeshToken>); 8],
+    neighbor_tokens: [(ChunkPos, Option<ChunkMeshBoundaryToken>); 8],
     visible_neighbors: [bool; 8],
 }
 
@@ -291,7 +291,9 @@ impl ChunkMesh {
             visible_neighbors[index] = visible;
             neighbor_tokens[index] = (
                 position,
-                visible.then(|| chunks.mesh_token(position)).flatten(),
+                visible
+                    .then(|| chunks.mesh_boundary_token(position, -dx, -dz, section_y))
+                    .flatten(),
             );
         }
         let mut vertices = Vec::new();
@@ -511,7 +513,7 @@ impl ChunkMesh {
             vertices,
             cutout_vertices,
             translucent_vertices,
-            source_revision: chunks.revision(handle)?,
+            source_revision: chunks.section_revision(handle, section_y)?,
             source_light_revision: chunks.light_revision(handle)?,
             neighbor_tokens,
             visible_neighbors,
@@ -540,22 +542,31 @@ impl ChunkMesh {
         self.origin
     }
 
+    /// Section-local block revision captured when this mesh was built.
     pub const fn source_revision(&self) -> u64 {
         self.source_revision
     }
 
-    /// Returns true when this chunk was edited or its handle was evicted/reused.
+    /// Returns true when a block/light dependency changed or this chunk handle was evicted/reused.
     pub fn is_stale(&self, chunks: &ChunkStore) -> bool {
         if chunks.lifecycle(self.handle) != Ok(ChunkLifecycle::Ready)
-            || chunks.revision(self.handle) != Ok(self.source_revision)
+            || chunks.section_revision(self.handle, self.section_y) != Ok(self.source_revision)
             || chunks.light_revision(self.handle) != Ok(self.source_light_revision)
         {
             return true;
         }
-        self.neighbor_tokens
-            .iter()
-            .zip(self.visible_neighbors)
-            .any(|((position, token), visible)| visible && chunks.mesh_token(*position) != *token)
+        let mesh_chunk = ChunkPos::new(self.origin.x.div_euclid(16), self.origin.z.div_euclid(16));
+        self.neighbor_tokens.iter().zip(self.visible_neighbors).any(
+            |((position, token), visible)| {
+                visible
+                    && chunks.mesh_boundary_token(
+                        *position,
+                        mesh_chunk.x - position.x,
+                        mesh_chunk.z - position.z,
+                        self.section_y,
+                    ) != *token
+            },
+        )
     }
 
     pub fn view(&self) -> MeshView<'_> {

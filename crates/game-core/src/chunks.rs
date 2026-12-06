@@ -176,12 +176,21 @@ pub struct ChunkHandle {
     generation: u32,
 }
 
-/// Opaque identity/lifecycle/block-revision token used to reject stale boundary meshes.
+/// Opaque identity and whole-chunk block/light revision token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChunkMeshToken {
     handle: ChunkHandle,
     lifecycle: ChunkLifecycle,
     revision: u64,
+    light_revision: u64,
+}
+
+/// Directional dependency token for one neighboring chunk face/corner and section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ChunkMeshBoundaryToken {
+    handle: ChunkHandle,
+    lifecycle: ChunkLifecycle,
+    boundary_revision: u64,
     light_revision: u64,
 }
 
@@ -526,6 +535,21 @@ impl ChunkStore {
             .revision
             .checked_add(1)
             .ok_or(ChunkError::RevisionExhausted)?;
+        let affected_mesh_sections = mesh_section_edit_mask(section_y, local.y());
+        let boundary_edit_flags = mesh_boundary_edit_flags(local);
+        for affected_y in 0..SECTIONS_PER_CHUNK {
+            if affected_mesh_sections & (1 << affected_y) == 0 {
+                continue;
+            }
+            if chunk.section_revisions[affected_y] == u64::MAX {
+                return Err(ChunkError::RevisionExhausted);
+            }
+            for (zone, &affected) in boundary_edit_flags.iter().enumerate() {
+                if affected && chunk.mesh_boundary_revisions[zone][affected_y] == u64::MAX {
+                    return Err(ChunkError::RevisionExhausted);
+                }
+            }
+        }
 
         let changed = if let Some(section_handle) = existing {
             if state == AIR && self.sections.is_only_non_air_at(section_handle, index)? {
@@ -561,6 +585,17 @@ impl ChunkStore {
                 .expect("resident chunk checked above");
             chunk.dirty = loading_handle.is_none();
             chunk.revision = next_revision;
+            for affected_y in 0..SECTIONS_PER_CHUNK {
+                if affected_mesh_sections & (1 << affected_y) == 0 {
+                    continue;
+                }
+                chunk.section_revisions[affected_y] += 1;
+                for (zone, &affected) in boundary_edit_flags.iter().enumerate() {
+                    if affected {
+                        chunk.mesh_boundary_revisions[zone][affected_y] += 1;
+                    }
+                }
+            }
             if loading_handle.is_none() {
                 self.mark_light_dirty_around(position.chunk(), section_y, local);
             }
@@ -573,12 +608,21 @@ impl ChunkStore {
         Ok(self.chunk(handle)?.revision)
     }
 
+    /// Revision of block data that can contribute vertices to one section mesh.
+    pub fn section_revision(&self, handle: ChunkHandle, section_y: u8) -> Result<u64, ChunkError> {
+        if usize::from(section_y) >= SECTIONS_PER_CHUNK {
+            return Err(ChunkError::InvalidSectionY);
+        }
+        Ok(self.chunk(handle)?.section_revisions[usize::from(section_y)])
+    }
+
     /// Signed world chunk coordinates associated with a current resident handle.
     pub fn position(&self, handle: ChunkHandle) -> Result<ChunkPos, ChunkError> {
         Ok(self.chunk(handle)?.position)
     }
 
-    /// Current identity and visibility state for a neighbor-dependent mesh query.
+    /// Current identity and whole-chunk revision token for callers that need to observe any
+    /// block or light change in a resident chunk.
     pub fn mesh_token(&self, position: ChunkPos) -> Option<ChunkMeshToken> {
         let index = self.find_chunk_slot(position)?;
         let chunk = self.chunks[index]
@@ -589,6 +633,33 @@ impl ChunkStore {
             handle: self.handle_for_slot(index),
             lifecycle: chunk.lifecycle,
             revision: chunk.revision,
+            light_revision: chunk.light_revision,
+        })
+    }
+
+    /// Current directional block dependency for one neighboring chunk mesh.
+    /// `target_dx` and `target_dz` point from this chunk toward the mesh's owner.
+    pub(crate) fn mesh_boundary_token(
+        &self,
+        position: ChunkPos,
+        target_dx: i32,
+        target_dz: i32,
+        section_y: u8,
+    ) -> Option<ChunkMeshBoundaryToken> {
+        let boundary = mesh_boundary_zone_index(target_dx, target_dz)?;
+        if usize::from(section_y) >= SECTIONS_PER_CHUNK {
+            return None;
+        }
+        let index = self.find_chunk_slot(position)?;
+        let chunk = self.chunks[index]
+            .chunk
+            .as_ref()
+            .expect("slot lookup only returns resident chunks");
+        let section_y = usize::from(section_y);
+        Some(ChunkMeshBoundaryToken {
+            handle: self.handle_for_slot(index),
+            lifecycle: chunk.lifecycle,
+            boundary_revision: chunk.mesh_boundary_revisions[boundary][section_y],
             light_revision: chunk.light_revision,
         })
     }
@@ -1426,6 +1497,8 @@ struct Chunk {
     dirty: bool,
     revision: u64,
     light_revision: u64,
+    section_revisions: [u64; SECTIONS_PER_CHUNK],
+    mesh_boundary_revisions: [[u64; SECTIONS_PER_CHUNK]; 8],
 }
 
 impl Chunk {
@@ -1442,8 +1515,52 @@ impl Chunk {
             dirty: false,
             revision: 0,
             light_revision: 0,
+            section_revisions: [0; SECTIONS_PER_CHUNK],
+            mesh_boundary_revisions: [[0; SECTIONS_PER_CHUNK]; 8],
         }
     }
+}
+
+const fn mesh_boundary_zone_index(target_dx: i32, target_dz: i32) -> Option<usize> {
+    match (target_dx, target_dz) {
+        (-1, 0) => Some(0), // west edge
+        (1, 0) => Some(1),  // east edge
+        (0, -1) => Some(2), // north edge
+        (0, 1) => Some(3),  // south edge
+        (-1, -1) => Some(4),
+        (1, -1) => Some(5),
+        (-1, 1) => Some(6),
+        (1, 1) => Some(7),
+        _ => None,
+    }
+}
+
+fn mesh_boundary_edit_flags(local: crate::world::LocalBlockPos) -> [bool; 8] {
+    let west = local.x() <= 1;
+    let east = local.x() >= 14;
+    let north = local.z() <= 1;
+    let south = local.z() >= 14;
+    [
+        west,
+        east,
+        north,
+        south,
+        west && north,
+        east && north,
+        west && south,
+        east && south,
+    ]
+}
+
+fn mesh_section_edit_mask(section_y: usize, local_y: u8) -> u16 {
+    let mut mask = 1_u16 << section_y;
+    if local_y <= 1 && section_y > 0 {
+        mask |= 1_u16 << (section_y - 1);
+    }
+    if local_y >= 14 && section_y + 1 < SECTIONS_PER_CHUNK {
+        mask |= 1_u16 << (section_y + 1);
+    }
+    mask
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

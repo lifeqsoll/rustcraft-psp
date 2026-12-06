@@ -1434,6 +1434,214 @@ fn chunk_mesh_keeps_unloaded_chunk_faces_and_culls_ready_neighbors() {
 }
 
 #[test]
+fn chunk_mesh_ignores_remote_edits_in_adjacent_chunks_but_tracks_boundary_edits() {
+    let mut chunks = store(2, 2, 16_384);
+    let west = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(15, 1, 8), BlockState::from_raw(1))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(16, 1, 8), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, west);
+    make_ready(&mut chunks, east);
+
+    let mesh = ChunkMesh::build(&chunks, west, 0, 4096).unwrap();
+    assert!(!mesh.is_stale(&chunks));
+
+    chunks
+        .set_block(BlockPos::new(30, 1, 8), BlockState::from_raw(1))
+        .unwrap();
+    assert!(
+        !mesh.is_stale(&chunks),
+        "an edit 14 blocks inside the adjacent chunk cannot change this mesh"
+    );
+
+    chunks
+        .set_block(BlockPos::new(16, 1, 8), BlockState::from_raw(0))
+        .unwrap();
+    assert!(
+        mesh.is_stale(&chunks),
+        "a boundary edit changes the shared face"
+    );
+}
+
+#[test]
+fn chunk_mesh_ignores_block_edits_in_unrelated_sections_of_its_chunk() {
+    let mut chunks = store(1, 4, 32_768);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(4, 4, 4), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 4096).unwrap();
+    chunks
+        .set_block(BlockPos::new(4, 36, 4), BlockState::from_raw(1))
+        .unwrap();
+    assert!(
+        !mesh.is_stale(&chunks),
+        "a block edit 32 layers above this mesh cannot change its vertices"
+    );
+
+    chunks
+        .set_block(BlockPos::new(4, 5, 4), BlockState::from_raw(1))
+        .unwrap();
+    assert!(
+        mesh.is_stale(&chunks),
+        "an edit in the source section must invalidate it"
+    );
+}
+
+#[test]
+fn chunk_mesh_tracks_block_edits_across_a_vertical_section_face() {
+    let mut chunks = store(1, 2, 16_384);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(4, 16, 4), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 1, 4096).unwrap();
+    assert_eq!(mesh.vertices().len(), 36);
+    chunks
+        .set_block(BlockPos::new(4, 15, 4), BlockState::from_raw(1))
+        .unwrap();
+    assert!(mesh.is_stale(&chunks));
+}
+
+#[test]
+fn chunk_mesh_vertical_revision_scope_matches_the_two_block_dependency_radius() {
+    for edited_y in 0..48 {
+        let mut chunks = store(1, 3, 24_576);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        let edited = BlockPos::new(8, edited_y, 8);
+        chunks.set_block(edited, BlockState::from_raw(1)).unwrap();
+        make_ready(&mut chunks, handle);
+        let meshes: Vec<_> = (0..3)
+            .map(|section_y| ChunkMesh::build(&chunks, handle, section_y, 4096).unwrap())
+            .collect();
+
+        chunks.set_block(edited, BlockState::from_raw(2)).unwrap();
+        for (section_y, mesh) in meshes.iter().enumerate() {
+            assert_eq!(
+                mesh.is_stale(&chunks),
+                section_may_depend_on_block_edit(edited, ChunkPos::new(0, 0), section_y as u8),
+                "edit at y={edited_y} should invalidate section {section_y} exactly"
+            );
+        }
+    }
+}
+
+#[test]
+fn chunk_mesh_boundary_tokens_cover_all_neighbor_directions() {
+    for (dx, dz) in [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+    ] {
+        let mut chunks = store(2, 2, 16_384);
+        let center = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        let neighbor_position = ChunkPos::new(dx, dz);
+        let neighbor = chunks.request_chunk(neighbor_position).unwrap();
+        make_ready(&mut chunks, center);
+        make_ready(&mut chunks, neighbor);
+
+        let mesh = ChunkMesh::build(&chunks, center, 0, 4096).unwrap();
+        let remote = BlockPos::new(dx * 16 + 8, 4, dz * 16 + 8);
+        chunks.set_block(remote, BlockState::from_raw(1)).unwrap();
+        assert!(
+            !mesh.is_stale(&chunks),
+            "remote edit in neighbor ({dx},{dz}) must not invalidate this mesh"
+        );
+
+        let mesh = ChunkMesh::build(&chunks, center, 0, 4096).unwrap();
+        let local_x = match dx {
+            -1 => 15,
+            1 => 0,
+            _ => 8,
+        };
+        let local_z = match dz {
+            -1 => 15,
+            1 => 0,
+            _ => 8,
+        };
+        let boundary = BlockPos::new(dx * 16 + local_x, 4, dz * 16 + local_z);
+        chunks.set_block(boundary, BlockState::from_raw(1)).unwrap();
+        assert!(
+            mesh.is_stale(&chunks),
+            "boundary edit in neighbor ({dx},{dz}) must invalidate this mesh"
+        );
+    }
+}
+
+#[test]
+fn chunk_mesh_boundary_tokens_cover_exactly_two_horizontal_dependency_blocks() {
+    for (dx, dz) in [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+        (1, 1),
+    ] {
+        let mut chunks = store(2, 1, 8192);
+        let center = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        let neighbor = chunks.request_chunk(ChunkPos::new(dx, dz)).unwrap();
+        make_ready(&mut chunks, center);
+        make_ready(&mut chunks, neighbor);
+
+        let local_x = match dx {
+            -1 => 14,
+            1 => 1,
+            _ => 8,
+        };
+        let local_z = match dz {
+            -1 => 14,
+            1 => 1,
+            _ => 8,
+        };
+        let within_radius = BlockPos::new(dx * 16 + local_x, 4, dz * 16 + local_z);
+        let mesh = ChunkMesh::build(&chunks, center, 0, 4096).unwrap();
+        chunks
+            .set_block(within_radius, BlockState::from_raw(1))
+            .unwrap();
+        assert!(
+            mesh.is_stale(&chunks),
+            "two-block dependency edge in neighbor ({dx},{dz}) was missed"
+        );
+
+        let beyond_radius_x = match dx {
+            -1 => 13,
+            1 => 2,
+            _ => local_x,
+        };
+        let beyond_radius_z = match dz {
+            -1 => 13,
+            1 => 2,
+            _ => local_z,
+        };
+        let beyond_radius = BlockPos::new(dx * 16 + beyond_radius_x, 4, dz * 16 + beyond_radius_z);
+        let mesh = ChunkMesh::build(&chunks, center, 0, 4096).unwrap();
+        chunks
+            .set_block(beyond_radius, BlockState::from_raw(1))
+            .unwrap();
+        assert!(
+            !mesh.is_stale(&chunks),
+            "three-block remote edit in neighbor ({dx},{dz}) caused a false invalidation"
+        );
+    }
+}
+
+#[test]
 fn chunk_mesh_tracks_diagonal_chunks_used_by_neighbor_stair_shapes() {
     let mut chunks = store(3, 3, 24_576);
     let center = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
