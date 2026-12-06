@@ -22,6 +22,7 @@ pub mod gui_raster;
 pub mod inventory;
 pub mod inventory_render;
 pub mod java_compat;
+pub mod lightmap;
 pub mod math;
 pub mod mesh;
 pub mod packing;

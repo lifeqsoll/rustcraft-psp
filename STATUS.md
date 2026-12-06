@@ -1,5 +1,9 @@
 # RustCraft PSP status
 
+## 2026-12-06 lightmap oracle slice
+
+The Rust core now reproduces the original 1.5.2 `GameRenderer.updateLightMap` 16×16 ABGR table for seven controlled conditions: day, night, gamma 0.5, Nether tint, lightning, torch flicker, and sunrise blending. A headless harness runs the verified client JAR and captures all 256 pixels per condition; a host differential test compares every output pixel. This closes only the bounded lookup-calculation slice. ChunkStore light samples are not yet applied to runtime chunk vertices, world-time/weather/effect inputs are not wired, and no PSP visual result is claimed. D02 remains **IN_PROGRESS**.
+
 ## 2026-12-06 fluid mesh partial
 
 The chunk renderer now emits separate translucent meshes for Minecraft 1.5.2 water/lava IDs 8–11, including corner-height blending, flowing-surface UV selection, same-material side culling, and original still/flow texture tiles. Host tests cover isolated water/lava, a flowing-water fixture, shared-fluid faces, and water next to glass/ice. The atlas packer reads the verified local Java 1.5.2 animation strips into first-frame 16×16 tiles; animated timing and biome tint are not implemented. This slice is `IMPLEMENTED_UNVERIFIED`: no independent Java vertex fixture, PPSSPP screenshot or PSP visual proof yet. It is unrelated to A05's moving blue display bands, which remain unresolved pending fresh hardware diagnostics.
