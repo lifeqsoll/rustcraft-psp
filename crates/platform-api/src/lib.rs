@@ -1009,7 +1009,7 @@ pub enum TextureFormat {
 }
 
 impl TextureFormat {
-    const fn bytes_per_pixel(self) -> usize {
+    pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Rgba8888 => 4,
             Self::Rgb5650 => 2,
@@ -1089,6 +1089,95 @@ impl<'a> TextureData<'a> {
 
     pub const fn byte_len(&self) -> usize {
         self.pixels.len()
+    }
+}
+
+/// Tightly packed pixel data for a bounded subrectangle of an uploaded texture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextureRegionData<'a> {
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    format: TextureFormat,
+    pixels: &'a [u8],
+}
+
+impl<'a> TextureRegionData<'a> {
+    pub fn new(
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        format: TextureFormat,
+        pixels: &'a [u8],
+    ) -> PlatformResult<Self> {
+        let expected_len = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|pixel_count| pixel_count.checked_mul(format.bytes_per_pixel()))
+            .ok_or_else(|| PlatformError::contract(Operation::Render, ErrorKind::Overflow))?;
+        if width == 0 || height == 0 || pixels.len() != expected_len {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        Ok(Self {
+            x,
+            y,
+            width,
+            height,
+            format,
+            pixels,
+        })
+    }
+
+    pub fn validate_for_texture(
+        &self,
+        texture_width: u16,
+        texture_height: u16,
+        texture_format: TextureFormat,
+    ) -> PlatformResult<()> {
+        let right = self.x.checked_add(self.width);
+        let bottom = self.y.checked_add(self.height);
+        if texture_format != self.format
+            || right.is_none_or(|right| right > texture_width)
+            || bottom.is_none_or(|bottom| bottom > texture_height)
+        {
+            return Err(PlatformError::contract(
+                Operation::Render,
+                ErrorKind::InvalidValue,
+            ));
+        }
+        Ok(())
+    }
+
+    pub const fn x(&self) -> u16 {
+        self.x
+    }
+
+    pub const fn y(&self) -> u16 {
+        self.y
+    }
+
+    pub const fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub const fn height(&self) -> u16 {
+        self.height
+    }
+
+    pub const fn format(&self) -> TextureFormat {
+        self.format
+    }
+
+    pub const fn pixels(&self) -> &'a [u8] {
+        self.pixels
+    }
+
+    pub const fn row_bytes(&self) -> usize {
+        self.width as usize * self.format.bytes_per_pixel()
     }
 }
 
@@ -1479,6 +1568,11 @@ impl<'a> Pcm16Block<'a> {
 /// the caller may release each handle when its section data is replaced.
 pub trait Renderer {
     fn upload_texture(&mut self, texture: TextureData<'_>) -> PlatformResult<TextureHandle>;
+    fn update_texture_region(
+        &mut self,
+        texture: TextureHandle,
+        region: TextureRegionData<'_>,
+    ) -> PlatformResult<()>;
     fn release_texture(&mut self, texture: TextureHandle) -> PlatformResult<()>;
     fn upload_mesh(&mut self, mesh: MeshData<'_>) -> PlatformResult<MeshHandle>;
     fn release_mesh(&mut self, mesh: MeshHandle) -> PlatformResult<()>;
@@ -1518,5 +1612,75 @@ mod render_pass_sequence_tests {
         assert!(sequence.allows(RenderPass::Cutout));
         sequence.record(RenderPass::Cutout);
         assert_eq!(sequence.current(), Some(RenderPass::Cutout));
+    }
+}
+
+#[cfg(test)]
+mod texture_region_data_tests {
+    use super::{ErrorKind, TextureFormat, TextureRegionData};
+
+    #[test]
+    fn texture_region_accepts_tightly_packed_rgba_pixels() {
+        let pixels = [0_u8; 16 * 16 * 4];
+        let region = TextureRegionData::new(16, 32, 16, 16, TextureFormat::Rgba8888, &pixels)
+            .expect("valid region");
+
+        assert_eq!(region.x(), 16);
+        assert_eq!(region.y(), 32);
+        assert_eq!(region.width(), 16);
+        assert_eq!(region.height(), 16);
+        assert_eq!(region.row_bytes(), 64);
+        assert!(
+            region
+                .validate_for_texture(256, 256, TextureFormat::Rgba8888)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn texture_region_rejects_wrong_byte_lengths_and_out_of_bounds_rectangles() {
+        let short_pixels = [0_u8; 16 * 16 * 4 - 1];
+        assert_eq!(
+            TextureRegionData::new(0, 0, 16, 16, TextureFormat::Rgba8888, &short_pixels)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidValue
+        );
+
+        let pixels = [0_u8; 16 * 16 * 4];
+        let region = TextureRegionData::new(250, 0, 16, 16, TextureFormat::Rgba8888, &pixels)
+            .expect("shape is internally valid");
+        assert_eq!(
+            region
+                .validate_for_texture(256, 256, TextureFormat::Rgba8888)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidValue
+        );
+    }
+
+    #[test]
+    fn texture_region_rejects_format_mismatch_and_overflowing_coordinates() {
+        let pixels = [0_u8; 16 * 16 * 4];
+        let region = TextureRegionData::new(0, 0, 16, 16, TextureFormat::Rgba8888, &pixels)
+            .expect("shape is internally valid");
+        assert_eq!(
+            region
+                .validate_for_texture(256, 256, TextureFormat::Rgb5650)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidValue
+        );
+
+        let oversized =
+            TextureRegionData::new(u16::MAX, u16::MAX, 16, 16, TextureFormat::Rgba8888, &pixels)
+                .expect("shape is internally valid");
+        assert_eq!(
+            oversized
+                .validate_for_texture(u16::MAX, u16::MAX, TextureFormat::Rgba8888)
+                .unwrap_err()
+                .kind,
+            ErrorKind::InvalidValue
+        );
     }
 }

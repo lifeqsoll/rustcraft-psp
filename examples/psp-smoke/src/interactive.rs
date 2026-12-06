@@ -38,7 +38,8 @@ use rustcraft_core::{
     },
     texture_atlas::{
         HOTBAR_BACKGROUND_RECT, HOTBAR_SELECTED_RECT, HOTBAR_SLOT_SPACING, HotbarBlockFace,
-        TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH, TextureTile,
+        LiquidTextureAnimation, TEXTURE_ATLAS_BYTES, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH,
+        TextureTile,
         project_legacy_152_item_block_vertex,
     },
     world::{BlockPos, ChunkPos, RegionPos},
@@ -51,7 +52,7 @@ use rustcraft_platform_api::{
     Buttons, Camera, Clock, Diagnostics, ErrorKind, FrameMetrics, HeapAccounting, InputState,
     InputTracker, IntervalTimer, Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock,
     OpenOptions, Operation, PlatformError, PlatformResult, RenderPass, RenderVertex, Renderer,
-    SeekFrom, Storage, TextureData, TextureFormat,
+    SeekFrom, Storage, TextureData, TextureFormat, TextureRegionData,
     input_mapper::{ControllerMapper, InputContext},
     read_exact, write_all,
 };
@@ -160,6 +161,8 @@ const TEXTURE_ATLAS_PATH: &str = original_asset_path!("atlas.rgba");
 const HOTBAR_TEXTURE_PATH: &str = original_asset_path!("hotbar.rgba");
 const CREATIVE_INVENTORY_PANEL_PATH: &str = original_asset_path!("creative-inventory.rgba");
 const CREATIVE_INVENTORY_TABS_PATH: &str = original_asset_path!("creative-tabs.rgba");
+const LIQUID_ANIMATION_PATH: &str = original_asset_path!("liquid-frames.rgba");
+const LIQUID_ANIMATION_COUNT: usize = 4;
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
@@ -4086,6 +4089,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         TextureFormat::Rgba8888,
         &texture_pixels.0,
     )?)?;
+    let liquid_animation_bundle = read_optional_liquid_animation_bundle(storage, log);
+    let mut liquid_animation_frames = [0_u8; LIQUID_ANIMATION_COUNT];
     read_original_hotbar_texture(storage, &mut texture_pixels.0)?;
     let hotbar_texture = renderer.upload_texture(TextureData::new(
         HOTBAR_TEXTURE_WIDTH,
@@ -4806,6 +4811,51 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             }
             if pause_open || quick_actions_open || inventory_open {
                 continue;
+            }
+            if let Some(bundle) = liquid_animation_bundle.as_ref() {
+                for (animation_index, animation) in [
+                    LiquidTextureAnimation::WaterStill,
+                    LiquidTextureAnimation::WaterFlow,
+                    LiquidTextureAnimation::LavaStill,
+                    LiquidTextureAnimation::LavaFlow,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let frame = animation.frame_at_tick(tick);
+                    if liquid_animation_frames[animation_index] == frame {
+                        continue;
+                    }
+                    let frame_index = animation
+                        .bundle_frame_offset()
+                        .checked_add(usize::from(frame))
+                        .ok_or_else(|| invalid_error(Operation::Render))?;
+                    let source_start = LiquidTextureAnimation::BUNDLE_HEADER_BYTES
+                        .checked_add(
+                            frame_index
+                                .checked_mul(LiquidTextureAnimation::FRAME_BYTES)
+                                .ok_or_else(|| invalid_error(Operation::Render))?,
+                        )
+                        .ok_or_else(|| invalid_error(Operation::Render))?;
+                    let source_end = source_start
+                        .checked_add(LiquidTextureAnimation::FRAME_BYTES)
+                        .ok_or_else(|| invalid_error(Operation::Render))?;
+                    let pixels = bundle
+                        .0
+                        .get(source_start..source_end)
+                        .ok_or_else(|| invalid_error(Operation::Render))?;
+                    let tile = animation.atlas_tile() as usize;
+                    let region = TextureRegionData::new(
+                        ((tile % 16) * usize::from(LiquidTextureAnimation::FRAME_WIDTH)) as u16,
+                        ((tile / 16) * usize::from(LiquidTextureAnimation::FRAME_HEIGHT)) as u16,
+                        LiquidTextureAnimation::FRAME_WIDTH,
+                        LiquidTextureAnimation::FRAME_HEIGHT,
+                        TextureFormat::Rgba8888,
+                        pixels,
+                    )?;
+                    renderer.update_texture_region(texture, region)?;
+                    liquid_animation_frames[animation_index] = frame;
+                }
             }
             button_state.begin_tick();
             while let Some(event) = action_stream.pop_due(tick) {
@@ -6826,8 +6876,93 @@ fn read_original_creative_inventory_tabs(
     }
 }
 
+fn read_optional_liquid_animation_bundle(
+    storage: &mut PspStorage,
+    log: &mut SessionLog,
+) -> Option<Box<AlignedLiquidAnimationBundle>> {
+    let file = match storage.open(LIQUID_ANIMATION_PATH, OpenOptions::READ) {
+        Ok(file) => file,
+        Err(error) => {
+            log.line(
+                storage,
+                format_args!(
+                    "liquid_animation,available=false,stage=open,kind={:?},code={}",
+                    error.kind, error.code
+                ),
+            );
+            return None;
+        }
+    };
+    let result = (|| {
+        let length = storage.seek(file, 0, SeekFrom::End)?;
+        if length != LiquidTextureAnimation::BUNDLE_BYTES as u64 {
+            return Err(invalid_error(Operation::Read));
+        }
+        let mut allocation = Box::<AlignedLiquidAnimationBundle>::try_new_uninit()
+            .map_err(|_| allocation_error())?;
+        // Initialize directly in the aligned heap allocation; keep the 100 KiB
+        // frame bundle off the PSP stack while satisfying read_exact's slice.
+        unsafe {
+            core::ptr::write_bytes(
+                allocation.as_mut_ptr().cast::<u8>(),
+                0,
+                LiquidTextureAnimation::BUNDLE_BYTES,
+            );
+        }
+        let mut bundle = unsafe { allocation.assume_init() };
+        storage.seek(file, 0, SeekFrom::Start)?;
+        read_exact(storage, file, &mut bundle.0)?;
+        if !valid_liquid_animation_header(&bundle.0) {
+            return Err(invalid_error(Operation::Read));
+        }
+        Ok(bundle)
+    })();
+    let close = storage.close(file);
+    match (result, close) {
+        (Ok(bundle), Ok(())) => {
+            log.line(storage, "liquid_animation,available=true,frame_bytes=1024");
+            Some(bundle)
+        }
+        (Ok(_), Err(error)) => {
+            log.line(
+                storage,
+                format_args!(
+                    "liquid_animation,available=false,stage=close,kind={:?},code={}",
+                    error.kind, error.code
+                ),
+            );
+            None
+        }
+        (Err(error), _) => {
+            log.line(
+                storage,
+                format_args!(
+                    "liquid_animation,available=false,stage=read,kind={:?},code={}",
+                    error.kind, error.code
+                ),
+            );
+            None
+        }
+    }
+}
+
+fn valid_liquid_animation_header(bytes: &[u8]) -> bool {
+    bytes.get(0..4) == Some(b"RCFL")
+        && bytes.get(4..6) == Some(&1_u16.to_le_bytes())
+        && bytes.get(6..8) == Some(&LiquidTextureAnimation::FRAME_WIDTH.to_le_bytes())
+        && bytes.get(8..10) == Some(&LiquidTextureAnimation::FRAME_HEIGHT.to_le_bytes())
+        && bytes.get(10..12) == Some(&32_u16.to_le_bytes())
+        && bytes.get(12..14) == Some(&32_u16.to_le_bytes())
+        && bytes.get(14..16) == Some(&20_u16.to_le_bytes())
+        && bytes.get(16..18) == Some(&16_u16.to_le_bytes())
+        && bytes.get(18..20) == Some(&0_u16.to_le_bytes())
+}
+
 #[repr(align(16))]
 struct AlignedTexture([u8; RENDERER_TEXTURE_BYTES]);
+
+#[repr(align(16))]
+struct AlignedLiquidAnimationBundle([u8; LiquidTextureAnimation::BUNDLE_BYTES]);
 
 fn memory_snapshot(
     heap: &HeapAccounting,

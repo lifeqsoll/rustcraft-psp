@@ -17,7 +17,7 @@ use rustcraft_platform_api::{
     Audio, Camera, Clock, ErrorKind, FrameMetrics, FramebufferLayout, Matrix4, MeshData,
     MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass,
     RenderPassSequence, RenderVertex, Renderer, TextureBindingCache, TextureData, TextureFormat,
-    TextureHandle,
+    TextureHandle, TextureRegionData,
 };
 use crate::vram_address::{physical_address, uncached_pointer};
 #[cfg(feature = "framebuffer-snapshot")]
@@ -564,6 +564,79 @@ impl<
             index: index as u16,
             generation: slot.generation,
         })
+    }
+
+    fn update_texture_region(
+        &mut self,
+        texture: TextureHandle,
+        region: TextureRegionData<'_>,
+    ) -> PlatformResult<()> {
+        if self.frame_started.is_some() {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+        let slot = self.texture_slot(texture)?;
+        let format = slot
+            .format
+            .ok_or_else(|| error(Operation::Render, ErrorKind::InvalidValue, 0))?;
+        region.validate_for_texture(slot.width, slot.height, format)?;
+
+        let bytes_per_pixel = format.bytes_per_pixel();
+        let source_row_bytes = region.row_bytes();
+        let destination_row_bytes = usize::from(slot.stride_pixels)
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let destination_x = usize::from(region.x())
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let region_height = usize::from(region.height());
+        let destination_y = usize::from(region.y())
+            .checked_mul(destination_row_bytes)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let first_destination = usize::try_from(slot.vram_offset)
+            .ok()
+            .and_then(|offset| offset.checked_add(destination_y))
+            .and_then(|offset| offset.checked_add(destination_x))
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let last_row_offset = (region_height - 1)
+            .checked_mul(destination_row_bytes)
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let final_destination = first_destination
+            .checked_add(last_row_offset)
+            .and_then(|offset| offset.checked_add(source_row_bytes))
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        let slot_end = usize::try_from(slot.vram_offset)
+            .ok()
+            .and_then(|offset| offset.checked_add(slot.byte_len))
+            .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+        if final_destination > slot_end {
+            return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
+        }
+
+        let texture_vram_base = self.texture_vram_base;
+        let source = region.pixels();
+        for row in 0..region_height {
+            let source_offset = row
+                .checked_mul(source_row_bytes)
+                .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+            let destination_offset = first_destination
+                .checked_add(
+                    row.checked_mul(destination_row_bytes)
+                        .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?,
+                )
+                .ok_or_else(|| error(Operation::Render, ErrorKind::Overflow, 0))?;
+            // SAFETY: region validation plus checked row offsets prove every
+            // source and destination slice is within its supplied/owned extent.
+            // The GE list is finished before this method is called.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    source.as_ptr().add(source_offset),
+                    texture_vram_base.add(destination_offset),
+                    source_row_bytes,
+                );
+            }
+        }
+        self.texture_binding_cache.invalidate();
+        Ok(())
     }
 
     fn release_texture(&mut self, texture: TextureHandle) -> PlatformResult<()> {

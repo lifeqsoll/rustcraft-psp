@@ -86,6 +86,26 @@ class TextureAtlasTests(unittest.TestCase):
         self.assertEqual(atlas[:4], bytes((255, 0, 0, 255)))
         self.assertEqual(atlas[(15 * 256 + 15) * 4 : (15 * 256 + 15) * 4 + 4], bytes((255, 0, 0, 255)))
 
+    def test_liquid_animation_decoder_preserves_each_downscaled_frame(self):
+        source = rgba_png(
+            lambda x, y: (y // 32, x, y % 32, 255),
+            width=32,
+            height=64,
+        )
+
+        frames, dimensions, count = texture_atlas.decode_animation_frames(
+            source,
+            "test animation",
+        )
+
+        self.assertEqual(dimensions, (32, 64))
+        self.assertEqual(count, 2)
+        self.assertEqual(len(frames), 2 * texture_atlas.LIQUID_FRAME_BYTES)
+        first = frames[:4]
+        second = frames[texture_atlas.LIQUID_FRAME_BYTES :][:4]
+        self.assertEqual(first, bytes((0, 0, 0, 255)))
+        self.assertEqual(second, bytes((1, 0, 0, 255)))
+
     def test_rgb_fluid_animation_tile_receives_opaque_alpha(self):
         tile = texture_atlas.Tile(
             0,
@@ -278,6 +298,52 @@ class TextureAtlasTests(unittest.TestCase):
         # Scroll thumb starts at the source crop (232,0) and destination (112,0).
         offset = 112 * 4
         self.assertEqual(pixels[offset : offset + 4], bytes((232, 0, 232, 232)))
+
+    def test_liquid_bundle_has_stable_frame_groups_and_metadata_timing(self):
+        image_paths = {
+            "textures/blocks/water.png": (16, 32),
+            "textures/blocks/water_flow.png": (16, 32),
+            "textures/blocks/lava.png": (16, 20),
+            "textures/blocks/lava_flow.png": (16, 16),
+        }
+        entries = {
+            path: rgba_png(
+                lambda _x, y: (y // 16, 10, 20, 255),
+                width=width,
+                height=width * frame_count,
+            )
+            for path, (width, frame_count) in image_paths.items()
+        }
+        entries.update(
+            {
+                "textures/blocks/water.txt": b"0*2,1*3\n",
+                "textures/blocks/water_flow.txt": b"",
+                "textures/blocks/lava.txt": b"0*2,1*2,0*2\n",
+                "textures/blocks/lava_flow.txt": b"1*3,0*3\n",
+            }
+        )
+
+        bundle, descriptors = texture_atlas.build_liquid_animation_bundle(
+            entries.__getitem__
+        )
+
+        self.assertEqual(len(bundle), texture_atlas.LIQUID_FRAME_HEADER.size + 100 * 1024)
+        self.assertEqual(
+            texture_atlas.LIQUID_FRAME_HEADER.unpack_from(bundle),
+            (b"RCFL", 1, 16, 16, 32, 32, 20, 16, 0),
+        )
+        self.assertEqual(
+            descriptors[0]["sequence"],
+            [
+                {"frame": 0, "duration_ticks": 2},
+                {"frame": 1, "duration_ticks": 3},
+            ],
+        )
+        self.assertEqual(descriptors[1]["period_ticks"], 32)
+        payload_offset = texture_atlas.LIQUID_FRAME_HEADER.size
+        self.assertEqual(bundle[payload_offset : payload_offset + 4], bytes((0, 10, 20, 255)))
+        lava_offset = payload_offset + 64 * 1024
+        self.assertEqual(bundle[lava_offset : lava_offset + 4], bytes((0, 10, 20, 255)))
 
     def test_atlas_output_is_deterministic_and_tiles_are_in_manifest_order(self):
         tiles = (

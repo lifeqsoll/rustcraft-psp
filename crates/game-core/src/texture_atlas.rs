@@ -107,6 +107,65 @@ pub enum TextureTile {
     LavaFlow = 99,
 }
 
+/// One 1.5.2 liquid texture's frame timeline, advanced once per game tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiquidTextureAnimation {
+    WaterStill,
+    WaterFlow,
+    LavaStill,
+    LavaFlow,
+}
+
+impl LiquidTextureAnimation {
+    pub const FRAME_WIDTH: u16 = 16;
+    pub const FRAME_HEIGHT: u16 = 16;
+    pub const FRAME_BYTES: usize = Self::FRAME_WIDTH as usize * Self::FRAME_HEIGHT as usize * 4;
+    pub const BUNDLE_HEADER_BYTES: usize = 20;
+    pub const BUNDLE_FRAME_COUNT: usize = 100;
+    pub const BUNDLE_BYTES: usize =
+        Self::BUNDLE_HEADER_BYTES + Self::BUNDLE_FRAME_COUNT * Self::FRAME_BYTES;
+
+    /// Returns the source-frame index selected by the original 1.5.2 timeline.
+    pub const fn frame_at_tick(self, tick: u64) -> u8 {
+        match self {
+            Self::WaterStill => ((tick % 64) / 2) as u8,
+            Self::WaterFlow => (tick % 32) as u8,
+            Self::LavaStill => {
+                let phase = ((tick % 76) / 2) as u8;
+                if phase <= 19 { phase } else { 38 - phase }
+            }
+            Self::LavaFlow => ((tick % 48) / 3) as u8,
+        }
+    }
+
+    /// First unique source-frame index in the packed private liquid-frame bundle.
+    pub const fn bundle_frame_offset(self) -> usize {
+        match self {
+            Self::WaterStill => 0,
+            Self::WaterFlow => 32,
+            Self::LavaStill => 64,
+            Self::LavaFlow => 84,
+        }
+    }
+
+    pub const fn atlas_tile(self) -> TextureTile {
+        match self {
+            Self::WaterStill => TextureTile::WaterStill,
+            Self::WaterFlow => TextureTile::WaterFlow,
+            Self::LavaStill => TextureTile::LavaStill,
+            Self::LavaFlow => TextureTile::LavaFlow,
+        }
+    }
+
+    pub const fn tile_frame_count(self) -> u8 {
+        match self {
+            Self::WaterStill | Self::WaterFlow => 32,
+            Self::LavaStill => 20,
+            Self::LavaFlow => 16,
+        }
+    }
+}
+
 /// One of the three visible faces in a small isometric hotbar block icon.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HotbarBlockFace {
@@ -174,6 +233,16 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
+    pub const fn liquid_animation(self) -> Option<LiquidTextureAnimation> {
+        match self {
+            Self::WaterStill => Some(LiquidTextureAnimation::WaterStill),
+            Self::WaterFlow => Some(LiquidTextureAnimation::WaterFlow),
+            Self::LavaStill => Some(LiquidTextureAnimation::LavaStill),
+            Self::LavaFlow => Some(LiquidTextureAnimation::LavaFlow),
+            _ => None,
+        }
+    }
+
     pub const ALL: [Self; 100] = [
         Self::Stone,
         Self::GrassTop,
@@ -687,9 +756,89 @@ impl TextureTile {
 
 #[cfg(test)]
 mod tests {
-    use super::{TEXTURE_ATLAS_COLUMNS, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH, TextureTile};
+    use super::{
+        LiquidTextureAnimation, TEXTURE_ATLAS_COLUMNS, TEXTURE_ATLAS_HEIGHT, TEXTURE_ATLAS_WIDTH,
+        TextureTile,
+    };
 
     const MANIFEST: &str = include_str!("../../../assets/texture-atlas/manifest.tsv");
+    const LIQUID_ANIMATION_FIXTURE: &str =
+        include_str!("../tests/fixtures/mc152_liquid_animation_v1.tsv");
+
+    #[test]
+    fn liquid_texture_frame_timelines_match_the_minecraft_152_oracle_fixture() {
+        let mut rows_per_texture = [0_usize; 4];
+        for line in LIQUID_ANIMATION_FIXTURE.lines() {
+            let mut fields = line.split('\t');
+            let animation = match fields.next().expect("animation name") {
+                "water_still" => LiquidTextureAnimation::WaterStill,
+                "water_flow" => LiquidTextureAnimation::WaterFlow,
+                "lava_still" => LiquidTextureAnimation::LavaStill,
+                "lava_flow" => LiquidTextureAnimation::LavaFlow,
+                name => panic!("unknown liquid animation {name}"),
+            };
+            let tick = fields
+                .next()
+                .expect("tick")
+                .parse::<u64>()
+                .expect("valid tick");
+            let expected = fields
+                .next()
+                .expect("frame")
+                .parse::<u8>()
+                .expect("valid frame");
+            assert!(
+                fields.next().is_none(),
+                "unexpected fixture fields in {line}"
+            );
+            assert_eq!(animation.frame_at_tick(tick), expected, "{line}");
+            let index = match animation {
+                LiquidTextureAnimation::WaterStill => 0,
+                LiquidTextureAnimation::WaterFlow => 1,
+                LiquidTextureAnimation::LavaStill => 2,
+                LiquidTextureAnimation::LavaFlow => 3,
+            };
+            rows_per_texture[index] += 1;
+        }
+        assert_eq!(rows_per_texture, [64, 32, 76, 48]);
+    }
+
+    #[test]
+    fn liquid_animation_tiles_pack_source_frames_in_stable_order() {
+        for (animation, tile, first, count) in [
+            (
+                LiquidTextureAnimation::WaterStill,
+                TextureTile::WaterStill,
+                0,
+                32,
+            ),
+            (
+                LiquidTextureAnimation::WaterFlow,
+                TextureTile::WaterFlow,
+                32,
+                32,
+            ),
+            (
+                LiquidTextureAnimation::LavaStill,
+                TextureTile::LavaStill,
+                64,
+                20,
+            ),
+            (
+                LiquidTextureAnimation::LavaFlow,
+                TextureTile::LavaFlow,
+                84,
+                16,
+            ),
+        ] {
+            assert_eq!(tile.liquid_animation(), Some(animation));
+            assert_eq!(animation.atlas_tile(), tile);
+            assert_eq!(animation.bundle_frame_offset(), first);
+            assert_eq!(animation.tile_frame_count(), count);
+        }
+        assert_eq!(LiquidTextureAnimation::BUNDLE_FRAME_COUNT, 100);
+        assert_eq!(LiquidTextureAnimation::BUNDLE_BYTES, 102_420);
+    }
 
     #[test]
     fn every_tile_stays_within_its_texel_center_bounds() {

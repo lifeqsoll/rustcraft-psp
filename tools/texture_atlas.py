@@ -24,6 +24,16 @@ ATLAS_ROWS = 8
 ATLAS_WIDTH = TILE_SIZE * ATLAS_COLUMNS
 ATLAS_HEIGHT = TILE_SIZE * ATLAS_ROWS
 ATLAS_BYTES = ATLAS_WIDTH * ATLAS_HEIGHT * 4
+LIQUID_FRAME_HEADER = struct.Struct("<4s8H")
+LIQUID_FRAME_WIDTH = 16
+LIQUID_FRAME_HEIGHT = 16
+LIQUID_FRAME_BYTES = LIQUID_FRAME_WIDTH * LIQUID_FRAME_HEIGHT * 4
+LIQUID_ANIMATION_SOURCES = (
+    ("water_still", "textures/blocks/water.png", "textures/blocks/water.txt", 32),
+    ("water_flow", "textures/blocks/water_flow.png", "textures/blocks/water_flow.txt", 32),
+    ("lava_still", "textures/blocks/lava.png", "textures/blocks/lava.txt", 20),
+    ("lava_flow", "textures/blocks/lava_flow.png", "textures/blocks/lava_flow.txt", 16),
+)
 HOTBAR_TEXTURE_WIDTH = 256
 HOTBAR_TEXTURE_HEIGHT = 64
 HOTBAR_TEXTURE_BYTES = HOTBAR_TEXTURE_WIDTH * HOTBAR_TEXTURE_HEIGHT * 4
@@ -235,6 +245,102 @@ def decode_first_animation_frame(data: bytes, label: str) -> bytes:
     return bytes(output)
 
 
+def decode_animation_frames(data: bytes, label: str) -> tuple[bytes, tuple[int, int], int]:
+    """Decode all vertical 16x16/32x32 frames, downscaling 32px frames like the atlas."""
+    if not data.startswith(PNG_SIGNATURE) or len(data) < 24:
+        raise AtlasError(f"{label}: invalid animated PNG")
+    width, height = struct.unpack_from(">II", data, 16)
+    if width not in (LIQUID_FRAME_WIDTH, LIQUID_FRAME_WIDTH * 2) or height < width or height % width:
+        raise AtlasError(f"{label}: expected vertical 16x16 or 32x32 animation frames")
+    count = height // width
+    pixels = decode_rgba_png(data, label)
+    frame_count = count
+    output = bytearray(frame_count * LIQUID_FRAME_BYTES)
+    for frame in range(frame_count):
+        for y in range(LIQUID_FRAME_HEIGHT):
+            for x in range(LIQUID_FRAME_WIDTH):
+                source_x = x if width == LIQUID_FRAME_WIDTH else x * 2
+                source_y = frame * width + (y if width == LIQUID_FRAME_WIDTH else y * 2)
+                source = (source_y * width + source_x) * 4
+                destination = (frame * LIQUID_FRAME_WIDTH * LIQUID_FRAME_HEIGHT + y * LIQUID_FRAME_WIDTH + x) * 4
+                output[destination : destination + 4] = pixels[source : source + 4]
+    return bytes(output), (width, height), frame_count
+
+
+def parse_animation_sequence(data: bytes, label: str, frame_count: int) -> tuple[tuple[int, int], ...]:
+    """Parse the 1.5.2 comma-separated frame index and optional *duration format."""
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise AtlasError(f"{label}: animation metadata must be ASCII") from error
+    sequence = []
+    try:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            for entry in line.split(","):
+                entry = entry.strip()
+                if "*" in entry:
+                    frame_text, duration_text = entry.split("*", 1)
+                    frame, duration = int(frame_text), int(duration_text)
+                else:
+                    frame, duration = int(entry), 1
+                if not 0 <= frame < frame_count or duration <= 0:
+                    raise ValueError
+                sequence.append((frame, duration))
+    except ValueError as error:
+        raise AtlasError(f"{label}: invalid animation frame or duration") from error
+    if not sequence:
+        sequence.extend((frame, 1) for frame in range(frame_count))
+    return tuple(sequence)
+
+
+def build_liquid_animation_bundle(read_entry):
+    """Pack the 100 unique liquid frames and export their exact 1.5.2 tick sequences."""
+    frame_groups = []
+    animation_descriptors = []
+    for name, image_path, metadata_path, expected_count in LIQUID_ANIMATION_SOURCES:
+        try:
+            image = read_entry(image_path)
+            metadata = read_entry(metadata_path)
+        except KeyError as error:
+            raise AtlasError(f"{name}: missing original animation resource {error.args[0]}") from error
+        frames, dimensions, frame_count = decode_animation_frames(image, name)
+        if frame_count != expected_count:
+            raise AtlasError(f"{name}: expected {expected_count} frames, found {frame_count}")
+        sequence = parse_animation_sequence(metadata, metadata_path, frame_count)
+        frame_groups.append(frames)
+        animation_descriptors.append(
+            {
+                "name": name,
+                "source": image_path,
+                "metadata": metadata_path,
+                "dimensions": list(dimensions),
+                "frame_count": frame_count,
+                "sequence": [
+                    {"frame": frame, "duration_ticks": duration}
+                    for frame, duration in sequence
+                ],
+                "period_ticks": sum(duration for _, duration in sequence),
+            }
+        )
+
+    header = LIQUID_FRAME_HEADER.pack(
+        b"RCFL",
+        1,
+        LIQUID_FRAME_WIDTH,
+        LIQUID_FRAME_HEIGHT,
+        *(group["frame_count"] for group in animation_descriptors),
+        0,
+    )
+    bundle = header + b"".join(frame_groups)
+    expected_bytes = LIQUID_FRAME_HEADER.size + 100 * LIQUID_FRAME_BYTES
+    if len(bundle) != expected_bytes:
+        raise AtlasError(f"liquid frame bundle length {len(bundle)} does not equal {expected_bytes}")
+    return bundle, animation_descriptors
+
+
 def build_hotbar_texture(read_entry) -> bytes:
     gui_pixels = decode_rgba_png(
         read_entry("gui/gui.png"),
@@ -407,6 +513,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=ROOT / ".agent-private/staging/texture-atlas/creative-tabs.rgba",
     )
+    parser.add_argument(
+        "--liquid-frames-output",
+        type=Path,
+        default=ROOT / ".agent-private/staging/texture-atlas/liquid-frames.rgba",
+    )
     arguments = parser.parse_args(argv)
     try:
         manifest = load_manifest()
@@ -416,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
             hotbar_pixels = build_hotbar_texture(archive.read)
             inventory_pixels = build_creative_inventory_texture(archive.read)
             tabs_pixels = build_creative_tabs_texture(archive.read)
+            liquid_frames, liquid_animations = build_liquid_animation_bundle(archive.read)
         output = write_private(
             arguments.output,
             pixels,
@@ -467,6 +579,18 @@ def main(argv: list[str] | None = None) -> int:
                 "purpose": "original 1.5.2 Creative tab frames and list thumb",
             },
         )
+        liquid_frames_output = write_private(
+            arguments.liquid_frames_output,
+            liquid_frames,
+            jar_sha,
+            {
+                "format": "RCFL RGBA8888",
+                "header_bytes": LIQUID_FRAME_HEADER.size,
+                "frame_dimensions": [LIQUID_FRAME_WIDTH, LIQUID_FRAME_HEIGHT],
+                "animation_groups": liquid_animations,
+                "purpose": "private runtime source frames and tick timelines for original 1.5.2 water/lava",
+            },
+        )
     except (AtlasError, OSError, zipfile.BadZipFile, zlib.error) as error:
         print(f"texture atlas: {error}", file=sys.stderr)
         return 1
@@ -482,6 +606,10 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"tabs={tabs_output} bytes={len(tabs_pixels)} "
         f"sha256={hashlib.sha256(tabs_pixels).hexdigest()}"
+    )
+    print(
+        f"liquid_frames={liquid_frames_output} bytes={len(liquid_frames)} "
+        f"sha256={hashlib.sha256(liquid_frames).hexdigest()}"
     )
     return 0
 
