@@ -132,6 +132,9 @@ const METRIC_INTERVAL_MICROS: u64 = 1_000_000;
 const LOG_INTERVAL_MICROS: u64 = 5_000_000;
 const RENDER_LAYER_DIAGNOSTIC_PERIOD_MICROS: u64 = 6_000_000;
 const GENERATED_AUTOSAVE_INTERVAL_MICROS: u64 = 60_000_000;
+#[cfg(feature = "diagnostic-long-log")]
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(not(feature = "diagnostic-long-log"))]
 const LOG_MAX_BYTES: u64 = 256 * 1024;
 macro_rules! savedata_path {
     ($relative:literal) => {

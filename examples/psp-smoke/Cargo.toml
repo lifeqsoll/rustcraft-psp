@@ -17,6 +17,7 @@ libm = "=0.2.16"
 default = []
 interactive = []
 generated-world = ["interactive"]
+diagnostic-long-log = ["generated-world"]
 render-diagnostic = ["interactive"]
 render-layer-diagnostic = ["generated-world"]
 inventory-preview = ["generated-world"]
