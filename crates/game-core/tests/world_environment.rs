@@ -1,6 +1,8 @@
 use rustcraft_core::lightmap::LightmapInputs;
 
 const SKY_BRIGHTNESS_152: &str = include_str!("fixtures/mc152_world_sky_brightness_r1.tsv");
+const WEATHER_SKY_BRIGHTNESS_152: &str =
+    include_str!("fixtures/mc152_world_weather_sky_brightness_r1.tsv");
 
 #[test]
 fn overworld_sky_brightness_matches_152_world_and_dimension_bytecode_fixtures() {
@@ -53,4 +55,44 @@ fn initial_lightmap_tracks_loaded_day_time_without_introducing_weather() {
     assert!(dawn.sky_brightness < noon.sky_brightness);
     assert_eq!(noon.sky_brightness, 1.0);
     assert_eq!(midnight.sky_brightness, 0.2);
+}
+
+#[test]
+fn weather_adjusted_sky_brightness_matches_original_world_bytecode() {
+    for line in WEATHER_SKY_BRIGHTNESS_152
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let mut fields = line.split('\t');
+        let day_time = fields.next().expect("day time").parse::<i64>().unwrap();
+        let partial = fields.next().expect("partial tick").parse::<f32>().unwrap();
+        let previous_rain = fields
+            .next()
+            .expect("previous rain")
+            .parse::<f32>()
+            .unwrap();
+        let rain = fields.next().expect("rain").parse::<f32>().unwrap();
+        let previous_thunder = fields
+            .next()
+            .expect("previous thunder")
+            .parse::<f32>()
+            .unwrap();
+        let thunder = fields.next().expect("thunder").parse::<f32>().unwrap();
+        let expected = f32::from_bits(
+            u32::from_str_radix(fields.next().expect("sky brightness bits"), 16).unwrap(),
+        );
+
+        let actual = rustcraft_core::lightmap::legacy_overworld_sky_brightness_with_weather(
+            day_time,
+            partial,
+            previous_rain,
+            rain,
+            previous_thunder,
+            thunder,
+        );
+        assert!(
+            (actual - expected).abs() <= 1.0e-6,
+            "day_time={day_time}, partial={partial}, prev_rain={previous_rain}, rain={rain}, prev_thunder={previous_thunder}, thunder={thunder}: expected {expected:?}, got {actual:?}"
+        );
+    }
 }

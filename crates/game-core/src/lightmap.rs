@@ -113,9 +113,35 @@ pub fn legacy_overworld_time_of_day(day_time: i64, partial_ticks: f32) -> f32 {
 /// lookup table. Its selected entry is evaluated with the same table-index and
 /// table-angle formulas, avoiding a per-world 256 KiB copy of that table.
 pub fn legacy_overworld_sky_brightness(day_time: i64, partial_ticks: f32) -> f32 {
+    legacy_overworld_sky_brightness_with_weather(day_time, partial_ticks, 0.0, 0.0, 0.0, 0.0)
+}
+
+/// Returns the 1.5.2 Overworld sky brightness with interpolated rain and thunder.
+///
+/// The four weather values are the previous/current World rain and thunder
+/// strengths. Java interpolates thunder and then scales it by interpolated
+/// rain before applying the two independent sunlight attenuation factors.
+pub fn legacy_overworld_sky_brightness_with_weather(
+    day_time: i64,
+    partial_ticks: f32,
+    previous_rain: f32,
+    rain: f32,
+    previous_thunder: f32,
+    thunder: f32,
+) -> f32 {
     let phase = legacy_overworld_time_of_day(day_time, partial_ticks);
     let angle = phase * core::f32::consts::PI * 2.0;
-    let sunlight = 1.0 - (1.0 - (legacy_math_helper_cos(angle) * 2.0 + 0.2)).clamp(0.0, 1.0);
+    let mut sunlight = 1.0 - (1.0 - (legacy_math_helper_cos(angle) * 2.0 + 0.2)).clamp(0.0, 1.0);
+
+    let rain_strength = previous_rain + (rain - previous_rain) * partial_ticks;
+    let rain_factor = 1.0 - f64::from(rain_strength * 5.0) / 16.0;
+    sunlight = (f64::from(sunlight) * rain_factor) as f32;
+
+    let thunder_strength =
+        (previous_thunder + (thunder - previous_thunder) * partial_ticks) * rain_strength;
+    let thunder_factor = 1.0 - f64::from(thunder_strength * 5.0) / 16.0;
+    sunlight = (f64::from(sunlight) * thunder_factor) as f32;
+
     sunlight * 0.8 + 0.2
 }
 
