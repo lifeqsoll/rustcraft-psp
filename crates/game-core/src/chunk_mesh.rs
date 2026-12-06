@@ -545,7 +545,7 @@ impl ChunkMesh {
                     let block_id = state.legacy_id().raw();
                     let is_translucent_glass = block_id == 20;
                     let is_translucent_ice = block_id == 79;
-                    let ao_enabled = shape.is_full() && legacy_ambient_occlusion_enabled(block_id);
+                    let ao_enabled = legacy_ambient_occlusion_applies_to_shape(block_id, shape);
                     let mut ao_neighborhood = None;
 
                     for face in BlockFace::ALL {
@@ -633,14 +633,15 @@ impl ChunkMesh {
                                 Some(sample_face_ambient_occlusion(
                                     ao_neighborhood.as_ref().expect("AO samples initialized"),
                                     face,
+                                    plane,
                                 ))
                             } else {
                                 None
                             };
                             let corner_brightness = if ao_enabled && lightmap.is_some() {
-                                ao_neighborhood
-                                    .as_ref()
-                                    .map(|samples| sample_face_corner_brightness(samples, face))
+                                ao_neighborhood.as_ref().map(|samples| {
+                                    sample_face_corner_brightness(samples, face, plane)
+                                })
                             } else {
                                 None
                             };
@@ -1308,8 +1309,13 @@ fn sample_ambient_occlusion_neighborhood(
 fn sample_face_ambient_occlusion(
     samples: &AmbientOcclusionNeighborhood,
     face: BlockFace,
+    plane: u8,
 ) -> [f32; 4] {
-    let normal = face.offset();
+    let normal = if face.is_boundary_plane(plane) {
+        face.offset()
+    } else {
+        (0, 0, 0)
+    };
     let (u_axis, v_axis) = face.tile_axes();
     let mut shades = [1.0; 4];
     for (index, (u, v)) in [(0_u8, 0_u8), (1, 0), (1, 1), (0, 1)]
@@ -1335,8 +1341,13 @@ fn sample_face_ambient_occlusion(
 fn sample_face_corner_brightness(
     samples: &AmbientOcclusionNeighborhood,
     face: BlockFace,
+    plane: u8,
 ) -> [u32; 4] {
-    let normal = face.offset();
+    let normal = if face.is_boundary_plane(plane) {
+        face.offset()
+    } else {
+        (0, 0, 0)
+    };
     let (u_axis, v_axis) = face.tile_axes();
     let fallback = samples
         .packed_light(normal)
@@ -3397,9 +3408,11 @@ const fn legacy_face_shade(face: BlockFace) -> u32 {
     }
 }
 
-/// Matches the original 1.5.2 `Block.IS_TRANSLUCENT` dispatch flag: when it is
-/// false and ambient occlusion is enabled, normal full cubes use the minimum
-/// AO path. Partial source shapes are still deferred to the maximum-AO path.
+/// Matches the original 1.5.2 `Block.IS_TRANSLUCENT` dispatch flag for blocks
+/// whose mesh path has been covered. Full cubes use the minimum-AO renderer;
+/// the stone slab uses the maximum-AO renderer with its half-height bounds.
+/// Other partial/custom render shapes remain on the prior path until their
+/// renderer-specific AO behavior has a Java oracle.
 const fn legacy_ambient_occlusion_enabled(id: u16) -> bool {
     !matches!(
         id,
@@ -3407,6 +3420,10 @@ const fn legacy_ambient_occlusion_enabled(id: u16) -> bool {
             | 90 | 93..=94 | 104..=106 | 111 | 115 | 119 | 127 | 131..=132 | 140..=144
             | 149..=150 | 157
     )
+}
+
+const fn legacy_ambient_occlusion_applies_to_shape(id: u16, shape: BlockShape) -> bool {
+    legacy_ambient_occlusion_enabled(id) && (shape.is_full() || id == 44)
 }
 
 /// Legacy `Block.isSolid(id)` registry behavior used by WorldView's solid-block
@@ -3472,7 +3489,10 @@ mod packed_light_tests {
 
 #[cfg(test)]
 mod ambient_occlusion_registry_tests {
-    use super::{legacy_ambient_occlusion_enabled, legacy_block_is_solid_for_ambient_occlusion};
+    use super::{
+        BlockShape, legacy_ambient_occlusion_applies_to_shape, legacy_ambient_occlusion_enabled,
+        legacy_block_is_solid_for_ambient_occlusion,
+    };
 
     const JAVA_152_SOLID_BLOCK_MASK: [u64; 4] = [
         0x6713_ae08_03eb_f0be,
@@ -3503,6 +3523,26 @@ mod ambient_occlusion_registry_tests {
                 "AO source eligibility for legacy ID {id}"
             );
         }
+    }
+
+    #[test]
+    fn partial_ambient_occlusion_is_limited_to_the_verified_stone_slab_path() {
+        assert!(legacy_ambient_occlusion_applies_to_shape(
+            44,
+            BlockShape::LOWER_SLAB
+        ));
+        assert!(legacy_ambient_occlusion_applies_to_shape(
+            44,
+            BlockShape::UPPER_SLAB
+        ));
+        assert!(!legacy_ambient_occlusion_applies_to_shape(
+            53,
+            BlockShape::LOWER_SLAB
+        ));
+        assert!(legacy_ambient_occlusion_applies_to_shape(
+            1,
+            BlockShape::FULL
+        ));
     }
 }
 

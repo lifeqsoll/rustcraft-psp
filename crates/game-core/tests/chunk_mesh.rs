@@ -3185,6 +3185,43 @@ fn full_cube_ambient_occlusion_darkens_only_the_occluded_corner() {
 }
 
 #[test]
+fn lower_slab_partial_ambient_occlusion_matches_original_side_corner() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+    )
+    .unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(8, 64, 8), BlockState::from_raw(44))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(9, 65, 9), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let lightmap = [0xffff_ffff; 256];
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 4, 4096, &lightmap).unwrap();
+    let corner_colors = mesh
+        .vertices()
+        .iter()
+        .filter(|vertex| vertex.position == [9.0, 0.5, 9.0])
+        .map(|vertex| vertex.color)
+        .collect::<Vec<_>>();
+    assert!(
+        corner_colors.contains(&0xffff_ffff),
+        "corner colors: {corner_colors:08x?}"
+    );
+    assert!(
+        corner_colors.contains(&0xffb8_b8b8),
+        "corner colors: {corner_colors:08x?}"
+    );
+    assert!(
+        corner_colors.contains(&0xff8a_8a8a),
+        "corner colors: {corner_colors:08x?}"
+    );
+}
+
+#[test]
 fn full_cube_ambient_occlusion_averages_two_side_occluders_at_corner() {
     let mut chunks = ChunkStore::new(
         ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
