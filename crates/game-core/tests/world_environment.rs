@@ -1,0 +1,56 @@
+use rustcraft_core::lightmap::LightmapInputs;
+
+const SKY_BRIGHTNESS_152: &str = include_str!("fixtures/mc152_world_sky_brightness_r1.tsv");
+
+#[test]
+fn overworld_sky_brightness_matches_152_world_and_dimension_bytecode_fixtures() {
+    for line in SKY_BRIGHTNESS_152
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let mut fields = line.split('\t');
+        let day_time = fields
+            .next()
+            .expect("day time")
+            .parse::<i64>()
+            .expect("valid day time");
+        let partial = fields
+            .next()
+            .expect("partial tick")
+            .parse::<f32>()
+            .expect("valid partial tick");
+        let expected_time_of_day =
+            u32::from_str_radix(fields.next().expect("time of day bits"), 16)
+                .expect("valid time of day bits");
+        let expected_sky_brightness =
+            u32::from_str_radix(fields.next().expect("sky brightness bits"), 16)
+                .expect("valid sky brightness bits");
+
+        let inputs = LightmapInputs::overworld_for_time(day_time, partial);
+        let actual_sky_brightness = inputs.sky_brightness;
+        let expected_sky_brightness = f32::from_bits(expected_sky_brightness);
+        assert!(
+            (actual_sky_brightness - expected_sky_brightness).abs() <= 1.0e-6,
+            "day_time={day_time}, partial={partial}: expected {expected_sky_brightness:?}, got {actual_sky_brightness:?}"
+        );
+
+        let actual_time_of_day =
+            rustcraft_core::lightmap::legacy_overworld_time_of_day(day_time, partial);
+        let expected_time_of_day = f32::from_bits(expected_time_of_day);
+        assert!(
+            (actual_time_of_day - expected_time_of_day).abs() <= 1.0e-6,
+            "day_time={day_time}, partial={partial}: expected phase {expected_time_of_day:?}, got {actual_time_of_day:?}"
+        );
+    }
+}
+
+#[test]
+fn initial_lightmap_tracks_loaded_day_time_without_introducing_weather() {
+    let dawn = LightmapInputs::overworld_for_time(0, 0.0);
+    let noon = LightmapInputs::overworld_for_time(6000, 0.0);
+    let midnight = LightmapInputs::overworld_for_time(18000, 0.0);
+
+    assert!(dawn.sky_brightness < noon.sky_brightness);
+    assert_eq!(noon.sky_brightness, 1.0);
+    assert_eq!(midnight.sky_brightness, 0.2);
+}

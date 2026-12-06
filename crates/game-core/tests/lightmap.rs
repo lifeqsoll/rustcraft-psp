@@ -8,6 +8,10 @@ const LIGHTNING_GAMMA_0: &str = include_str!("fixtures/mc152_lightmap_lightning_
 const DAY_TORCH_08_GAMMA_0: &str =
     include_str!("fixtures/mc152_lightmap_day_torch08_gamma0_v1.tsv");
 const DAY_SUNRISE_GAMMA_0: &str = include_str!("fixtures/mc152_lightmap_day_sunrise_gamma0_v1.tsv");
+const WORLD_TIME_DAWN_GAMMA_0: &str =
+    include_str!("fixtures/mc152_lightmap_world_time_dawn_gamma0_v1.tsv");
+const WORLD_TIME_MIDNIGHT_GAMMA_0: &str =
+    include_str!("fixtures/mc152_lightmap_world_time_midnight_gamma0_v1.tsv");
 
 fn fixture_brightness(text: &str) -> [f32; 16] {
     let line = text
@@ -128,4 +132,17 @@ fn all_256_pixels_match_original_152_for_controlled_environments() {
         false,
         Some(0.4),
     );
+}
+
+#[test]
+fn time_derived_dawn_noon_and_midnight_lightmaps_match_original_152() {
+    for (day_time, fixture) in [
+        (0, WORLD_TIME_DAWN_GAMMA_0),
+        (6000, DAY_GAMMA_0),
+        (18000, WORLD_TIME_MIDNIGHT_GAMMA_0),
+    ] {
+        let mut inputs = LightmapInputs::overworld_for_time(day_time, 0.0);
+        inputs.dimension_brightness = fixture_brightness(fixture);
+        assert_eq!(build_legacy_lightmap(&inputs), fixture_pixels(fixture));
+    }
 }

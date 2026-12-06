@@ -2,8 +2,9 @@
 //!
 //! The game keeps sky light and block light as separate 0..=15 coordinates,
 //! then combines them through an environment-dependent 16×16 ABGR table. The
-//! interactive renderer currently supplies a fixed daytime Overworld table;
-//! dynamic time, weather and effects are not connected yet.
+//! generated-world renderer derives no-weather sunlight from persisted
+//! `DayTime` and refreshes resident meshes when the table changes. Weather,
+//! view-dependent sunrise tint and player effects remain separate inputs.
 
 /// Dimension branch used by `GameRenderer.updateLightMap` in 1.5.2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,8 +57,7 @@ pub struct LightmapInputs {
 }
 
 impl LightmapInputs {
-    /// Fixed full-day Overworld input used by the current generated-world path.
-    /// Dynamic world time, weather and effects are not wired to runtime yet.
+    /// Fixed full-day Overworld input used by controlled fixtures and defaults.
     pub const fn overworld_day() -> Self {
         Self {
             dimension_brightness: LIGHT_BRIGHTNESS_152,
@@ -70,6 +70,59 @@ impl LightmapInputs {
             night_vision_strength: None,
         }
     }
+
+    /// Builds the no-weather Overworld inputs for a saved 1.5.2 `DayTime`.
+    ///
+    /// Runtime rain, thunder, gamma, potion effects, torch flicker and the
+    /// camera-facing sunrise tint are separate inputs and are not synthesized
+    /// here. The time and sunlight calculations follow `Dimension.getTimeOfDay`
+    /// and the corresponding `World` bytecode.
+    pub fn overworld_for_time(day_time: i64, partial_ticks: f32) -> Self {
+        Self {
+            sky_brightness: legacy_overworld_sky_brightness(day_time, partial_ticks),
+            ..Self::overworld_day()
+        }
+    }
+}
+
+/// Returns the smoothed 1.5.2 Overworld day phase in the range `[0, 1]`.
+///
+/// This matches `Dimension.getTimeOfDay(long, float)`: Java's signed remainder,
+/// 24,000-tick wrap, quarter-cycle offset, and cosine easing are kept in the
+/// same float/double order as the original bytecode.
+pub fn legacy_overworld_time_of_day(day_time: i64, partial_ticks: f32) -> f32 {
+    let wrapped_ticks = (day_time % 24_000) as i32 as f32;
+    let mut phase = (wrapped_ticks + partial_ticks) / 24_000.0 - 0.25;
+    if phase < 0.0 {
+        phase += 1.0;
+    }
+    if phase > 1.0 {
+        phase -= 1.0;
+    }
+
+    let unsmoothed_phase = phase;
+    let cosine = libm::cos(f64::from(phase) * core::f64::consts::PI);
+    let eased_phase = 1.0 - ((cosine + 1.0) / 2.0) as f32;
+    phase = unsmoothed_phase + (eased_phase - unsmoothed_phase) / 3.0;
+    phase
+}
+
+/// Returns the no-weather 1.5.2 Overworld sky-light brightness for `DayTime`.
+///
+/// The original world calculation uses the 65,536-entry `MathHelper.cos`
+/// lookup table. Its selected entry is evaluated with the same table-index and
+/// table-angle formulas, avoiding a per-world 256 KiB copy of that table.
+pub fn legacy_overworld_sky_brightness(day_time: i64, partial_ticks: f32) -> f32 {
+    let phase = legacy_overworld_time_of_day(day_time, partial_ticks);
+    let angle = phase * core::f32::consts::PI * 2.0;
+    let sunlight = 1.0 - (1.0 - (legacy_math_helper_cos(angle) * 2.0 + 0.2)).clamp(0.0, 1.0);
+    sunlight * 0.8 + 0.2
+}
+
+fn legacy_math_helper_cos(angle: f32) -> f32 {
+    let table_index = (angle * 10_430.378 + 16_384.0) as i32 as u16;
+    let table_angle = (f64::from(table_index) * core::f64::consts::PI * 2.0) / 65_536.0;
+    libm::sin(table_angle) as f32
 }
 
 /// Builds the exact 256-entry ABGR table used by the 1.5.2 renderer.

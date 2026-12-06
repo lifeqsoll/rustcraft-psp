@@ -685,6 +685,7 @@ impl InteractiveWorld {
 
     fn build_generated(
         seed: i64,
+        day_time: i64,
         paths: LegacyWorldPaths,
         storage: &mut PspStorage,
         heap: &mut HeapAccounting,
@@ -882,7 +883,7 @@ impl InteractiveWorld {
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 failed_light_updates: [None; RESIDENT_CHUNKS],
-                lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
+                lightmap: build_legacy_lightmap(&LightmapInputs::overworld_for_time(day_time, 0.0)),
             },
             spawn,
         ))
@@ -1269,6 +1270,37 @@ impl InteractiveWorld {
             },
             loading,
         )
+    }
+
+    fn update_lightmap_for_time(
+        &mut self,
+        day_time: i64,
+        queue: &mut DirtyMeshQueue,
+    ) -> PlatformResult<bool> {
+        let lightmap = build_legacy_lightmap(&LightmapInputs::overworld_for_time(day_time, 0.0));
+        if lightmap == self.lightmap {
+            return Ok(false);
+        }
+
+        self.lightmap = lightmap;
+        if let Some(pending) = self.pending_mesh_build.take() {
+            queue.insert(pending.section)?;
+        }
+
+        let center = self.streaming_transition.committed_center();
+        for mesh in &self.meshes {
+            if !self.chunk_handles.contains(&mesh.chunk) {
+                continue;
+            }
+            let position = self.chunks.position(mesh.chunk).map_err(chunk_error)?;
+            if self.window.contains(center, position) {
+                queue.insert(DirtyMeshSection {
+                    chunk: mesh.chunk,
+                    section_y: mesh.section_y,
+                })?;
+            }
+        }
+        Ok(true)
     }
 
     fn queue_mesh_sections_for_edit(
@@ -3896,6 +3928,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             generated_session
                 .as_ref()
                 .ok_or_else(|| invalid_error(Operation::Open))?
+                .world_time
+                .day_time(),
+            generated_session
+                .as_ref()
+                .ok_or_else(|| invalid_error(Operation::Open))?
                 .paths
                 .clone(),
             storage,
@@ -4643,6 +4680,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 && let Some(session) = generated_session.as_mut()
             {
                 session.world_time.tick();
+                world.update_lightmap_for_time(
+                    session.world_time.day_time(),
+                    &mut dirty_mesh_sections,
+                )?;
             }
             if pause_open || quick_actions_open || inventory_open {
                 continue;
