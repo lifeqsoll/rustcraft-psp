@@ -1053,7 +1053,7 @@ fn fence_connects_to(
     match world.block(neighbor) {
         BlockQuery::Loaded(state) => {
             let id = state.legacy_id().raw();
-            Ok(id == fence_id || id == 107 || legacy_neighbor_occlusion_heuristic(id))
+            Ok(legacy_fence_connects_to_neighbor(fence_id, id))
         }
         BlockQuery::Unloaded | BlockQuery::OutOfBounds => Ok(false),
         BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
@@ -1268,13 +1268,50 @@ fn legacy_block_is_solid_render(id: u16) -> bool {
 
 #[cfg(test)]
 mod snow_solid_render_tests {
-    use super::{BlockState, pane_neighbor_connects, snow_neighbor_is_normal_cube};
+    use super::{
+        BlockState, legacy_fence_connects_to_neighbor, legacy_fence_solid_cube_neighbor,
+        pane_neighbor_connects, snow_neighbor_is_normal_cube,
+    };
 
     const JAVA_1_5_2_SOLID_RENDER_IDS: &[u16] = &[
         1, 2, 3, 4, 5, 7, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 24, 25, 35, 41, 42, 43, 45,
         46, 47, 48, 49, 56, 57, 58, 61, 62, 73, 74, 80, 82, 84, 86, 87, 88, 89, 91, 95, 97, 98, 99,
         100, 103, 110, 112, 121, 123, 124, 125, 129, 133, 137, 152, 153, 155, 158,
     ];
+
+    const JAVA_1_5_2_FENCE_SOLID_CUBE_IDS: &[u16] = &[
+        1, 2, 3, 4, 5, 7, 12, 13, 14, 15, 16, 17, 19, 21, 22, 23, 24, 25, 35, 41, 42, 43, 45, 47,
+        48, 49, 52, 56, 57, 58, 61, 62, 73, 74, 80, 82, 84, 87, 88, 95, 97, 98, 99, 100, 110, 112,
+        120, 121, 123, 124, 125, 129, 133, 137, 152, 153, 155, 158,
+    ];
+
+    #[test]
+    fn fence_solid_cube_predicate_matches_the_java_152_block_registry() {
+        for id in 0_u16..=255 {
+            let expected = JAVA_1_5_2_FENCE_SOLID_CUBE_IDS.contains(&id);
+            assert_eq!(
+                legacy_fence_solid_cube_neighbor(id),
+                expected,
+                "legacy block ID {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn fence_connectivity_matches_the_java_152_registry_for_both_families() {
+        for fence_id in [85_u16, 113] {
+            for neighbor_id in 0_u16..=255 {
+                let expected = neighbor_id == fence_id
+                    || neighbor_id == 107
+                    || JAVA_1_5_2_FENCE_SOLID_CUBE_IDS.contains(&neighbor_id);
+                assert_eq!(
+                    legacy_fence_connects_to_neighbor(fence_id, neighbor_id),
+                    expected,
+                    "fence ID {fence_id}, neighbor ID {neighbor_id}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn snow_neighbor_predicate_matches_the_java_152_block_registry() {
@@ -1458,27 +1495,42 @@ fn pane_neighbor_connects(pane_id: u16, neighbor_id: u16) -> bool {
     neighbor_id == pane_id || neighbor_id == 20 || legacy_block_is_solid_render(neighbor_id)
 }
 
-fn legacy_neighbor_occlusion_heuristic(id: u16) -> bool {
+fn legacy_fence_connects_to_neighbor(fence_id: u16, neighbor_id: u16) -> bool {
+    neighbor_id == fence_id || neighbor_id == 107 || legacy_fence_solid_cube_neighbor(neighbor_id)
+}
+
+fn legacy_fence_solid_cube_neighbor(id: u16) -> bool {
     matches!(
         id,
         1..=5
             | 7
             | 12..=17
             | 19
-            | 21..=24
+            | 21..=25
             | 35
-            | 39..=43
-            | 45..=49
+            | 41..=43
+            | 45
+            | 47..=49
+            | 52
             | 56..=58
+            | 61..=62
             | 73..=74
             | 80
             | 82
-            | 87..=89
-            | 98
+            | 84
+            | 87..=88
+            | 95
+            | 97..=100
+            | 110
             | 112
+            | 120..=121
+            | 123..=125
+            | 129
             | 133
-            | 152
+            | 137
+            | 152..=153
             | 155
+            | 158
     )
 }
 
