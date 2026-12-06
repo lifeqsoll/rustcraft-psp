@@ -302,11 +302,11 @@ impl<
         let mut display_buffer = ptr::null_mut::<c_void>();
         let mut buffer_width = 0_usize;
         let mut pixel_format = DisplayPixelFormat::Psm5650;
-        // submit_frame queues the completed surface for the next VBlank; wait
-        // for that latch before asking the display API which buffer is active.
-        unsafe { sys::sceDisplayWaitVblankStart() };
-        // SAFETY: The output pointers are valid locals; Immediate reads the
-        // display surface latched after the just-completed submit.
+        // SAFETY: The output pointers are valid locals. Query the currently
+        // displayed surface immediately: waiting for VBlank here could latch
+        // a different buffer after the user presses SELECT, losing the frame
+        // that showed the reported display artifact. No new frame is submitted
+        // until this synchronous snapshot returns.
         let result = unsafe {
             sys::sceDisplayGetFrameBuf(
                 &mut display_buffer,
