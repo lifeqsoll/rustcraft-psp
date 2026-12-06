@@ -105,6 +105,13 @@ pub struct LightSectionUpdate<'a> {
     pub sky_light: &'a [u8],
 }
 
+/// Identifies the light sections that actually changed in one resident chunk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChangedLightSections {
+    pub chunk: ChunkHandle,
+    pub section_mask: u16,
+}
+
 impl<'a> LightSectionUpdate<'a> {
     pub const fn new(
         chunk: ChunkHandle,
@@ -235,6 +242,7 @@ pub enum ChunkError {
     DirtyChunk,
     RevisionExhausted,
     LightRevisionExhausted,
+    ChangedLightOutputTooSmall,
     InvalidTransition,
     InvalidSectionY,
     DuplicateLightUpdate,
@@ -1150,7 +1158,32 @@ impl ChunkStore {
         &mut self,
         updates: &[LightSectionUpdate<'_>],
     ) -> Result<(), ChunkError> {
+        self.replace_section_lights_many_inner(updates, None)
+            .map(|_| ())
+    }
+
+    /// Atomically replaces packed light sections and reports the exact changed sections.
+    ///
+    /// `changed` is caller-owned and must have one entry per chunk that changes.
+    /// A too-small output slice fails before any light data is modified.
+    pub fn replace_section_lights_many_with_changes(
+        &mut self,
+        updates: &[LightSectionUpdate<'_>],
+        changed: &mut [Option<ChangedLightSections>],
+    ) -> Result<usize, ChunkError> {
+        self.replace_section_lights_many_inner(updates, Some(changed))
+    }
+
+    fn replace_section_lights_many_inner(
+        &mut self,
+        updates: &[LightSectionUpdate<'_>],
+        mut changed_output: Option<&mut [Option<ChangedLightSections>]>,
+    ) -> Result<usize, ChunkError> {
+        if let Some(output) = changed_output.as_deref_mut() {
+            output.fill(None);
+        }
         let mut prepared_count = 0_usize;
+        let mut changed_chunk_count = 0_usize;
         let mut added_slots = 0_usize;
         let mut freed_slots = 0_usize;
         let mut next_used_bytes = self.lights.used_bytes;
@@ -1213,7 +1246,7 @@ impl ChunkStore {
         }
 
         if prepared_count == 0 {
-            return Ok(());
+            return Ok(0);
         }
         if next_used_bytes > self.lights.max_bytes {
             return Err(ChunkError::LightBudgetExceeded);
@@ -1251,6 +1284,9 @@ impl ChunkStore {
                 has_change |= !matches;
             }
             if has_change {
+                changed_chunk_count = changed_chunk_count
+                    .checked_add(1)
+                    .ok_or(ChunkError::LightSectionCapacityFull)?;
                 self.chunk(update.chunk)?
                     .light_revision
                     .checked_add(1)
@@ -1258,6 +1294,11 @@ impl ChunkStore {
             }
         }
 
+        if let Some(output) = changed_output.as_deref()
+            && changed_chunk_count > output.len()
+        {
+            return Err(ChunkError::ChangedLightOutputTooSmall);
+        }
         let mut prepared = Vec::new();
         prepared
             .try_reserve_exact(prepared_count)
@@ -1297,6 +1338,35 @@ impl ChunkStore {
                 old_bytes,
                 new_bytes,
             });
+        }
+
+        if let Some(output) = changed_output {
+            let mut output_count = 0;
+            for update in &prepared {
+                let entry_index = output[..output_count]
+                    .iter()
+                    .position(|entry| entry.is_some_and(|entry| entry.chunk == update.chunk));
+                let index = if let Some(index) = entry_index {
+                    index
+                } else {
+                    if output_count >= output.len() {
+                        return Err(ChunkError::ChangedLightOutputTooSmall);
+                    }
+                    let index = output_count;
+                    output[index] = Some(ChangedLightSections {
+                        chunk: update.chunk,
+                        section_mask: 0,
+                    });
+                    output_count += 1;
+                    index
+                };
+                let entry = output[index].as_mut().expect("changed entry was inserted");
+                entry.section_mask |= 1_u16 << update.section_index;
+            }
+            if output_count != changed_chunk_count {
+                output.fill(None);
+                return Err(ChunkError::ChangedLightOutputTooSmall);
+            }
         }
 
         for update in prepared
@@ -1363,7 +1433,7 @@ impl ChunkStore {
             chunk.light_revision += 1;
             chunk.dirty = true;
         }
-        Ok(())
+        Ok(changed_chunk_count)
     }
 
     /// Copies packed channels into caller-owned buffers; absent channels read as zero.

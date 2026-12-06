@@ -19,6 +19,15 @@ pub const MAX_SECTION_MESH_VERTICES: usize = 16 * 16 * 16 * 24 * 6;
 /// The extra cells cover stair-corner queries as well as face visibility.
 pub const MESH_EDIT_DEPENDENCY_RADIUS: i64 = 2;
 
+/// Expands changed light sections to the mesh sections that can sample them.
+///
+/// Face-light and ambient-occlusion samples reach one block across a vertical
+/// section boundary, so a changed section can affect itself and its immediate
+/// vertical neighbors.
+pub const fn mesh_sections_affected_by_light_changes(changed_sections: u16) -> u16 {
+    changed_sections | (changed_sections << 1) | (changed_sections >> 1)
+}
+
 /// Returns whether an edited block can affect this chunk section's mesh.
 ///
 /// Meshes may query blocks across chunk and section boundaries for face

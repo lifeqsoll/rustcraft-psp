@@ -13,11 +13,15 @@ use rustcraft_core::{
         place_chunk_block, player_interaction_tick,
     },
     blocks::{BlockState, LegacyBlockId},
-    chunk_mesh::{ChunkMesh, ChunkMeshError, ChunkMeshYRange, section_may_depend_on_block_edit},
+    chunk_mesh::{
+        ChunkMesh, ChunkMeshError, ChunkMeshYRange, mesh_sections_affected_by_light_changes,
+        section_may_depend_on_block_edit,
+    },
     chunks::{
-        BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
-        DirtyLightScheduler, GenerationOutcome, LightChannel, LightSectionUpdate,
-        block_edit_may_change_block_light, can_skip_block_light_rebuild_for_edit,
+        BlockQuery, ChangedLightSections, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore,
+        ChunkStoreConfig, DirtyLightScheduler, GenerationOutcome, LightChannel,
+        LightSectionUpdate, block_edit_may_change_block_light,
+        can_skip_block_light_rebuild_for_edit,
     },
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
@@ -504,7 +508,7 @@ struct RuntimeLightReport {
     position: ChunkPos,
     dirty_sections: u16,
     chunks_rebuilt: usize,
-    changed_positions: [Option<ChunkPos>; 9],
+    changed_sections: [Option<ChangedLightSections>; 9],
     changed_count: usize,
     skipped_unlit_edit: bool,
     skylight_requested: bool,
@@ -1460,23 +1464,22 @@ impl InteractiveWorld {
 
     fn queue_mesh_sections_for_light_changes(
         &self,
-        changed_positions: &[Option<ChunkPos>; 9],
+        changed_sections: &[Option<ChangedLightSections>; 9],
         changed_count: usize,
         queue: &mut DirtyMeshQueue,
     ) -> PlatformResult<()> {
         let center = self.streaming_transition.committed_center();
-        for position in changed_positions.iter().take(changed_count).flatten() {
-            if !self.window.contains(center, *position) {
+        for changed in changed_sections.iter().take(changed_count).flatten() {
+            let position = self.chunks.position(changed.chunk).map_err(chunk_error)?;
+            if !self.window.contains(center, position) {
                 continue;
             }
-            let Some(&handle) = self
-                .chunk_handles
-                .iter()
-                .find(|&&handle| self.chunks.position(handle).ok() == Some(*position))
-            else {
-                continue;
-            };
+            let handle = changed.chunk;
+            let mesh_sections = mesh_sections_affected_by_light_changes(changed.section_mask);
             for section_y in 0..16 {
+                if mesh_sections & (1 << section_y) == 0 {
+                    continue;
+                }
                 if self
                     .chunks
                     .section_storage_kind(handle, section_y)
@@ -2140,7 +2143,7 @@ impl InteractiveWorld {
                 position,
                 dirty_sections,
                 chunks_rebuilt: 0,
-                changed_positions: [None; 9],
+                changed_sections: [None; 9],
                 changed_count: 0,
                 skipped_unlit_edit: true,
                 skylight_requested: false,
@@ -2238,7 +2241,7 @@ impl InteractiveWorld {
                     position,
                     dirty_sections,
                     chunks_rebuilt: 0,
-                    changed_positions: [None; 9],
+                    changed_sections: [None; 9],
                     changed_count: 0,
                     skipped_unlit_edit: false,
                     skylight_requested: skylight_center.is_some(),
@@ -2321,7 +2324,7 @@ impl InteractiveWorld {
                     position: pending.position,
                     dirty_sections: pending.dirty_sections,
                     chunks_rebuilt: 0,
-                    changed_positions: [None; 9],
+                    changed_sections: [None; 9],
                     changed_count: 0,
                     skipped_unlit_edit: false,
                     skylight_requested: pending.skylight_center.is_some(),
@@ -2354,6 +2357,7 @@ impl InteractiveWorld {
         let captured_dirty = pending.captured_dirty;
         let neighborhood_count = pending.count;
         let skylight_center = pending.skylight_center;
+        let mut changed_sections = [None; 9];
         let rebuilt = match pending.job.finish() {
             Ok(rebuilt) => rebuilt,
             Err(error) => {
@@ -2361,7 +2365,7 @@ impl InteractiveWorld {
                     position,
                     dirty_sections,
                     chunks_rebuilt: 0,
-                    changed_positions: [None; 9],
+                    changed_sections: [None; 9],
                     changed_count: 0,
                     skipped_unlit_edit: false,
                     skylight_requested: skylight_center.is_some(),
@@ -2399,8 +2403,9 @@ impl InteractiveWorld {
                     ));
                 }
             }
-            self.chunks
-                .replace_section_lights_many(&updates)
+            let changed_count = self
+                .chunks
+                .replace_section_lights_many_with_changes(&updates, &mut changed_sections)
                 .map_err(RuntimeLightError::Store)?;
             for &(captured_handle, captured_mask) in &captured_dirty[..neighborhood_count] {
                 if captured_mask != 0 {
@@ -2409,18 +2414,17 @@ impl InteractiveWorld {
                         .map_err(RuntimeLightError::Store)?;
                 }
             }
-            Ok(rebuilt.len())
+            Ok((rebuilt.len(), changed_count))
         })();
 
-        let chunks_rebuilt = rebuild_result.as_ref().copied().unwrap_or(0);
+        let chunks_rebuilt = rebuild_result.as_ref().map_or(0, |result| result.0);
+        let changed_count = rebuild_result.as_ref().map_or(0, |result| result.1);
         let result = rebuild_result.map(|_| ());
         if result.is_ok()
             && let Some(center) = skylight_center
         {
             self.clear_pending_skylight(center);
         }
-        let mut changed_positions = [None; 9];
-        let mut changed_count = 0;
         if result.is_err() {
             self.remember_light_failure(
                 position,
@@ -2429,15 +2433,9 @@ impl InteractiveWorld {
                 self.chunks.light_section_count(),
             );
         } else {
-            for (index, &chunk_handle) in neighborhood[..neighborhood_count].iter().enumerate() {
+            for &chunk_handle in &neighborhood[..neighborhood_count] {
                 if let Ok(chunk_position) = self.chunks.position(chunk_handle) {
                     self.clear_light_failure(chunk_position);
-                    if self.chunks.light_revision(chunk_handle)
-                        != Ok(pending.light_revisions[index])
-                    {
-                        changed_positions[changed_count] = Some(chunk_position);
-                        changed_count += 1;
-                    }
                 }
             }
         }
@@ -2445,7 +2443,7 @@ impl InteractiveWorld {
             position,
             dirty_sections,
             chunks_rebuilt,
-            changed_positions,
+            changed_sections,
             changed_count,
             skipped_unlit_edit: false,
             skylight_requested: skylight_center.is_some(),
@@ -5273,7 +5271,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             let elapsed_us = report.elapsed_us.unwrap_or(frame_elapsed_us);
             if report.result.is_ok() && !report.skipped_unlit_edit {
                 world.queue_mesh_sections_for_light_changes(
-                    &report.changed_positions,
+                    &report.changed_sections,
                     report.changed_count,
                     &mut dirty_mesh_sections,
                 )?;

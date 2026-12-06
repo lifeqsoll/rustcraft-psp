@@ -1,8 +1,9 @@
 use rustcraft_core::blocks::BlockState;
-use rustcraft_core::chunk_mesh::ChunkMesh;
+use rustcraft_core::chunk_mesh::{ChunkMesh, mesh_sections_affected_by_light_changes};
 use rustcraft_core::chunks::{
-    ChunkError, ChunkLifecycle, ChunkStore, ChunkStoreConfig, LIGHT_NIBBLE_BYTES, LightChannel,
-    LightSectionUpdate, block_edit_may_change_block_light, can_skip_block_light_rebuild_for_edit,
+    ChangedLightSections, ChunkError, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
+    LIGHT_NIBBLE_BYTES, LightChannel, LightSectionUpdate, block_edit_may_change_block_light,
+    can_skip_block_light_rebuild_for_edit,
 };
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
@@ -243,6 +244,92 @@ fn batched_light_replacement_advances_each_changed_chunk_once() {
     assert_eq!(chunks.light_revision(east), Ok(1));
     assert_eq!(chunks.light_section_count(), 3);
     assert_eq!(chunks.light_bytes(), LIGHT_NIBBLE_BYTES * 3);
+}
+
+#[test]
+fn batched_light_replacement_reports_only_changed_section_masks() {
+    let mut chunks = store(8, LIGHT_NIBBLE_BYTES * 8);
+    let west = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    let zero = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut west_ground = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut west_upper = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut east_mid = vec![0; LIGHT_NIBBLE_BYTES];
+    set_nibble(&mut west_ground, 1, 4);
+    set_nibble(&mut west_upper, 7, 9);
+    set_nibble(&mut east_mid, 11, 3);
+    let updates = [
+        LightSectionUpdate::new(west, 0, &west_ground, &zero),
+        LightSectionUpdate::new(west, 1, &zero, &zero),
+        LightSectionUpdate::new(west, 3, &zero, &west_upper),
+        LightSectionUpdate::new(east, 5, &east_mid, &zero),
+    ];
+    let mut changed = [None; 2];
+
+    let count = chunks
+        .replace_section_lights_many_with_changes(&updates, &mut changed)
+        .unwrap();
+
+    assert_eq!(count, 2);
+    assert_eq!(
+        changed,
+        [
+            Some(ChangedLightSections {
+                chunk: west,
+                section_mask: (1 << 0) | (1 << 3),
+            }),
+            Some(ChangedLightSections {
+                chunk: east,
+                section_mask: 1 << 5,
+            }),
+        ]
+    );
+
+    assert_eq!(
+        chunks
+            .replace_section_lights_many_with_changes(&updates, &mut changed)
+            .unwrap(),
+        0
+    );
+    assert_eq!(changed, [None; 2]);
+}
+
+#[test]
+fn changed_section_output_capacity_is_checked_before_light_batch_commit() {
+    let mut chunks = store(4, LIGHT_NIBBLE_BYTES * 4);
+    let west = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let east = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    let zero = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut west_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut east_light = vec![0; LIGHT_NIBBLE_BYTES];
+    set_nibble(&mut west_light, 1, 4);
+    set_nibble(&mut east_light, 1, 5);
+    let updates = [
+        LightSectionUpdate::new(west, 0, &west_light, &zero),
+        LightSectionUpdate::new(east, 0, &east_light, &zero),
+    ];
+    let west_revision = chunks.light_revision(west).unwrap();
+    let east_revision = chunks.light_revision(east).unwrap();
+    let mut changed = [None; 1];
+
+    assert_eq!(
+        chunks.replace_section_lights_many_with_changes(&updates, &mut changed),
+        Err(ChunkError::ChangedLightOutputTooSmall)
+    );
+
+    assert_eq!(chunks.light_revision(west), Ok(west_revision));
+    assert_eq!(chunks.light_revision(east), Ok(east_revision));
+    assert_eq!(chunks.light_section_count(), 0);
+    assert_eq!(chunks.light_bytes(), 0);
+}
+
+#[test]
+fn changed_light_section_mask_expands_only_to_vertical_mesh_neighbors() {
+    assert_eq!(
+        mesh_sections_affected_by_light_changes((1 << 0) | (1 << 7) | (1 << 15)),
+        (1 << 0) | (1 << 1) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 14) | (1 << 15)
+    );
+    assert_eq!(mesh_sections_affected_by_light_changes(0), 0);
 }
 
 #[test]

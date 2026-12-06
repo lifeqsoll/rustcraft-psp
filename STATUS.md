@@ -1,10 +1,10 @@
 # RustCraft PSP status
 
-## 2026-12-07 opacity-edit SkyLight runtime — host verified, gameplay unverified
+## 2026-12-07 opacity-edit SkyLight and section-scoped mesh refresh — host verified, PPSSPP pending
 
-Opacity-changing block placement and mining now enqueue a cooperative SkyLight rebuild. It recomputes direct columns and six-neighbor propagation in bounded steps, shares a revision-checked snapshot with the runtime BlockLight rebuild, and publishes the arrays together only after completion. Pending lighting is drained before Anvil save. Existing Java 1.5.2 fixture values are reused across before → placement → removal to catch stale lateral light; a resident ChunkStore test covers closing and reopening a roof opening.
+Opacity-changing block placement and mining enqueue a cooperative SkyLight rebuild. It recomputes direct columns and six-neighbor propagation in bounded steps, shares a revision-checked snapshot with the runtime BlockLight rebuild, and publishes the arrays together only after completion. The lighting batch now reports exact changed-section masks; mesh refresh queues only those sections and their vertical neighbors. Pending lighting is drained before Anvil save. Existing Java 1.5.2 fixture values are reused across before → placement → removal to catch stale lateral light; a resident ChunkStore test covers closing and reopening a roof opening.
 
-Host debug/release suites and strict Clippy passed, and the generated-world PSP release target compiles. The generated-world PSP release target builds. A fresh `MEMSIZE=1` EBOOT is the next artifact check. No PPSSPP block-edit trace or physical PSP timing has verified this runtime path yet. D02 remains IN_PROGRESS; see [`docs/compat/legacy-lighting.md`](docs/compat/legacy-lighting.md) and the private run evidence.
+The previous isolated PPSSPP trace confirmed a block break and completed SkyLight rebuild, but observed 99 pending mesh sections; the corresponding Anvil file did not change during the save/reload attempt. Host debug/release workspace suites, strict Clippy, generated-world host check, and the PSP release target compile pass for the section-mask change. Next is a short isolated PPSSPP interaction run against the new EBOOT to measure the mesh queue. Save/reload, real PSP timing, and rendering remain unverified. D02 stays IN_PROGRESS; see [`docs/compat/legacy-lighting.md`](docs/compat/legacy-lighting.md) and the private run evidence.
 
 ## 2026-12-06 block visibility fix r29 — physical retest pending
 
