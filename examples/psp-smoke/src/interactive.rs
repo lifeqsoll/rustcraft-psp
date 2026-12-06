@@ -4532,9 +4532,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 inventory_repeat_at = now.saturating_add(140_000);
             }
             if horizontal != 0 || vertical != 0 {
+                let previous_inventory = creative_inventory;
                 creative_inventory.move_cursor(horizontal, vertical);
-                update_hud = true;
-                inventory_widget_invalidation.mark_dirty();
+                inventory_widget_invalidation
+                    .mark_navigation_changed(previous_inventory, creative_inventory);
+                update_hud |= previous_inventory.tab() != creative_inventory.tab()
+                    || previous_inventory.scroll_row() != creative_inventory.scroll_row();
                 log.line(
                     storage,
                     format_args!(
@@ -4547,28 +4550,40 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             }
             if mapped.inventory_pick_one {
                 inventory_trace_pending = true;
+                let previous_carried = creative_inventory.carried_stack();
+                let previous_hotbar = hotbar;
                 let result = creative_inventory.click_cross(&mut hotbar);
-                update_hud = true;
                 if result == CreativeInventoryAction::Changed {
-                    inventory_widget_invalidation.mark_dirty();
+                    update_hud |= previous_carried != creative_inventory.carried_stack();
+                    if hotbar != previous_hotbar {
+                        inventory_widget_invalidation.mark_icons_dirty();
+                    }
                 }
                 log_inventory_action(storage, log, "one_item", result, &creative_inventory);
             }
             if mapped.inventory_pick_stack {
                 inventory_trace_pending = true;
+                let previous_carried = creative_inventory.carried_stack();
+                let previous_hotbar = hotbar;
                 let result = creative_inventory.click_left(&mut hotbar);
-                update_hud = true;
                 if result == CreativeInventoryAction::Changed {
-                    inventory_widget_invalidation.mark_dirty();
+                    update_hud |= previous_carried != creative_inventory.carried_stack();
+                    if hotbar != previous_hotbar {
+                        inventory_widget_invalidation.mark_icons_dirty();
+                    }
                 }
                 log_inventory_action(storage, log, "stack", result, &creative_inventory);
             }
             if mapped.inventory_split_stack {
                 inventory_trace_pending = true;
+                let previous_carried = creative_inventory.carried_stack();
+                let previous_hotbar = hotbar;
                 let result = creative_inventory.click_right(&mut hotbar);
-                update_hud = true;
                 if result == CreativeInventoryAction::Changed {
-                    inventory_widget_invalidation.mark_dirty();
+                    update_hud |= previous_carried != creative_inventory.carried_stack();
+                    if hotbar != previous_hotbar {
+                        inventory_widget_invalidation.mark_icons_dirty();
+                    }
                 }
                 log_inventory_action(
                     storage,
@@ -4580,10 +4595,14 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             }
             if mapped.inventory_quick_transfer {
                 inventory_trace_pending = true;
+                let previous_carried = creative_inventory.carried_stack();
+                let previous_hotbar = hotbar;
                 let result = creative_inventory.quick_transfer(&mut hotbar);
-                update_hud = true;
                 if result == CreativeInventoryAction::Changed {
-                    inventory_widget_invalidation.mark_dirty();
+                    update_hud |= previous_carried != creative_inventory.carried_stack();
+                    if hotbar != previous_hotbar {
+                        inventory_widget_invalidation.mark_icons_dirty();
+                    }
                 }
                 log_inventory_action(storage, log, "quick_transfer", result, &creative_inventory);
             }
@@ -4599,7 +4618,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         )?;
         if inventory_trace_pending {
             log.line(storage, "inventory_trace,stage=streaming_complete");
-            log.flush(storage);
         }
         if let Some(event) = streaming.event {
             match event {
@@ -5058,7 +5076,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if picked_up > 0 {
                 dropped_item_mesh_dirty = true;
                 update_hud = true;
-                inventory_widget_invalidation.mark_dirty();
+                inventory_widget_invalidation.mark_icons_dirty();
                 log.line(
                     storage,
                     format_args!("items_picked_up,tick={tick},count={picked_up}"),
@@ -5122,7 +5140,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
         if inventory_trace_pending {
             log.line(storage, "inventory_trace,stage=lighting_complete");
-            log.flush(storage);
         }
 
         let accounted_before_sync = heap.current_bytes();
@@ -5159,7 +5176,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
         if inventory_trace_pending {
             log.line(storage, "inventory_trace,stage=mesh_refresh_complete");
-            log.flush(storage);
         }
 
         let player_view = player.view().map_err(player_error)?;
@@ -5203,7 +5219,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if update_hud {
             if inventory_trace_pending {
                 log.line(storage, "inventory_trace,stage=hud_build_begin");
-                log.flush(storage);
             }
             let hud = make_hud(
                 show_diagnostics,
@@ -5250,64 +5265,68 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     )?)?);
                 }
             }
-            if inventory_widget_invalidation.needs_refresh(inventory_open) {
-                build_creative_inventory_icon_vertices(
-                    &creative_inventory,
-                    &hotbar,
-                    &mut inventory_icon_vertices,
-                )?;
-                if let Some(previous) = inventory_icon_mesh.take() {
-                    renderer.release_mesh(previous)?;
-                }
-                inventory_icon_mesh = Some(renderer.upload_mesh(MeshData::new(
-                    &inventory_icon_vertices,
-                    Some(texture),
-                    RenderPass::Translucent,
-                )?)?);
-                build_creative_inventory_tab_vertices(
-                    &inventory_tabs_raster_rectangles,
-                    &creative_inventory,
-                    &mut inventory_tabs_vertices,
-                )?;
-                if let Some(previous) = inventory_tabs_mesh.take() {
-                    renderer.release_mesh(previous)?;
-                }
-                inventory_tabs_mesh = Some(renderer.upload_mesh(MeshData::new(
-                    &inventory_tabs_vertices,
-                    None,
-                    RenderPass::Translucent,
-                )?)?);
-                build_creative_inventory_cursor_vertices(
-                    creative_inventory.selection(),
-                    &creative_inventory,
-                    &mut inventory_cursor_vertices,
-                )?;
-                if let Some(previous) = inventory_cursor_mesh.take() {
-                    renderer.release_mesh(previous)?;
-                }
-                if inventory_cursor_vertices.is_empty() {
-                    inventory_cursor_mesh = None;
-                } else {
-                    inventory_cursor_mesh = Some(renderer.upload_mesh(MeshData::new(
-                        &inventory_cursor_vertices,
-                        Some(hotbar_texture),
-                        RenderPass::Translucent,
-                    )?)?);
-                }
-                inventory_widget_invalidation.mark_rendered();
-            }
-            if inventory_trace_pending {
-                log.line(storage, "inventory_trace,stage=hud_upload_complete");
-                log.flush(storage);
-            }
             last_hud_update = now;
             update_hud = false;
+        }
+        if inventory_widget_invalidation.needs_icons_refresh(inventory_open) {
+            build_creative_inventory_icon_vertices(
+                &creative_inventory,
+                &hotbar,
+                &mut inventory_icon_vertices,
+            )?;
+            if let Some(previous) = inventory_icon_mesh.take() {
+                renderer.release_mesh(previous)?;
+            }
+            inventory_icon_mesh = Some(renderer.upload_mesh(MeshData::new(
+                &inventory_icon_vertices,
+                Some(texture),
+                RenderPass::Translucent,
+            )?)?);
+            inventory_widget_invalidation.mark_icons_rendered();
+        }
+        if inventory_widget_invalidation.needs_tabs_refresh(inventory_open) {
+            build_creative_inventory_tab_vertices(
+                &inventory_tabs_raster_rectangles,
+                &creative_inventory,
+                &mut inventory_tabs_vertices,
+            )?;
+            if let Some(previous) = inventory_tabs_mesh.take() {
+                renderer.release_mesh(previous)?;
+            }
+            inventory_tabs_mesh = Some(renderer.upload_mesh(MeshData::new(
+                &inventory_tabs_vertices,
+                None,
+                RenderPass::Translucent,
+            )?)?);
+            inventory_widget_invalidation.mark_tabs_rendered();
+        }
+        if inventory_widget_invalidation.needs_cursor_refresh(inventory_open) {
+            build_creative_inventory_cursor_vertices(
+                creative_inventory.selection(),
+                &creative_inventory,
+                &mut inventory_cursor_vertices,
+            )?;
+            if let Some(previous) = inventory_cursor_mesh.take() {
+                renderer.release_mesh(previous)?;
+            }
+            if inventory_cursor_vertices.is_empty() {
+                inventory_cursor_mesh = None;
+            } else {
+                inventory_cursor_mesh = Some(renderer.upload_mesh(MeshData::new(
+                    &inventory_cursor_vertices,
+                    Some(hotbar_texture),
+                    RenderPass::Translucent,
+                )?)?);
+            }
+            inventory_widget_invalidation.mark_cursor_rendered();
+        }
+        if inventory_trace_pending {
+            log.line(storage, "inventory_trace,stage=hud_upload_complete");
         }
         let hud_transform = hud_model(&player_view)?;
         renderer.begin_frame(&camera, rgba(119, 171, 221, 255))?;
         if inventory_trace_pending {
             log.line(storage, "inventory_trace,stage=begin_frame_complete");
-            log.flush(storage);
         }
         let render_layer_mode = if cfg!(feature = "render-layer-diagnostic") {
             let mode = RenderLayerMode::at(
@@ -5420,13 +5439,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             if inventory_open {
                 if inventory_trace_pending {
                     log.line(storage, "inventory_trace,stage=draw_begin");
-                    log.flush(storage);
                 }
                 renderer.draw_mesh(inventory_dim_mesh, &hud_transform)?;
                 renderer.draw_mesh(inventory_panel_mesh, &hud_transform)?;
                 if inventory_trace_pending {
                     log.line(storage, "inventory_trace,stage=panel_draw_complete");
-                    log.flush(storage);
                 }
                 if let Some(mesh) = inventory_tabs_mesh {
                     renderer.draw_mesh(mesh, &hud_transform)?;
@@ -5436,7 +5453,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 }
                 if inventory_trace_pending {
                     log.line(storage, "inventory_trace,stage=catalog_draw_complete");
-                    log.flush(storage);
                 }
                 if let Some(mesh) = inventory_cursor_mesh {
                     renderer.draw_mesh(mesh, &hud_transform)?;
@@ -5449,7 +5465,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 renderer.draw_mesh(hud_mesh, &hud_transform)?;
                 if inventory_trace_pending {
                     log.line(storage, "inventory_trace,stage=overlay_draw_complete");
-                    log.flush(storage);
                 }
             } else {
                 renderer.draw_mesh(hud_mesh, &hud_transform)?;
@@ -5471,7 +5486,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         let frame_started = last_frame_started;
         if inventory_trace_pending {
             log.line(storage, "inventory_trace,stage=submit_begin");
-            log.flush(storage);
         }
         #[cfg(any(
             feature = "glass-preview",
@@ -5503,7 +5517,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     ),
                 ),
             }
-            log.flush(storage);
+            // Action and stage records are buffered while the frame runs.
+            // Persist them together after submit instead of synchronizing the
+            // Memory Stick once per action and at every renderer step.
+            flush_inventory_trace(storage, log);
         }
         #[cfg(any(
             feature = "glass-preview",
@@ -5708,9 +5725,9 @@ fn log_inventory_action(
             inventory.selection()
         ),
     );
-    // Persist the action before the changed widgets are uploaded and drawn.
-    // This keeps a PSP freeze from discarding the only record of the selected
-    // catalog item and carried stack.
+}
+
+fn flush_inventory_trace(storage: &mut PspStorage, log: &mut SessionLog) {
     log.flush(storage);
 }
 
@@ -5770,9 +5787,9 @@ fn make_hud(
                 )
             )
         ))?;
-        text.push(format_args!("NUB/DPAD MOVE  UP:TABS  DOWN:HOTBAR"))?;
-        text.push(format_args!("X PICK/PLACE 1  SQUARE+X QUICK MOVE"))?;
-        text.push(format_args!("L STACK  R HALF  CIRCLE CLOSE"))?;
+        text.push(format_args!("NUB/DPAD MOVE UP:TABS DOWN:GRID/HOTBAR"))?;
+        text.push(format_args!("CROSS:PICK 1; MOVE DOWN TO BAR; CROSS:STORE 1"))?;
+        text.push(format_args!("L:STACK R:HALF SQUARE+CROSS:QUICK CIRCLE:CLOSE"))?;
         return Ok(text);
     }
     if !visible {
