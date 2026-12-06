@@ -30,7 +30,10 @@ pub mod player;
 pub mod streaming;
 pub mod texture_atlas;
 pub mod world;
+pub mod world_clock;
 pub mod worldgen;
+
+pub use world_clock::WorldClock;
 
 /// Failure while advancing the deterministic simulation clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

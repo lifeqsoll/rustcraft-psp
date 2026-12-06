@@ -11,11 +11,11 @@ use rustcraft_platform_api::{
 
 use crate::{
     CompactionError, CompressionError, CompressionKind, CompressionLimits, LegacyPlayerMotionError,
-    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldData, NamedTag, NbtError, NbtLimits,
-    RegionError, RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits, Tag,
-    TransactionError, WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
-    build_legacy_player_save_dat, build_legacy_player_state_dat, commit_region_write,
-    compact_region, decode, decompress, legacy_session_lock_bytes,
+    LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldData, LegacyWorldTime, NamedTag,
+    NbtError, NbtLimits, RegionError, RegionFile, RegionLimits, RegionWriteError,
+    RegionWriteLimits, Tag, TransactionError, WorldMetadataBuildError, build_legacy_level_dat,
+    build_legacy_player_dat, build_legacy_player_save_dat, build_legacy_player_state_dat,
+    commit_region_write, compact_region, decode, decompress, legacy_session_lock_bytes,
     parse_legacy_player_motion_state, parse_legacy_player_save_state, prepare_chunk_write,
     read_region_snapshot_recovering, recover_region_compaction,
 };
@@ -269,6 +269,11 @@ pub enum WorldFileReadError {
     MissingSeed,
     DuplicateSeed,
     SeedNotLong,
+    MissingTime,
+    DuplicateTime,
+    TimeNotLong,
+    DuplicateDayTime,
+    DayTimeNotLong,
 }
 
 impl LegacyWorldPaths {
@@ -626,6 +631,30 @@ impl LegacyWorldPaths {
         }
     }
 
+    /// Read the 1.5.2 `Time` and `DayTime` counters, retrying `level.dat_old`
+    /// when either the primary file or its time fields are invalid. Vanilla
+    /// saves predating `DayTime` use `Time` for both counters.
+    pub fn load_world_time<S: Storage>(
+        &self,
+        storage: &mut S,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<LegacyWorldTime, WorldDirectoryError> {
+        let primary =
+            read_level_time_file(storage, &self.level_dat, nbt_limits, compression_limits);
+        if let Ok(time) = primary {
+            return Ok(time);
+        }
+        let primary_error = primary.expect_err("primary result was checked");
+        match read_level_time_file(storage, &self.level_dat_old, nbt_limits, compression_limits) {
+            Ok(time) => Ok(time),
+            Err(backup) => Err(WorldDirectoryError::PrimaryAndBackupInvalid {
+                primary: primary_error,
+                backup,
+            }),
+        }
+    }
+
     /// Build the vanilla `players/<name>.dat` record and stage it before
     /// rotating an existing record to `<name>.dat_old`.
     pub fn save_player_data<S: Storage>(
@@ -929,6 +958,52 @@ fn read_level_seed_file<S: Storage>(
         seed = Some(*value);
     }
     seed.ok_or(WorldFileReadError::MissingSeed)
+}
+
+fn read_level_time_file<S: Storage>(
+    storage: &mut S,
+    path: &str,
+    nbt_limits: NbtLimits,
+    compression_limits: CompressionLimits,
+) -> Result<LegacyWorldTime, WorldFileReadError> {
+    let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
+    let Tag::Compound(root_fields) = document.payload else {
+        return Err(WorldFileReadError::InvalidRoot);
+    };
+    let data = root_fields
+        .iter()
+        .find(|field| nbt_name_is(&field.name, "Data"))
+        .ok_or(WorldFileReadError::MissingData)?;
+    let Tag::Compound(data_fields) = &data.payload else {
+        return Err(WorldFileReadError::DataNotCompound);
+    };
+
+    let mut time = None;
+    let mut day_time = None;
+    for field in data_fields {
+        if nbt_name_is(&field.name, "Time") {
+            if time.is_some() {
+                return Err(WorldFileReadError::DuplicateTime);
+            }
+            let Tag::Long(value) = field.payload else {
+                return Err(WorldFileReadError::TimeNotLong);
+            };
+            time = Some(value);
+        } else if nbt_name_is(&field.name, "DayTime") {
+            if day_time.is_some() {
+                return Err(WorldFileReadError::DuplicateDayTime);
+            }
+            let Tag::Long(value) = field.payload else {
+                return Err(WorldFileReadError::DayTimeNotLong);
+            };
+            day_time = Some(value);
+        }
+    }
+    let time = time.ok_or(WorldFileReadError::MissingTime)?;
+    Ok(LegacyWorldTime {
+        time,
+        day_time: day_time.unwrap_or(time),
+    })
 }
 
 fn nbt_name_is(name: &crate::NbtString, expected: &str) -> bool {

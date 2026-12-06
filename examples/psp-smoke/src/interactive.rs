@@ -6,7 +6,7 @@ use core::{fmt, fmt::Write};
 
 use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, PlayerActionEdge, SemanticButton,
-    TickButtonInput, TickClock, TickClockError,
+    TickButtonInput, TickClock, TickClockError, WorldClock,
     block_interaction::{
         PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH, break_chunk_block,
         place_chunk_block, player_interaction_tick,
@@ -62,6 +62,7 @@ use rustcraft_save_anvil::{
     CreativeWorldSlots, LegacyChunkBlockArrays, LegacyChunkNbtMetadata, LegacyPlayerInventory,
     LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths,
     LegacySectionBlockArrays, LegacySectionLightArrays, LegacyWorldData, LegacyWorldPaths,
+    LegacyWorldTime,
     NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits,
     ResidentBlockLightError, ResidentBlockLightRebuild, WorldDirectoryError,
     build_legacy_chunk_nbt,
@@ -486,6 +487,7 @@ struct PendingLightRebuild {
 struct GeneratedWorldSession {
     paths: LegacyWorldPaths,
     seed: i64,
+    world_time: WorldClock,
     created: bool,
     player: Option<LegacyPlayerSaveState>,
 }
@@ -2715,6 +2717,7 @@ fn generated_world_data(
     seed: i64,
     spawn: DVec3,
     last_played: i64,
+    world_time: LegacyWorldTime,
 ) -> PlatformResult<LegacyWorldData> {
     Ok(LegacyWorldData {
         seed,
@@ -2726,8 +2729,8 @@ fn generated_world_data(
         spawn_x: block_coordinate(spawn.x)?,
         spawn_y: block_coordinate(spawn.y)?,
         spawn_z: block_coordinate(spawn.z)?,
-        time: 0,
-        day_time: 0,
+        time: world_time.time,
+        day_time: world_time.day_time,
         size_on_disk: 0,
         last_played,
         level_name: NbtString::from_utf8("RustCraft Creative"),
@@ -2812,7 +2815,15 @@ fn save_generated_world_metadata(
         .paths
         .save_world_data(
             storage,
-            generated_world_data(session.seed, spawn, last_played)?,
+            generated_world_data(
+                session.seed,
+                spawn,
+                last_played,
+                LegacyWorldTime {
+                    time: session.world_time.time(),
+                    day_time: session.world_time.day_time(),
+                },
+            )?,
             NbtLimits::DEFAULT,
             CompressionLimits::DEFAULT,
         )
@@ -3823,12 +3834,20 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         let opened = paths
             .open_or_initialize_world(
                 storage,
-                generated_world_data(requested_seed, DVec3::new(0.5, 64.0, 0.5), now_millis)?,
+                generated_world_data(
+                    requested_seed,
+                    DVec3::new(0.5, 64.0, 0.5),
+                    now_millis,
+                    LegacyWorldTime::default(),
+                )?,
                 NbtLimits::DEFAULT,
                 CompressionLimits::DEFAULT,
             )
             .map_err(|error| world_directory_error(error, Operation::Open))?;
         log.startup_stage(storage, "world_metadata_opened");
+        let world_time = paths
+            .load_world_time(storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+            .map_err(|error| world_directory_error(error, Operation::Read))?;
         paths
             .write_session_lock(storage, now_millis)
             .map_err(|error| world_directory_error(error, Operation::Write))?;
@@ -3853,6 +3872,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         Some(GeneratedWorldSession {
             paths,
             seed: opened.seed,
+            world_time: WorldClock::new(world_time.time, world_time.day_time),
             created: opened.created,
             player,
         })
@@ -4619,6 +4639,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 .first_tick
                 .and_then(|first| first.checked_add(u64::from(tick_offset)))
                 .ok_or_else(|| invalid_error(Operation::Clock))?;
+            if !pause_open
+                && let Some(session) = generated_session.as_mut()
+            {
+                session.world_time.tick();
+            }
             if pause_open || quick_actions_open || inventory_open {
                 continue;
             }

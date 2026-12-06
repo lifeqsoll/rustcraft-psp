@@ -23,10 +23,11 @@ use rustcraft_save_anvil::{
     LegacyChunkNbtMetadata, LegacyGeneratedChunkData, LegacyPlayerInventory, LegacyPlayerItemStack,
     LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyWorldPaths, NamedTag, NbtLimits,
     NbtString, RegionFile, RegionLimits, RegionWriteLimits, ResidentBlockLightRebuild, Tag,
-    build_legacy_chunk_nbt, build_legacy_generated_chunk_nbt, commit_region_write, compress,
-    encode, export_chunk_block_arrays, export_chunk_light_arrays, import_region_chunk,
-    legacy_152_block_light_properties, prepare_chunk_write, read_region_snapshot_recovering,
-    rebuild_legacy_height_map, region_cache_hit, replace_region_cache,
+    build_legacy_chunk_nbt, build_legacy_generated_chunk_nbt, build_legacy_level_dat,
+    commit_region_write, compress, decode, decompress, encode, export_chunk_block_arrays,
+    export_chunk_light_arrays, import_region_chunk, legacy_152_block_light_properties,
+    prepare_chunk_write, read_region_snapshot_recovering, rebuild_legacy_height_map,
+    region_cache_hit, replace_region_cache,
 };
 
 const WORLD_NAME: &str = "RustCraft disk roundtrip";
@@ -1707,6 +1708,135 @@ fn player_save_state_persists_hotbar_and_selected_slot_through_world_paths() {
             .unwrap(),
         Some(expected)
     );
+}
+
+#[test]
+fn world_time_loads_both_values_from_level_dat() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let mut data = world_data(Vec::new());
+    data.time = 12_345;
+    data.day_time = 23_999;
+    paths
+        .save_world_data(
+            &mut storage,
+            data,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+
+    let time = paths
+        .load_world_time(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        .unwrap();
+
+    assert_eq!(time.time, 12_345);
+    assert_eq!(time.day_time, 23_999);
+}
+
+#[test]
+fn world_time_recovers_from_level_dat_old_when_primary_is_corrupt() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let mut first = world_data(Vec::new());
+    first.time = 41;
+    first.day_time = 901;
+    paths
+        .save_world_data(
+            &mut storage,
+            first,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    let mut second = world_data(Vec::new());
+    second.time = 42;
+    second.day_time = 902;
+    paths
+        .save_world_data(
+            &mut storage,
+            second,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+
+    let primary = storage
+        .open(
+            paths.level_dat(),
+            OpenOptions {
+                read: false,
+                write: true,
+                create: false,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    write_all(&mut storage, primary, b"corrupt level metadata").unwrap();
+    storage.flush(primary).unwrap();
+    storage.close(primary).unwrap();
+
+    let time = paths
+        .load_world_time(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        .unwrap();
+
+    assert_eq!(time.time, 41);
+    assert_eq!(time.day_time, 901);
+}
+
+#[test]
+fn world_time_defaults_missing_day_time_to_time_like_vanilla_152() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let mut data = world_data(Vec::new());
+    data.time = 60_321;
+    data.day_time = -1;
+    let gzip =
+        build_legacy_level_dat(data, NbtLimits::DEFAULT, CompressionLimits::DEFAULT).unwrap();
+    let raw = decompress(&gzip, CompressionKind::Gzip, CompressionLimits::DEFAULT).unwrap();
+    let mut document = decode(&raw, NbtLimits::DEFAULT).unwrap();
+    let Tag::Compound(root_fields) = &mut document.payload else {
+        panic!("level.dat root must be a compound");
+    };
+    let data = root_fields
+        .iter_mut()
+        .find(|field| field.name == NbtString::from_utf8("Data"))
+        .unwrap();
+    let Tag::Compound(data_fields) = &mut data.payload else {
+        panic!("level.dat Data must be a compound");
+    };
+    data_fields.retain(|field| field.name != NbtString::from_utf8("DayTime"));
+    let raw = encode(&document, NbtLimits::DEFAULT).unwrap();
+    let gzip = compress(&raw, CompressionKind::Gzip, CompressionLimits::DEFAULT).unwrap();
+    let file = storage
+        .open(
+            paths.level_dat(),
+            OpenOptions {
+                read: false,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    write_all(&mut storage, file, &gzip).unwrap();
+    storage.flush(file).unwrap();
+    storage.close(file).unwrap();
+
+    let time = paths
+        .load_world_time(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        .unwrap();
+
+    assert_eq!(time.time, 60_321);
+    assert_eq!(time.day_time, 60_321);
 }
 
 fn world_data(

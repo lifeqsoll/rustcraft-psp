@@ -10,6 +10,13 @@ use crate::{
     Tag, compress, encode,
 };
 
+/// The two legacy time counters stored in `level.dat`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LegacyWorldTime {
+    pub time: i64,
+    pub day_time: i64,
+}
+
 /// World metadata supplied by the world/session owner.
 ///
 /// Values are explicit so the serializer cannot silently invent a seed,

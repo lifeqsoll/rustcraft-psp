@@ -87,8 +87,8 @@ pub use world_directory::{
     LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError,
 };
 pub use world_metadata::{
-    LegacyWorldData, WorldMetadataBuildError, build_legacy_level_dat, build_legacy_player_dat,
-    legacy_session_lock_bytes,
+    LegacyWorldData, LegacyWorldTime, WorldMetadataBuildError, build_legacy_level_dat,
+    build_legacy_player_dat, legacy_session_lock_bytes,
 };
 
 use alloc::vec::Vec;
