@@ -100,6 +100,29 @@ fn world_position_light_lookup_reads_a_packed_channel_and_treats_missing_light_a
 }
 
 #[test]
+fn packed_world_light_lookup_reads_both_java_channels_in_one_value() {
+    let mut chunks = store(4, LIGHT_NIBBLE_BYTES * 2);
+    let handle = chunks.request_chunk(ChunkPos::new(-1, 0)).unwrap();
+    let mut block_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let mut sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+    let index = 2 * 256 + 3 * 16 + 4;
+    set_nibble(&mut block_light, index, 11);
+    set_nibble(&mut sky_light, index, 13);
+    chunks
+        .replace_section_lights(handle, 3, &block_light, &sky_light)
+        .unwrap();
+
+    assert_eq!(
+        chunks.packed_light_at(BlockPos::new(-12, 50, 3)),
+        Ok((13 << 20) | (11 << 4))
+    );
+    assert_eq!(
+        chunks.packed_light_at(BlockPos::new(16, 50, 3)),
+        Err(ChunkError::ChunkNotResident)
+    );
+}
+
+#[test]
 fn block_light_rebuild_is_needed_only_when_an_edit_can_affect_existing_or_emitted_light() {
     assert!(!block_edit_may_change_block_light(0, 0, false));
     assert!(block_edit_may_change_block_light(0, 14, false));

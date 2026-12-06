@@ -106,7 +106,7 @@ pub struct ChunkMesh {
     lightmap_fingerprint: u64,
     uses_lightmap: bool,
     neighbor_tokens: [(ChunkPos, Option<ChunkMeshBoundaryToken>); 8],
-    light_neighbor_tokens: [(ChunkPos, Option<ChunkLightToken>); 4],
+    light_neighbor_tokens: [(ChunkPos, Option<ChunkLightToken>); 8],
     visible_neighbors: [bool; 8],
 }
 
@@ -397,10 +397,9 @@ impl ChunkMesh {
                     .flatten(),
             );
         }
-        let light_neighbor_offsets = [(-1, 0), (1, 0), (0, -1), (0, 1)];
-        let mut light_neighbor_tokens = [(ChunkPos::new(0, 0), None); 4];
+        let mut light_neighbor_tokens = [(ChunkPos::new(0, 0), None); 8];
         if lightmap.is_some() {
-            for (index, (dx, dz)) in light_neighbor_offsets.into_iter().enumerate() {
+            for (index, (dx, dz)) in neighbor_offsets.into_iter().enumerate() {
                 let position = ChunkPos::new(
                     chunk_position
                         .x
@@ -624,18 +623,24 @@ impl ChunkMesh {
                                 light_color
                             };
                             let ambient_occlusion = if ao_enabled {
-                                let samples = match ao_neighborhood {
-                                    Some(samples) => samples,
-                                    None => {
-                                        let samples = sample_ambient_occlusion_neighborhood(
-                                            &mesh_world,
-                                            block,
-                                        )?;
-                                        ao_neighborhood = Some(samples);
-                                        samples
-                                    }
-                                };
-                                Some(sample_face_ambient_occlusion(samples, face))
+                                if ao_neighborhood.is_none() {
+                                    ao_neighborhood = Some(sample_ambient_occlusion_neighborhood(
+                                        &mesh_world,
+                                        block,
+                                        lightmap.is_some(),
+                                    )?);
+                                }
+                                Some(sample_face_ambient_occlusion(
+                                    ao_neighborhood.as_ref().expect("AO samples initialized"),
+                                    face,
+                                ))
+                            } else {
+                                None
+                            };
+                            let corner_brightness = if ao_enabled && lightmap.is_some() {
+                                ao_neighborhood
+                                    .as_ref()
+                                    .map(|samples| sample_face_corner_brightness(samples, face))
                             } else {
                                 None
                             };
@@ -645,6 +650,11 @@ impl ChunkMesh {
                                 state,
                                 origin,
                                 light_color: face_light,
+                            };
+                            let lighting = FaceLightingContext {
+                                ambient_occlusion,
+                                corner_brightness,
+                                lightmap,
                             };
                             if is_translucent_glass || is_translucent_ice {
                                 let pass_budget = vertex_budget
@@ -656,7 +666,7 @@ impl ChunkMesh {
                                     face,
                                     plane,
                                     visible,
-                                    ambient_occlusion,
+                                    lighting,
                                 )?;
                             } else {
                                 let pass_budget = vertex_budget.saturating_sub(
@@ -669,7 +679,7 @@ impl ChunkMesh {
                                     face,
                                     plane,
                                     visible,
-                                    ambient_occlusion,
+                                    lighting,
                                 )?;
                             }
                         }
@@ -1225,45 +1235,69 @@ fn sample_face_lightmap(
     }
 }
 
-#[derive(Clone, Copy)]
 struct AmbientOcclusionNeighborhood {
     solid_bits: u32,
+    light_bits: u32,
+    packed_light: [u32; 27],
 }
 
 impl AmbientOcclusionNeighborhood {
-    fn is_solid(self, (dx, dy, dz): (i32, i32, i32)) -> bool {
+    fn is_solid(&self, (dx, dy, dz): (i32, i32, i32)) -> bool {
         debug_assert!((-1..=1).contains(&dx));
         debug_assert!((-1..=1).contains(&dy));
         debug_assert!((-1..=1).contains(&dz));
         let index = ((dy + 1) * 9 + (dz + 1) * 3 + dx + 1) as u32;
         self.solid_bits & (1 << index) != 0
     }
+
+    fn packed_light(&self, (dx, dy, dz): (i32, i32, i32)) -> Option<u32> {
+        debug_assert!((-1..=1).contains(&dx));
+        debug_assert!((-1..=1).contains(&dy));
+        debug_assert!((-1..=1).contains(&dz));
+        let index = ((dy + 1) * 9 + (dz + 1) * 3 + dx + 1) as u32;
+        (self.light_bits & (1 << index) != 0).then(|| self.packed_light[index as usize])
+    }
 }
 
 fn sample_ambient_occlusion_neighborhood(
     world: &MeshWorld<'_>,
     block: BlockPos,
+    sample_light: bool,
 ) -> Result<AmbientOcclusionNeighborhood, ChunkMeshError> {
-    let mut samples = AmbientOcclusionNeighborhood { solid_bits: 0 };
+    let mut samples = AmbientOcclusionNeighborhood {
+        solid_bits: 0,
+        light_bits: 0,
+        packed_light: [0; 27],
+    };
     for dy in -1..=1 {
         for dz in -1..=1 {
             for dx in -1..=1 {
-                if dx == 0 && dy == 0 && dz == 0 {
-                    continue;
-                }
                 let position = block
                     .offset_checked(dx, dy, dz)
                     .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
-                let is_solid = match world.block(position) {
-                    BlockQuery::Loaded(state) => {
-                        legacy_block_is_solid_for_ambient_occlusion(state.legacy_id().raw())
+                let index = ((dy + 1) * 9 + (dz + 1) * 3 + dx + 1) as u32;
+                if dx != 0 || dy != 0 || dz != 0 {
+                    let is_solid = match world.block(position) {
+                        BlockQuery::Loaded(state) => {
+                            legacy_block_is_solid_for_ambient_occlusion(state.legacy_id().raw())
+                        }
+                        BlockQuery::Unloaded | BlockQuery::OutOfBounds => false,
+                        BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+                    };
+                    if is_solid {
+                        samples.solid_bits |= 1 << index;
                     }
-                    BlockQuery::Unloaded | BlockQuery::OutOfBounds => false,
-                    BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
-                };
-                if is_solid {
-                    let index = ((dy + 1) * 9 + (dz + 1) * 3 + dx + 1) as u32;
-                    samples.solid_bits |= 1 << index;
+                }
+                if sample_light {
+                    let packed_light = match world.chunks.packed_light_at(position) {
+                        Ok(value) => value,
+                        Err(ChunkError::ChunkNotResident | ChunkError::BlockOutOfBounds) => {
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    samples.packed_light[index as usize] = packed_light;
+                    samples.light_bits |= 1 << index;
                 }
             }
         }
@@ -1272,7 +1306,7 @@ fn sample_ambient_occlusion_neighborhood(
 }
 
 fn sample_face_ambient_occlusion(
-    samples: AmbientOcclusionNeighborhood,
+    samples: &AmbientOcclusionNeighborhood,
     face: BlockFace,
 ) -> [f32; 4] {
     let normal = face.offset();
@@ -1296,6 +1330,95 @@ fn sample_face_ambient_occlusion(
         shades[index] = 1.0 - f32::from(solid_samples) * 0.2;
     }
     shades
+}
+
+fn sample_face_corner_brightness(
+    samples: &AmbientOcclusionNeighborhood,
+    face: BlockFace,
+) -> [u32; 4] {
+    let normal = face.offset();
+    let (u_axis, v_axis) = face.tile_axes();
+    let fallback = samples
+        .packed_light(normal)
+        .or_else(|| samples.packed_light((0, 0, 0)))
+        .unwrap_or(0);
+    let mut brightness = [0; 4];
+    for (index, (u, v)) in [(0_u8, 0_u8), (1, 0), (1, 1), (0, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut u_offset = [0; 3];
+        let mut v_offset = [0; 3];
+        u_offset[u_axis] = if u == 0 { -1 } else { 1 };
+        v_offset[v_axis] = if v == 0 { -1 } else { 1 };
+        let side_u = add_offsets(normal, u_offset);
+        let side_v = add_offsets(normal, v_offset);
+        let diagonal = add_offsets(side_u, v_offset);
+        brightness[index] = interpolate_packed_light_color(
+            samples.packed_light(side_u).unwrap_or(0),
+            samples.packed_light(side_v).unwrap_or(0),
+            samples.packed_light(diagonal).unwrap_or(0),
+            fallback,
+        );
+    }
+    brightness
+}
+
+fn interpolate_packed_light_color(first: u32, second: u32, third: u32, fallback: u32) -> u32 {
+    let first = if first == 0 { fallback } else { first };
+    let second = if second == 0 { fallback } else { second };
+    let third = if third == 0 { fallback } else { third };
+    ((first + second + third + fallback) >> 2) & 0x00ff_00ff
+}
+
+fn blend_packed_light_color(corners: [u32; 4], u: f32, v: f32) -> u32 {
+    let u = f64::from(u);
+    let v = f64::from(v);
+    let weights = [(1.0 - u) * (1.0 - v), u * (1.0 - v), u * v, (1.0 - u) * v];
+    let sky = corners
+        .iter()
+        .zip(weights)
+        .map(|(color, weight)| f64::from((color >> 16) & 0xff) * weight)
+        .sum::<f64>() as u32;
+    let block = corners
+        .iter()
+        .zip(weights)
+        .map(|(color, weight)| f64::from(color & 0xff) * weight)
+        .sum::<f64>() as u32;
+    ((sky & 0xff) << 16) | (block & 0xff)
+}
+
+fn sample_fractional_lightmap(lightmap: &[u32; 256], brightness: u32) -> u32 {
+    let sky_byte = (brightness >> 16) & 0xff;
+    let block_byte = brightness & 0xff;
+    let sky_low = ((sky_byte >> 4) as usize).min(15);
+    let block_low = ((block_byte >> 4) as usize).min(15);
+    let sky_high = (sky_low + 1).min(15);
+    let block_high = (block_low + 1).min(15);
+    let sky_fraction = if sky_low == 15 {
+        0.0
+    } else {
+        (sky_byte & 0x0f) as f32 / 16.0
+    };
+    let block_fraction = if block_low == 15 {
+        0.0
+    } else {
+        (block_byte & 0x0f) as f32 / 16.0
+    };
+    let colors = [
+        lightmap[sky_low * 16 + block_low],
+        lightmap[sky_low * 16 + block_high],
+        lightmap[sky_high * 16 + block_low],
+        lightmap[sky_high * 16 + block_high],
+    ];
+    let channels = |shift| {
+        let low = f32::from(((colors[0] >> shift) & 0xff_u32) as u8) * (1.0 - block_fraction)
+            + f32::from(((colors[1] >> shift) & 0xff_u32) as u8) * block_fraction;
+        let high = f32::from(((colors[2] >> shift) & 0xff_u32) as u8) * (1.0 - block_fraction)
+            + f32::from(((colors[3] >> shift) & 0xff_u32) as u8) * block_fraction;
+        (low * (1.0 - sky_fraction) + high * sky_fraction + 0.5) as u32
+    };
+    (channels(24) << 24) | (channels(16) << 16) | (channels(8) << 8) | channels(0)
 }
 
 const fn add_offsets(left: (i32, i32, i32), right: [i32; 3]) -> (i32, i32, i32) {
@@ -3011,6 +3134,13 @@ struct BlockMeshContext {
     light_color: u32,
 }
 
+#[derive(Clone, Copy)]
+struct FaceLightingContext<'a> {
+    ambient_occlusion: Option<[f32; 4]>,
+    corner_brightness: Option<[u32; 4]>,
+    lightmap: Option<&'a [u32; 256]>,
+}
+
 impl BlockFace {
     const ALL: [Self; 6] = [
         Self::West,
@@ -3107,7 +3237,7 @@ fn append_visible_rectangles(
     face: BlockFace,
     plane: u8,
     mut visible: [[bool; 2]; 2],
-    ambient_occlusion: Option<[f32; 4]>,
+    lighting: FaceLightingContext<'_>,
 ) -> Result<(), ChunkMeshError> {
     for v0 in 0..2 {
         for u0 in 0..2 {
@@ -3136,7 +3266,7 @@ fn append_visible_rectangles(
                 face,
                 plane,
                 (u0, u0 + width, v0, v0 + height),
-                ambient_occlusion,
+                lighting,
             )?;
         }
     }
@@ -3150,7 +3280,7 @@ fn append_face_rect(
     face: BlockFace,
     plane: u8,
     (u0, u1, v0, v1): (usize, usize, usize, usize),
-    ambient_occlusion: Option<[f32; 4]>,
+    lighting: FaceLightingContext<'_>,
 ) -> Result<(), ChunkMeshError> {
     let new_len = vertices
         .len()
@@ -3227,6 +3357,13 @@ fn append_face_rect(
     for corner_index in [0, 1, 2, 0, 2, 3] {
         let corner = corners[corner_index];
         let uv = horizontal_log_uv(context.state, face, corner).unwrap_or(uvs[corner_index]);
+        let light_color = match (lighting.corner_brightness, lighting.lightmap) {
+            (Some(brightness), Some(lightmap)) => sample_fractional_lightmap(
+                lightmap,
+                blend_packed_light_color(brightness, corner[u_axis], corner[v_axis]),
+            ),
+            _ => context.light_color,
+        };
         vertices.push(MeshVertex {
             position: [
                 base[0] + corner[0],
@@ -3236,13 +3373,13 @@ fn append_face_rect(
             uv,
             texture,
             color: multiply_vertex_color(
-                ambient_occlusion.map_or(face_color, |shades| {
+                lighting.ambient_occlusion.map_or(face_color, |shades| {
                     shade_color(
                         face_color,
                         interpolate_face_ambient_occlusion(shades, corner[u_axis], corner[v_axis]),
                     )
                 }),
-                context.light_color,
+                light_color,
             ),
         });
     }
@@ -3309,6 +3446,28 @@ const fn legacy_block_is_solid_for_ambient_occlusion(id: u16) -> bool {
             | 155
             | 158
     )
+}
+
+#[cfg(test)]
+mod packed_light_tests {
+    use super::{blend_packed_light_color, interpolate_packed_light_color};
+
+    #[test]
+    fn packed_light_zero_fallback_matches_original_renderer() {
+        assert_eq!(
+            interpolate_packed_light_color(0, 0x00c0_00c0, 0x0090_0090, 0x00f0_00f0),
+            0x00cc_00cc
+        );
+        assert_eq!(interpolate_packed_light_color(0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn packed_vertex_light_weights_match_original_renderer() {
+        let corners = [0x00f0_0010, 0x00a0_0040, 0x0050_0080, 0x0000_00b0];
+        assert_eq!(blend_packed_light_color(corners, 0.25, 0.75), 0x0046_0082);
+        assert_eq!(blend_packed_light_color(corners, 0.0, 0.0), corners[0]);
+        assert_eq!(blend_packed_light_color(corners, 1.0, 1.0), corners[2]);
+    }
 }
 
 #[cfg(test)]

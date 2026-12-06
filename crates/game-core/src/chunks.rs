@@ -1069,6 +1069,32 @@ impl ChunkStore {
             .get(light_handle, channel, position.local().section_index())
     }
 
+    /// Reads both channels in the legacy packed-light representation used by
+    /// Minecraft 1.5.2 (`SkyLight << 20 | BlockLight << 4`).
+    ///
+    /// Resolves the resident chunk and light section once, which is useful for
+    /// mesh corner sampling where both channels are needed at each position.
+    pub fn packed_light_at(&self, position: BlockPos) -> Result<u32, ChunkError> {
+        if !(0..CHUNK_HEIGHT).contains(&position.y) {
+            return Err(ChunkError::BlockOutOfBounds);
+        }
+        let chunk_index = self
+            .find_chunk_slot(position.chunk())
+            .ok_or(ChunkError::ChunkNotResident)?;
+        let chunk = self.chunks[chunk_index]
+            .chunk
+            .as_ref()
+            .ok_or(ChunkError::ChunkNotResident)?;
+        let section_y =
+            usize::try_from(position.y / CHUNK_WIDTH).map_err(|_| ChunkError::InvalidSectionY)?;
+        let Some(light_handle) = chunk.light_sections[section_y] else {
+            return Ok(0);
+        };
+        let section = self.lights.section(light_handle)?;
+        let index = position.local().section_index();
+        Ok((u32::from(section.sky.get(index)) << 20) | (u32::from(section.block.get(index)) << 4))
+    }
+
     /// Loads or replaces a section's packed BlockLight and SkyLight arrays.
     /// Uniform channels are retained as one nibble; nonuniform channels use
     /// the vanilla 2048-byte nibble representation and count against the quota.

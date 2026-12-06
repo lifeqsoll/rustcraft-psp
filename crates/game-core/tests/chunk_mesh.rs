@@ -3207,7 +3207,10 @@ fn full_cube_ambient_occlusion_averages_two_side_occluders_at_corner() {
 
 #[test]
 fn diagonal_chunk_occluder_darkens_and_invalidates_full_cube_ambient_occlusion() {
-    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(2, 2, 16384, 2)).unwrap();
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(2, 2, 16384, 2).with_light_budget(2, LIGHT_NIBBLE_BYTES * 4),
+    )
+    .unwrap();
     let owner = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
     let diagonal = chunks.request_chunk(ChunkPos::new(1, 1)).unwrap();
     let block = BlockPos::new(15, 1, 15);
@@ -3271,6 +3274,143 @@ fn full_cube_top_corner_ambient_occlusion_matches_all_java_sample_masks() {
             "top (+X,+Z) corner with sample mask {mask:03b}"
         );
     }
+}
+
+#[test]
+fn full_cube_corner_light_uses_java_packed_light_interpolation() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+    )
+    .unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let block = BlockPos::new(1, 1, 1);
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+
+    let mut block_light = vec![0xff; LIGHT_NIBBLE_BYTES];
+    let mut sky_light = vec![0xff; LIGHT_NIBBLE_BYTES];
+    let dim_corner = block.offset_checked(1, 1, 1).unwrap();
+    let index = dim_corner.local().section_index();
+    let shift = (index % 2) * 4;
+    block_light[index / 2] = (block_light[index / 2] & !(0x0f << shift)) | (1 << shift);
+    sky_light[index / 2] = (sky_light[index / 2] & !(0x0f << shift)) | (1 << shift);
+    chunks
+        .replace_section_lights(handle, 0, &block_light, &sky_light)
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    // A linear lightmap makes Java's packed 0xb8/0xb8 corner blend visible:
+    // level 11.5 maps between rows 11 (187) and 12 (204), yielding 196.
+    let lightmap = core::array::from_fn(|index| {
+        let sky = index / 16;
+        let value = (sky * 17) as u32;
+        0xff00_0000 | (value << 16) | (value << 8) | value
+    });
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+
+    assert_eq!(mesh.vertices()[3 * 6 + 2].position, [2.0, 2.0, 2.0]);
+    let shared_corner_colors = mesh
+        .vertices()
+        .iter()
+        .filter(|vertex| vertex.position == [2.0, 2.0, 2.0])
+        .map(|vertex| vertex.color)
+        .collect::<Vec<_>>();
+    assert_eq!(shared_corner_colors.len(), 5);
+    assert_eq!(
+        shared_corner_colors,
+        [
+            0xff76_7676,
+            0xffc4_c4c4,
+            0xffc4_c4c4,
+            0xff9d_9d9d,
+            0xff9d_9d9d,
+        ]
+    );
+    assert_eq!(mesh.vertices()[3 * 6].color, 0xffff_ffff);
+}
+
+#[test]
+fn full_cube_corner_light_uses_face_light_when_a_sample_is_zero() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 1, 8192, 1).with_light_budget(1, LIGHT_NIBBLE_BYTES * 2),
+    )
+    .unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let block = BlockPos::new(1, 1, 1);
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+
+    let mut block_light = vec![0xff; LIGHT_NIBBLE_BYTES];
+    let mut sky_light = vec![0xff; LIGHT_NIBBLE_BYTES];
+    for (offset, level) in [((1, 1, 0), 0), ((0, 1, 1), 12), ((1, 1, 1), 9)] {
+        let sample = block.offset_checked(offset.0, offset.1, offset.2).unwrap();
+        let index = sample.local().section_index();
+        let shift = (index % 2) * 4;
+        let mask = !(0x0f << shift);
+        block_light[index / 2] = (block_light[index / 2] & mask) | (level << shift);
+        sky_light[index / 2] = (sky_light[index / 2] & mask) | (level << shift);
+    }
+    chunks
+        .replace_section_lights(handle, 0, &block_light, &sky_light)
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    // Java substitutes the face-center brightness for the zero side sample:
+    // (15 + 12 + 9 + 15) / 4 = 12.75, or 217 in this linear lightmap.
+    let lightmap = core::array::from_fn(|index| {
+        let sky = index / 16;
+        let value = (sky * 17) as u32;
+        0xff00_0000 | (value << 16) | (value << 8) | value
+    });
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, handle, 0, 4096, &lightmap).unwrap();
+
+    assert_eq!(mesh.vertices()[3 * 6 + 2].color, 0xffd9_d9d9);
+}
+
+#[test]
+fn diagonal_chunk_corner_light_changes_invalidate_neighbor_mesh() {
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(2, 2, 16384, 2).with_light_budget(2, LIGHT_NIBBLE_BYTES * 4),
+    )
+    .unwrap();
+    let owner = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let diagonal = chunks.request_chunk(ChunkPos::new(1, 1)).unwrap();
+    let block = BlockPos::new(15, 1, 15);
+    let sample = BlockPos::new(16, 2, 16);
+    chunks.set_block(block, BlockState::from_raw(1)).unwrap();
+
+    let owner_block = vec![0xff; LIGHT_NIBBLE_BYTES];
+    let owner_sky = vec![0xff; LIGHT_NIBBLE_BYTES];
+    chunks
+        .replace_section_lights(owner, 0, &owner_block, &owner_sky)
+        .unwrap();
+
+    let mut diagonal_block = vec![0xff; LIGHT_NIBBLE_BYTES];
+    let mut diagonal_sky = vec![0xff; LIGHT_NIBBLE_BYTES];
+    let index = sample.local().section_index();
+    let shift = (index % 2) * 4;
+    diagonal_block[index / 2] = (diagonal_block[index / 2] & !(0x0f << shift)) | (1 << shift);
+    diagonal_sky[index / 2] = (diagonal_sky[index / 2] & !(0x0f << shift)) | (1 << shift);
+    chunks
+        .replace_section_lights(diagonal, 0, &diagonal_block, &diagonal_sky)
+        .unwrap();
+    make_ready(&mut chunks, owner);
+    make_ready(&mut chunks, diagonal);
+
+    let lightmap = core::array::from_fn(|index| {
+        let sky = (index / 16) as u32;
+        let value = sky * 17;
+        0xff00_0000 | (value << 16) | (value << 8) | value
+    });
+    let mesh = ChunkMesh::build_with_lightmap(&chunks, owner, 0, 4096, &lightmap).unwrap();
+    assert_eq!(mesh.vertices()[3 * 6 + 2].position, [16.0, 2.0, 16.0]);
+    assert_eq!(mesh.vertices()[3 * 6 + 2].color, 0xffc4_c4c4);
+    assert!(!mesh.is_stale(&chunks));
+
+    diagonal_block[index / 2] = (diagonal_block[index / 2] & !(0x0f << shift)) | (2 << shift);
+    diagonal_sky[index / 2] = (diagonal_sky[index / 2] & !(0x0f << shift)) | (2 << shift);
+    chunks
+        .replace_section_lights(diagonal, 0, &diagonal_block, &diagonal_sky)
+        .unwrap();
+    assert!(mesh.is_stale(&chunks));
 }
 
 #[test]
