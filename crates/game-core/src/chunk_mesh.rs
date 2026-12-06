@@ -396,6 +396,20 @@ impl ChunkMesh {
                         )?;
                         continue;
                     }
+                    if let Some(kind) = FluidKind::from_block_state(state) {
+                        let pass_budget =
+                            vertex_budget.saturating_sub(vertices.len() + cutout_vertices.len());
+                        append_fluid_mesh(
+                            &mut translucent_vertices,
+                            pass_budget,
+                            &mesh_world,
+                            block,
+                            origin,
+                            state,
+                            kind,
+                        )?;
+                        continue;
+                    }
                     let shape = shape_for_mesh_world(&mesh_world, block, state)?;
                     if shape.is_empty() {
                         continue;
@@ -579,6 +593,422 @@ impl ChunkMesh {
     pub fn draw_command(&self) -> DrawMeshCommand<'_> {
         DrawMeshCommand { mesh: self.view() }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FluidKind {
+    Water,
+    Lava,
+}
+
+impl FluidKind {
+    const fn from_block_state(state: BlockState) -> Option<Self> {
+        match state.legacy_id().raw() {
+            8 | 9 => Some(Self::Water),
+            10 | 11 => Some(Self::Lava),
+            _ => None,
+        }
+    }
+
+    const fn still_texture(self) -> TextureTile {
+        match self {
+            Self::Water => TextureTile::WaterStill,
+            Self::Lava => TextureTile::LavaStill,
+        }
+    }
+
+    const fn flowing_texture(self) -> TextureTile {
+        match self {
+            Self::Water => TextureTile::WaterFlow,
+            Self::Lava => TextureTile::LavaFlow,
+        }
+    }
+
+    const fn color(self) -> u32 {
+        match self {
+            Self::Water => 0xff3f_76e4,
+            Self::Lava => 0xffff_ffff,
+        }
+    }
+}
+
+fn append_fluid_mesh(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    origin: BlockPos,
+    state: BlockState,
+    kind: FluidKind,
+) -> Result<(), ChunkMeshError> {
+    let mut visible = [false; 6];
+    for face in BlockFace::ALL {
+        let (dx, dy, dz) = face.offset();
+        let neighbor = block
+            .offset_checked(dx, dy, dz)
+            .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+        visible[fluid_face_index(face)] = !fluid_face_occluded(world, neighbor, kind)?;
+    }
+    if !visible.iter().any(|face| *face) {
+        return Ok(());
+    }
+
+    let y = block.y;
+    let mut heights = [0.0_f32; 4];
+    for (index, (dx, dz)) in [(0, 0), (0, 1), (1, 1), (1, 0)].into_iter().enumerate() {
+        let corner_x = block
+            .x
+            .checked_add(dx)
+            .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+        let corner_z = block
+            .z
+            .checked_add(dz)
+            .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+        heights[index] = fluid_corner_height(world, corner_x, y, corner_z, kind)? - 0.001;
+    }
+
+    let base = [
+        (block.x - origin.x) as f32,
+        (block.y - origin.y) as f32,
+        (block.z - origin.z) as f32,
+    ];
+    let color = kind.color();
+
+    if visible[fluid_face_index(BlockFace::Up)] {
+        let flow = fluid_flow_angle(world, block, state, kind)?;
+        let texture = if flow.is_some() {
+            kind.flowing_texture()
+        } else {
+            kind.still_texture()
+        };
+        let uv = flow.map_or([[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]], |angle| {
+            flowing_top_uv(angle)
+        });
+        let corners = [
+            [0.0, heights[0], 0.0],
+            [0.0, heights[1], 1.0],
+            [1.0, heights[2], 1.0],
+            [1.0, heights[3], 0.0],
+        ];
+        append_fluid_quad(
+            vertices,
+            vertex_budget,
+            corners.map(|point| [base[0] + point[0], base[1] + point[1], base[2] + point[2]]),
+            uv,
+            texture,
+            color,
+        )?;
+    }
+
+    if visible[fluid_face_index(BlockFace::Down)] {
+        append_fluid_quad(
+            vertices,
+            vertex_budget,
+            [
+                [base[0], base[1], base[2] + 1.0],
+                [base[0], base[1], base[2]],
+                [base[0] + 1.0, base[1], base[2]],
+                [base[0] + 1.0, base[1], base[2] + 1.0],
+            ],
+            [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+            kind.still_texture(),
+            shade_color(color, 0.5),
+        )?;
+    }
+
+    for (side_index, face) in [
+        BlockFace::North,
+        BlockFace::South,
+        BlockFace::West,
+        BlockFace::East,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if !visible[fluid_face_index(face)] {
+            continue;
+        }
+        let shade = if side_index < 2 { 0.8 } else { 0.6 };
+        let corners = match face {
+            BlockFace::North => [
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, heights[0], 0.0],
+                [1.0, heights[3], 0.0],
+            ],
+            BlockFace::South => [
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [1.0, heights[2], 1.0],
+                [0.0, heights[1], 1.0],
+            ],
+            BlockFace::West => [
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0],
+                [0.0, heights[0], 0.0],
+                [0.0, heights[1], 1.0],
+            ],
+            BlockFace::East => [
+                [1.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0],
+                [1.0, heights[2], 1.0],
+                [1.0, heights[3], 0.0],
+            ],
+            BlockFace::Down | BlockFace::Up => unreachable!(),
+        };
+        let top_left = match face {
+            BlockFace::North => heights[3],
+            BlockFace::South => heights[1],
+            BlockFace::West => heights[0],
+            BlockFace::East => heights[3],
+            BlockFace::Down | BlockFace::Up => unreachable!(),
+        };
+        let top_right = match face {
+            BlockFace::North => heights[0],
+            BlockFace::South => heights[2],
+            BlockFace::West => heights[1],
+            BlockFace::East => heights[2],
+            BlockFace::Down | BlockFace::Up => unreachable!(),
+        };
+        let uv = [
+            [0.0, 0.5],
+            [0.5, 0.5],
+            [0.5, (1.0 - top_right) * 0.5],
+            [0.0, (1.0 - top_left) * 0.5],
+        ];
+        append_fluid_quad(
+            vertices,
+            vertex_budget,
+            corners.map(|point| [base[0] + point[0], base[1] + point[1], base[2] + point[2]]),
+            uv,
+            kind.flowing_texture(),
+            shade_color(color, shade),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn fluid_face_index(face: BlockFace) -> usize {
+    match face {
+        BlockFace::West => 0,
+        BlockFace::East => 1,
+        BlockFace::Down => 2,
+        BlockFace::Up => 3,
+        BlockFace::North => 4,
+        BlockFace::South => 5,
+    }
+}
+
+fn fluid_face_occluded(
+    world: &MeshWorld<'_>,
+    neighbor: BlockPos,
+    kind: FluidKind,
+) -> Result<bool, ChunkMeshError> {
+    match world.block(neighbor) {
+        BlockQuery::Loaded(state) => {
+            if FluidKind::from_block_state(state) == Some(kind) {
+                return Ok(true);
+            }
+            if matches!(state.legacy_id().raw(), 20 | 79 | 95 | 160) {
+                return Ok(false);
+            }
+            match shape_for_mesh_world(world, neighbor, state) {
+                Ok(shape) => Ok(shape.0 == u8::MAX),
+                Err(ChunkMeshError::UnsupportedBlockState(_)) => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+        BlockQuery::OutOfBounds => Ok(true),
+        BlockQuery::Unloaded => Ok(false),
+        BlockQuery::StorageError => Err(ChunkMeshError::StorageError),
+    }
+}
+
+fn fluid_corner_height(
+    world: &MeshWorld<'_>,
+    corner_x: i32,
+    y: i32,
+    corner_z: i32,
+    kind: FluidKind,
+) -> Result<f32, ChunkMeshError> {
+    let mut total = 0.0_f32;
+    let mut weights = 0.0_f32;
+    for sample in 0..4 {
+        let x = corner_x
+            .checked_sub(sample & 1)
+            .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+        let z = corner_z
+            .checked_sub((sample >> 1) & 1)
+            .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+        let position = BlockPos::new(x, y, z);
+        match world.block(
+            position
+                .offset_checked(0, 1, 0)
+                .map_err(|_| ChunkMeshError::ArithmeticOverflow)?,
+        ) {
+            BlockQuery::Loaded(above) if FluidKind::from_block_state(above) == Some(kind) => {
+                return Ok(1.0);
+            }
+            BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+            _ => {}
+        }
+
+        match world.block(position) {
+            BlockQuery::Loaded(state) if FluidKind::from_block_state(state) == Some(kind) => {
+                let metadata = state.metadata();
+                let depth = f32::from(if metadata >= 8 { 0 } else { metadata });
+                let contribution = (depth + 1.0) / 9.0;
+                if metadata == 0 || metadata >= 8 {
+                    total += contribution * 10.0;
+                    weights += 10.0;
+                }
+                total += contribution;
+                weights += 1.0;
+            }
+            BlockQuery::Loaded(state) if liquid_height_material_is_non_solid(state) => {
+                total += 1.0;
+                weights += 1.0;
+            }
+            BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+            BlockQuery::Unloaded => {
+                total += 1.0;
+                weights += 1.0;
+            }
+            _ => {}
+        }
+    }
+    if weights == 0.0 {
+        Ok(0.0)
+    } else {
+        Ok(1.0 - total / weights)
+    }
+}
+
+fn liquid_height_material_is_non_solid(state: BlockState) -> bool {
+    matches!(
+        state.legacy_id().raw(),
+        0 | 6 | 8..=11 | 31 | 32 | 37 | 38 | 39 | 40 | 50 | 51 | 55 | 59 | 63 | 65 | 66
+            | 68..=78 | 83 | 90 | 93 | 94 | 101 | 102 | 104..=106 | 111 | 115 | 117 | 119
+            | 131 | 132 | 140..=143 | 147..=150 | 157 | 160 | 171 | 175
+    )
+}
+
+fn fluid_flow_angle(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    state: BlockState,
+    kind: FluidKind,
+) -> Result<Option<f32>, ChunkMeshError> {
+    let current_level = i32::from(if state.metadata() >= 8 {
+        0
+    } else {
+        state.metadata()
+    });
+    let mut x_flow = 0.0_f32;
+    let mut z_flow = 0.0_f32;
+    for (dx, dz) in [(-1, 0), (0, -1), (1, 0), (0, 1)] {
+        let neighbor = block
+            .offset_checked(dx, 0, dz)
+            .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+        let neighbor_query = world.block(neighbor);
+        let neighbor_level = match neighbor_query {
+            BlockQuery::Loaded(neighbor_state)
+                if FluidKind::from_block_state(neighbor_state) == Some(kind) =>
+            {
+                Some(i32::from(if neighbor_state.metadata() >= 8 {
+                    0
+                } else {
+                    neighbor_state.metadata()
+                }))
+            }
+            BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+            _ => None,
+        };
+        let difference = if let Some(level) = neighbor_level {
+            Some(level - current_level)
+        } else if matches!(neighbor_query, BlockQuery::Loaded(other) if liquid_height_material_is_non_solid(other))
+        {
+            let below = neighbor
+                .offset_checked(0, -1, 0)
+                .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+            match world.block(below) {
+                BlockQuery::Loaded(below_state)
+                    if FluidKind::from_block_state(below_state) == Some(kind) =>
+                {
+                    let below_level = if below_state.metadata() >= 8 {
+                        0
+                    } else {
+                        i32::from(below_state.metadata())
+                    };
+                    Some(below_level - (current_level - 8))
+                }
+                BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(difference) = difference {
+            x_flow += dx as f32 * difference as f32;
+            z_flow += dz as f32 * difference as f32;
+        }
+    }
+    if x_flow == 0.0 && z_flow == 0.0 {
+        Ok(None)
+    } else {
+        Ok(Some(
+            libm::atan2f(z_flow, x_flow) - core::f32::consts::FRAC_PI_2,
+        ))
+    }
+}
+
+fn flowing_top_uv(angle: f32) -> [[f32; 2]; 4] {
+    let sine = libm::sinf(angle) * 0.25;
+    let cosine = libm::cosf(angle) * 0.25;
+    [
+        [0.5 + (-sine - cosine), 0.5 + (-sine + cosine)],
+        [0.5 + (-sine + cosine), 0.5 + (sine + cosine)],
+        [0.5 + (sine + cosine), 0.5 + (sine - cosine)],
+        [0.5 + (sine - cosine), 0.5 + (-sine - cosine)],
+    ]
+}
+
+fn shade_color(color: u32, shade: f32) -> u32 {
+    let alpha = color & 0xff00_0000;
+    let red = (((color >> 16) & 0xff) as f32 * shade + 0.5) as u32;
+    let green = (((color >> 8) & 0xff) as f32 * shade + 0.5) as u32;
+    let blue = ((color & 0xff) as f32 * shade + 0.5) as u32;
+    alpha | (red << 16) | (green << 8) | blue
+}
+
+fn append_fluid_quad(
+    vertices: &mut Vec<MeshVertex>,
+    vertex_budget: usize,
+    corners: [[f32; 3]; 4],
+    uv: [[f32; 2]; 4],
+    texture: TextureTile,
+    color: u32,
+) -> Result<(), ChunkMeshError> {
+    let new_len = vertices
+        .len()
+        .checked_add(6)
+        .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+    if new_len > vertex_budget {
+        return Err(ChunkMeshError::VertexBudgetExceeded);
+    }
+    vertices
+        .try_reserve(6)
+        .map_err(|_| ChunkMeshError::AllocationFailed)?;
+    for index in [0, 1, 2, 0, 2, 3] {
+        vertices.push(MeshVertex {
+            position: corners[index],
+            uv: uv[index],
+            texture,
+            color,
+        });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

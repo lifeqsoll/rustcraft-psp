@@ -35,11 +35,70 @@ def rgba_png(pixel, width=16, height=16):
     )
 
 
+def rgb_png(pixel, width=16, height=16):
+    if callable(pixel):
+        raw = b"".join(
+            b"\x00" + b"".join(bytes(pixel(x, y)) for x in range(width))
+            for y in range(height)
+        )
+    else:
+        row = b"\x00" + bytes(pixel) * width
+        raw = row * height
+
+    def chunk(kind, payload):
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(payload, zlib.crc32(kind)) & 0xFFFFFFFF)
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        texture_atlas.PNG_SIGNATURE
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
 class TextureAtlasTests(unittest.TestCase):
     def test_manifest_has_fixed_contiguous_tile_indices(self):
         tiles = texture_atlas.load_manifest()
-        self.assertEqual([tile.index for tile in tiles], list(range(96)))
-        self.assertEqual(len({tile.name for tile in tiles}), 96)
+        self.assertEqual([tile.index for tile in tiles], list(range(100)))
+        self.assertEqual(len({tile.name for tile in tiles}), 100)
+
+    def test_fluid_animation_tile_uses_first_32_by_32_frame_and_downscales(self):
+        tile = texture_atlas.Tile(
+            0,
+            "water_flow",
+            "first_frame",
+            ("textures/blocks/water_flow.png",),
+        )
+        animated = rgba_png(
+            lambda x, y: (255, 0, 0, 255) if y < 32 else (0, 0, 255, 255),
+            width=32,
+            height=64,
+        )
+
+        atlas = texture_atlas.build_atlas((tile,), lambda _name: animated)
+
+        self.assertEqual(atlas[:4], bytes((255, 0, 0, 255)))
+        self.assertEqual(atlas[(15 * 256 + 15) * 4 : (15 * 256 + 15) * 4 + 4], bytes((255, 0, 0, 255)))
+
+    def test_rgb_fluid_animation_tile_receives_opaque_alpha(self):
+        tile = texture_atlas.Tile(
+            0,
+            "lava_still",
+            "first_frame",
+            ("textures/blocks/lava.png",),
+        )
+
+        atlas = texture_atlas.build_atlas(
+            (tile,), lambda _name: rgb_png((255, 64, 16), width=16, height=32)
+        )
+
+        self.assertEqual(atlas[:4], bytes((255, 64, 16, 255)))
 
     def test_cobblestone_resources_match_the_original_block_registry_names(self):
         tiles = texture_atlas.load_manifest()
@@ -120,6 +179,17 @@ class TextureAtlasTests(unittest.TestCase):
             tiles[95],
             texture_atlas.Tile(95, "ice", "copy", ("textures/blocks/ice.png",)),
         )
+
+    def test_water_and_lava_tiles_point_to_original_152_animation_strips(self):
+        tiles = texture_atlas.load_manifest()
+        expected = (
+            (96, "water_still", "textures/blocks/water.png"),
+            (97, "water_flow", "textures/blocks/water_flow.png"),
+            (98, "lava_still", "textures/blocks/lava.png"),
+            (99, "lava_flow", "textures/blocks/lava_flow.png"),
+        )
+        for index, name, path in expected:
+            self.assertEqual(tiles[index], texture_atlas.Tile(index, name, "first_frame", (path,)))
 
     def test_reserved_atlas_tiles_stay_blank_without_replacing_original_pixels(self):
         tiles = (

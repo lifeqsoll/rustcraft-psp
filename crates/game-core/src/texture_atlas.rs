@@ -101,6 +101,10 @@ pub enum TextureTile {
     Fence = 93,
     NetherFence = 94,
     Ice = 95,
+    WaterStill = 96,
+    WaterFlow = 97,
+    LavaStill = 98,
+    LavaFlow = 99,
 }
 
 /// One of the three visible faces in a small isometric hotbar block icon.
@@ -170,7 +174,7 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
-    pub const ALL: [Self; 96] = [
+    pub const ALL: [Self; 100] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -267,6 +271,10 @@ impl TextureTile {
         Self::Fence,
         Self::NetherFence,
         Self::Ice,
+        Self::WaterStill,
+        Self::WaterFlow,
+        Self::LavaStill,
+        Self::LavaFlow,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -325,6 +333,14 @@ impl TextureTile {
         let id = state.legacy_id().raw();
         let metadata = state.metadata();
         match id {
+            8 | 9 => Some(match face {
+                BlockTextureFace::Top => Self::WaterStill,
+                _ => Self::WaterFlow,
+            }),
+            10 | 11 => Some(match face {
+                BlockTextureFace::Top => Self::LavaStill,
+                _ => Self::LavaFlow,
+            }),
             1 => Some(Self::Stone),
             2 => match face {
                 BlockTextureFace::Top => Some(Self::GrassTop),
@@ -648,6 +664,10 @@ impl TextureTile {
             Self::Fence => "fence",
             Self::NetherFence => "nether_fence",
             Self::Ice => "ice",
+            Self::WaterStill => "water_still",
+            Self::WaterFlow => "water_flow",
+            Self::LavaStill => "lava_still",
+            Self::LavaFlow => "lava_flow",
         }
     }
 
@@ -715,6 +735,29 @@ mod tests {
             assert_eq!(fields.next(), Some(tile.name()));
         }
         assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn fluid_states_resolve_to_original_still_and_flow_tiles() {
+        use super::BlockTextureFace;
+        use crate::blocks::BlockState;
+
+        for (id, still, flowing) in [
+            (8_u16, TextureTile::WaterStill, TextureTile::WaterFlow),
+            (9, TextureTile::WaterStill, TextureTile::WaterFlow),
+            (10, TextureTile::LavaStill, TextureTile::LavaFlow),
+            (11, TextureTile::LavaStill, TextureTile::LavaFlow),
+        ] {
+            let state = BlockState::from_raw(id);
+            assert_eq!(
+                TextureTile::for_block_state_face(state, BlockTextureFace::Top),
+                Some(still)
+            );
+            assert_eq!(
+                TextureTile::for_block_state_face(state, BlockTextureFace::North),
+                Some(flowing)
+            );
+        }
     }
 
     #[test]

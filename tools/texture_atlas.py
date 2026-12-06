@@ -76,13 +76,15 @@ def load_manifest(path: Path = MANIFEST) -> tuple[Tile, ...]:
     for tile in tiles:
         if tile.recipe == "copy" and len(tile.arguments) != 1:
             raise AtlasError(f"{tile.name}: copy expects one source path")
+        if tile.recipe == "first_frame" and len(tile.arguments) != 1:
+            raise AtlasError(f"{tile.name}: first_frame expects one source path")
         if tile.recipe == "reserved" and tile.arguments:
             raise AtlasError(f"{tile.name}: reserved expects no arguments")
         if tile.recipe == "tint" and len(tile.arguments) != 2:
             raise AtlasError(f"{tile.name}: tint expects a source and RGB value")
         if tile.recipe == "over" and len(tile.arguments) != 3:
             raise AtlasError(f"{tile.name}: over expects base, overlay and RGB value")
-        if tile.recipe not in {"copy", "tint", "over", "reserved"}:
+        if tile.recipe not in {"copy", "first_frame", "tint", "over", "reserved"}:
             raise AtlasError(f"{tile.name}: unsupported recipe {tile.recipe!r}")
     return tuple(tiles)
 
@@ -122,8 +124,11 @@ def decode_rgba_png(
                 raise AtlasError(
                     f"{label}: expected {expected_width}x{expected_height} texture, got {width}x{height}"
                 )
-            if (bit_depth, color_type, compression, filtering, interlace) != (8, 6, 0, 0, 0):
-                raise AtlasError(f"{label}: expected non-interlaced 8-bit RGBA PNG")
+            if (bit_depth, color_type, compression, filtering, interlace) not in {
+                (8, 2, 0, 0, 0),
+                (8, 6, 0, 0, 0),
+            }:
+                raise AtlasError(f"{label}: expected non-interlaced 8-bit RGB or RGBA PNG")
         elif kind == b"IDAT":
             compressed.extend(payload)
         elif kind == b"IEND":
@@ -135,11 +140,12 @@ def decode_rgba_png(
     if width is None or not saw_end or offset != len(data):
         raise AtlasError(f"{label}: incomplete PNG")
     raw = zlib.decompress(compressed)
-    row_bytes = width * 4
+    bytes_per_pixel = 4 if color_type == 6 else 3
+    row_bytes = width * bytes_per_pixel
     if len(raw) != height * (row_bytes + 1):
         raise AtlasError(f"{label}: decompressed PNG size is invalid")
 
-    pixels = bytearray(height * row_bytes)
+    decoded = bytearray(height * row_bytes)
     input_offset = 0
     for y in range(height):
         filter_type = raw[input_offset]
@@ -148,9 +154,13 @@ def decode_rgba_png(
         input_offset += row_bytes
         row_start = y * row_bytes
         for x in range(row_bytes):
-            left = pixels[row_start + x - 4] if x >= 4 else 0
-            above = pixels[row_start + x - row_bytes] if y else 0
-            upper_left = pixels[row_start + x - row_bytes - 4] if y and x >= 4 else 0
+            left = decoded[row_start + x - bytes_per_pixel] if x >= bytes_per_pixel else 0
+            above = decoded[row_start + x - row_bytes] if y else 0
+            upper_left = (
+                decoded[row_start + x - row_bytes - bytes_per_pixel]
+                if y and x >= bytes_per_pixel
+                else 0
+            )
             if filter_type == 0:
                 predictor = 0
             elif filter_type == 1:
@@ -165,7 +175,15 @@ def decode_rgba_png(
                 predictor = left if pa <= pb and pa <= pc else above if pb <= pc else upper_left
             else:
                 raise AtlasError(f"{label}: unsupported PNG filter {filter_type}")
-            pixels[row_start + x] = (encoded[x] + predictor) & 0xFF
+            decoded[row_start + x] = (encoded[x] + predictor) & 0xFF
+    if bytes_per_pixel == 4:
+        return bytes(decoded)
+
+    pixels = bytearray(height * width * 4)
+    for source in range(0, len(decoded), 3):
+        destination = source // 3 * 4
+        pixels[destination : destination + 3] = decoded[source : source + 3]
+        pixels[destination + 3] = 255
     return bytes(pixels)
 
 
@@ -194,6 +212,27 @@ def composite_overlay(base: bytes, overlay: bytes, rgb_hex: str) -> bytes:
             result[offset + channel] = (foreground * alpha + result[offset + channel] * (255 - alpha) + 127) // 255
         result[offset + 3] = min(255, alpha + (result[offset + 3] * (255 - alpha) + 127) // 255)
     return bytes(result)
+
+
+def decode_first_animation_frame(data: bytes, label: str) -> bytes:
+    """Read the top frame of a vanilla vertical animation into one 16x16 tile."""
+    if not data.startswith(PNG_SIGNATURE) or len(data) < 24:
+        raise AtlasError(f"{label}: invalid animated PNG")
+    width, height = struct.unpack_from(">II", data, 16)
+    if width not in (TILE_SIZE, TILE_SIZE * 2) or height < width or height % width:
+        raise AtlasError(f"{label}: expected vertical 16x16 or 32x32 animation frames")
+    pixels = decode_rgba_png(data, label)
+    if width == TILE_SIZE:
+        return pixels[: TILE_SIZE * TILE_SIZE * 4]
+
+    output = bytearray(TILE_SIZE * TILE_SIZE * 4)
+    source_stride = width * 4
+    for y in range(TILE_SIZE):
+        for x in range(TILE_SIZE):
+            source = (y * 2 * width + x * 2) * 4
+            destination = (y * TILE_SIZE + x) * 4
+            output[destination : destination + 4] = pixels[source : source + 4]
+    return bytes(output)
 
 
 def build_hotbar_texture(read_entry) -> bytes:
@@ -273,6 +312,8 @@ def build_atlas(tiles: tuple[Tile, ...], read_entry) -> bytes:
                     tile.name,
                     expected_dimensions=(TILE_SIZE, TILE_SIZE),
                 )
+            elif tile.recipe == "first_frame":
+                pixels = decode_first_animation_frame(read_entry(tile.arguments[0]), tile.name)
             elif tile.recipe == "tint":
                 pixels = apply_tint(
                     decode_rgba_png(

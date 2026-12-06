@@ -96,3 +96,7 @@
 93	fence	reserved
 94	nether_fence	reserved
 95	ice	copy	textures/blocks/ice.png
+96	water_still	first_frame	textures/blocks/water.png
+97	water_flow	first_frame	textures/blocks/water_flow.png
+98	lava_still	first_frame	textures/blocks/lava.png
+99	lava_flow	first_frame	textures/blocks/lava_flow.png

@@ -1082,6 +1082,7 @@ fn saved_world_cube_and_fluid_shapes_match_the_152_collision_oracle() {
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
     let mut blocks = Vec::new();
     let mut full_cube_count = 0;
+    let mut fluid_count = 0;
 
     for (index, row) in rows.iter().enumerate() {
         assert_eq!(row.len(), 8);
@@ -1094,10 +1095,13 @@ fn saved_world_cube_and_fluid_shapes_match_the_152_collision_oracle() {
         if row[1] == "full_cube" {
             full_cube_count += 1;
         }
+        if matches!(legacy_id, 8..=11) {
+            fluid_count += 1;
+        }
     }
     make_ready(&mut chunks, handle);
 
-    let mesh = ChunkMesh::build(&chunks, handle, 0, full_cube_count * 36).unwrap();
+    let mesh = ChunkMesh::build(&chunks, handle, 0, (full_cube_count + fluid_count) * 36).unwrap();
     assert_eq!(mesh.vertices().len(), full_cube_count * 36);
     let mut collision_shapes = [Aabb::EMPTY; 2];
     for (position, row) in blocks {
@@ -1579,6 +1583,127 @@ fn chunk_mesh_boundary_tokens_cover_all_neighbor_directions() {
             "boundary edit in neighbor ({dx},{dz}) must invalidate this mesh"
         );
     }
+}
+
+#[test]
+fn isolated_water_block_emits_original_layered_top_and_side_mesh() {
+    let mut chunks = store(1, 16, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(8, 64, 8), BlockState::from_raw(9))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 4, 512).unwrap();
+
+    assert!(mesh.vertices().is_empty());
+    assert_eq!(mesh.translucent_vertices().len(), 36);
+    assert!(
+        mesh.translucent_vertices()
+            .iter()
+            .any(|vertex| (0.6973..=0.6976).contains(&vertex.position[1]))
+    );
+    assert!(
+        mesh.translucent_vertices()[12..]
+            .iter()
+            .all(|vertex| vertex.uv[0] <= 0.5001 && vertex.uv[1] <= 0.5001)
+    );
+}
+
+#[test]
+fn same_material_water_neighbors_hide_the_shared_side() {
+    let mut chunks = store(1, 16, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(8, 64, 8), BlockState::from_raw(9))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(9, 64, 8), BlockState::from_raw(8))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 4, 512).unwrap();
+
+    assert_eq!(mesh.translucent_vertices().len(), 60);
+}
+
+#[test]
+fn flowing_water_uses_the_flow_tile_for_its_surface() {
+    let mut chunks = store(1, 16, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(8, 64, 8), BlockState::from_raw(8 | (1 << 12)))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(9, 64, 8), BlockState::from_raw(8))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 4, 512).unwrap();
+
+    assert_eq!(mesh.translucent_vertices().len(), 60);
+    assert!(
+        mesh.translucent_vertices()[..6]
+            .iter()
+            .all(|vertex| vertex.texture == TextureTile::WaterFlow)
+    );
+    assert!(
+        mesh.translucent_vertices()[..6]
+            .iter()
+            .all(|vertex| vertex.uv.iter().all(|uv| (0.0..=1.0).contains(uv)))
+    );
+}
+
+#[test]
+fn water_keeps_its_side_visible_against_glass_and_ice() {
+    let mut chunks = store(1, 16, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(8, 64, 8), BlockState::from_raw(9))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(9, 64, 8), BlockState::from_raw(20))
+        .unwrap();
+    chunks
+        .set_block(BlockPos::new(8, 64, 9), BlockState::from_raw(79))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 4, 512).unwrap();
+
+    assert_eq!(mesh.translucent_vertices().len(), 108);
+    assert_eq!(
+        mesh.translucent_vertices()
+            .iter()
+            .filter(|vertex| vertex.texture == TextureTile::WaterFlow)
+            .count(),
+        24,
+        "water retains all four sides while glass and ice meshes are also emitted"
+    );
+}
+
+#[test]
+fn isolated_lava_uses_its_original_still_and_flowing_texture_tiles() {
+    let mut chunks = store(1, 16, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(8, 64, 8), BlockState::from_raw(11))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 4, 512).unwrap();
+
+    assert_eq!(mesh.translucent_vertices().len(), 36);
+    assert!(
+        mesh.translucent_vertices()[..12]
+            .iter()
+            .all(|vertex| vertex.texture == TextureTile::LavaStill)
+    );
+    assert!(
+        mesh.translucent_vertices()[12..]
+            .iter()
+            .all(|vertex| vertex.texture == TextureTile::LavaFlow)
+    );
 }
 
 #[test]
