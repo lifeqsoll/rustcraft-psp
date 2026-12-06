@@ -1,10 +1,10 @@
 # RustCraft PSP status
 
-## 2026-12-07 opacity-edit SkyLight and section-scoped mesh refresh — host verified, PPSSPP pending
+## 2026-12-07 opacity-edit SkyLight and section-scoped mesh refresh — host verified, queue delta pending
 
 Opacity-changing block placement and mining enqueue a cooperative SkyLight rebuild. It recomputes direct columns and six-neighbor propagation in bounded steps, shares a revision-checked snapshot with the runtime BlockLight rebuild, and publishes the arrays together only after completion. The lighting batch now reports exact changed-section masks; mesh refresh queues only those sections and their vertical neighbors. Pending lighting is drained before Anvil save. Existing Java 1.5.2 fixture values are reused across before → placement → removal to catch stale lateral light; a resident ChunkStore test covers closing and reopening a roof opening.
 
-The previous isolated PPSSPP trace confirmed a block break and completed SkyLight rebuild, but observed 99 pending mesh sections; the corresponding Anvil file did not change during the save/reload attempt. Host debug/release workspace suites, strict Clippy, generated-world host check, and the PSP release target compile pass for the section-mask change. Next is a short isolated PPSSPP interaction run against the new EBOOT to measure the mesh queue. Save/reload, real PSP timing, and rendering remain unverified. D02 stays IN_PROGRESS; see [`docs/compat/legacy-lighting.md`](docs/compat/legacy-lighting.md) and the private run evidence.
+Host debug/release workspace suites, strict workspace Clippy, generated-world host check, section-mask tests, and the PSP release target pass. An isolated PPSSPP run on the new EBOOT reached the saved world, broke one block, and completed the requested SkyLight rebuild. The interaction reported 99 total pending sections, but the log did not separate existing queue work from sections added by the light commit; per-rebuild queue counters are now logged and need a fresh PPSSPP run. The copied region file stayed unchanged during the shortened run, so save/reload is unverified. Physical PSP timing and rendering are also unverified. D02 stays IN_PROGRESS; see [`docs/compat/legacy-lighting.md`](docs/compat/legacy-lighting.md) and the private run evidence.
 
 ## 2026-12-06 block visibility fix r29 — physical retest pending
 

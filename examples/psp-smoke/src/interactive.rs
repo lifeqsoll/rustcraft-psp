@@ -517,6 +517,13 @@ struct RuntimeLightReport {
     result: Result<(), RuntimeLightError>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct LightMeshQueueStats {
+    changed_light_sections: u32,
+    dependent_mesh_sections: u32,
+    added_mesh_sections: u32,
+}
+
 struct PendingLightRebuild {
     job: ResidentBlockLightRebuild,
     position: ChunkPos,
@@ -1467,13 +1474,17 @@ impl InteractiveWorld {
         changed_sections: &[Option<ChangedLightSections>; 9],
         changed_count: usize,
         queue: &mut DirtyMeshQueue,
-    ) -> PlatformResult<()> {
+    ) -> PlatformResult<LightMeshQueueStats> {
+        let mut stats = LightMeshQueueStats::default();
         let center = self.streaming_transition.committed_center();
         for changed in changed_sections.iter().take(changed_count).flatten() {
             let position = self.chunks.position(changed.chunk).map_err(chunk_error)?;
             if !self.window.contains(center, position) {
                 continue;
             }
+            stats.changed_light_sections = stats
+                .changed_light_sections
+                .saturating_add(changed.section_mask.count_ones());
             let handle = changed.chunk;
             let mesh_sections = mesh_sections_affected_by_light_changes(changed.section_mask);
             for section_y in 0..16 {
@@ -1486,14 +1497,20 @@ impl InteractiveWorld {
                     .map_err(chunk_error)?
                     .is_some()
                 {
+                    stats.dependent_mesh_sections =
+                        stats.dependent_mesh_sections.saturating_add(1);
+                    let previous_len = queue.len();
                     queue.insert(DirtyMeshSection {
                         chunk: handle,
                         section_y,
                     })?;
+                    stats.added_mesh_sections = stats
+                        .added_mesh_sections
+                        .saturating_add(queue.len().saturating_sub(previous_len) as u32);
                 }
             }
         }
-        Ok(())
+        Ok(stats)
     }
 
     fn refresh_dirty_mesh_sections(
@@ -5269,13 +5286,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             };
             let frame_elapsed_us = clock.now_micros()?.saturating_sub(lighting_started);
             let elapsed_us = report.elapsed_us.unwrap_or(frame_elapsed_us);
-            if report.result.is_ok() && !report.skipped_unlit_edit {
+            let light_mesh_queue = if report.result.is_ok() && !report.skipped_unlit_edit {
                 world.queue_mesh_sections_for_light_changes(
                     &report.changed_sections,
                     report.changed_count,
                     &mut dirty_mesh_sections,
-                )?;
-            }
+                )?
+            } else {
+                LightMeshQueueStats::default()
+            };
+            let mesh_pending_after_light = dirty_mesh_sections.len();
             match (report.skipped_unlit_edit, report.result) {
                 (true, Ok(())) => log.line(
                     storage,
@@ -5289,13 +5309,17 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 (false, Ok(())) => log.line(
                     storage,
                     format_args!(
-                        "lighting,rebuild=complete,x={},z={},chunks_rebuilt={},skylight_requested={},dirty_mask=0x{:04x},dirty_sections_count={},operations={},elapsed_us={elapsed_us}",
+                        "lighting,rebuild=complete,x={},z={},chunks_rebuilt={},skylight_requested={},dirty_mask=0x{:04x},dirty_sections_count={},changed_light_sections={},mesh_sections_affected={},mesh_sections_added={},mesh_pending={},operations={},elapsed_us={elapsed_us}",
                         report.position.x,
                         report.position.z,
                         report.chunks_rebuilt,
                         report.skylight_requested,
                         report.dirty_sections,
                         report.dirty_sections.count_ones(),
+                        light_mesh_queue.changed_light_sections,
+                        light_mesh_queue.dependent_mesh_sections,
+                        light_mesh_queue.added_mesh_sections,
+                        mesh_pending_after_light,
                         report.operations
                     ),
                 ),
