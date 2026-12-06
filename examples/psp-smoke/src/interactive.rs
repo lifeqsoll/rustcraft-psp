@@ -1,6 +1,7 @@
 //! Interactive PSP world runner for imported saves, seeded terrain and diagnostics.
 
 use crate::render_layer_mode::RenderLayerMode;
+use crate::mesh_edit_queue::MeshLightmapSnapshot;
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{fmt, fmt::Write};
 
@@ -359,6 +360,7 @@ struct DirtyMeshQueue {
 struct PendingMeshBuild {
     section: DirtyMeshSection,
     mesh: Option<ChunkMesh>,
+    lightmap: MeshLightmapSnapshot,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1290,7 +1292,10 @@ impl InteractiveWorld {
         }
 
         self.lightmap = lightmap;
-        if let Some(pending) = self.pending_mesh_build.take() {
+        if let Some(pending) = self.pending_mesh_build.as_ref() {
+            // Keep the partial mesh alive on its captured lightmap. Requeue its
+            // section for the newer table so it can finish first and then be
+            // refreshed without starving on the day/night cycle.
             queue.insert(pending.section)?;
         }
 
@@ -1410,6 +1415,7 @@ impl InteractiveWorld {
             self.pending_mesh_build = Some(PendingMeshBuild {
                 section,
                 mesh: None,
+                lightmap: MeshLightmapSnapshot::capture(&self.lightmap),
             });
         }
 
@@ -1464,6 +1470,12 @@ impl InteractiveWorld {
                 let end_y = start_y
                     .saturating_add(EDIT_MESH_Y_LAYERS_PER_FRAME)
                     .min(16);
+                let mesh_lightmap = self
+                    .pending_mesh_build
+                    .as_ref()
+                    .ok_or_else(|| invalid_error(Operation::Render))?
+                    .lightmap
+                    .pixels();
                 let part = ChunkMesh::build_in_window_y_range_with_lightmap(
                     &self.chunks,
                     section.chunk,
@@ -1471,7 +1483,7 @@ impl InteractiveWorld {
                     CHUNK_MESH_VERTEX_BUDGET,
                     ChunkMeshYRange::new(start_y, end_y),
                     (self.window, center),
-                    &self.lightmap,
+                    mesh_lightmap,
                 )
                 .map_err(mesh_error)?;
 
@@ -6975,6 +6987,7 @@ fn button_input_error(_error: rustcraft_core::TickButtonInputError) -> PlatformE
 fn player_error(_error: PlayerError) -> PlatformError {
     invalid_error(Operation::Input)
 }
+
 fn terrain_error(_error: TerrainGenerationError) -> PlatformError {
     invalid_error(Operation::Memory)
 }

@@ -10,6 +10,19 @@ pub(crate) fn move_to_front<T: Copy + Eq>(items: &mut [T], target: T) -> bool {
     true
 }
 
+/// Keeps progressive slices of one mesh on the same baked lightmap revision.
+pub(crate) struct MeshLightmapSnapshot([u32; 256]);
+
+impl MeshLightmapSnapshot {
+    pub(crate) const fn capture(lightmap: &[u32; 256]) -> Self {
+        Self(*lightmap)
+    }
+
+    pub(crate) const fn pixels(&self) -> &[u32; 256] {
+        &self.0
+    }
+}
+
 /// Whether an urgent section rebuild may consume another Y slice this frame.
 pub(crate) const fn continue_priority_mesh_batch(
     is_priority_section: bool,
@@ -26,7 +39,7 @@ pub(crate) const fn continue_priority_mesh_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::{continue_priority_mesh_batch, move_to_front};
+    use super::{MeshLightmapSnapshot, continue_priority_mesh_batch, move_to_front};
 
     #[test]
     fn prioritizes_an_existing_item_and_preserves_remaining_order() {
@@ -62,5 +75,17 @@ mod tests {
         assert!(!continue_priority_mesh_batch(true, 4_000, 1, 16, 4_000));
         assert!(!continue_priority_mesh_batch(true, 1, 16, 16, 4_000));
         assert!(!continue_priority_mesh_batch(false, 1, 1, 16, 4_000));
+    }
+
+    #[test]
+    fn progressive_mesh_keeps_its_captured_lightmap_when_world_time_changes() {
+        let initial = [0x1020_3040; 256];
+        let mut current = initial;
+        let snapshot = MeshLightmapSnapshot::capture(&current);
+
+        current.fill(0xa0b0_c0d0);
+
+        assert_ne!(current, initial);
+        assert_eq!(snapshot.pixels(), &initial);
     }
 }
