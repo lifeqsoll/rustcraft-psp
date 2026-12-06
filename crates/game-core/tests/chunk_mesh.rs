@@ -764,6 +764,41 @@ fn chunk_mesh_uses_the_legacy_stone_slab_metadata_for_vertical_shape() {
 }
 
 #[test]
+fn chunk_mesh_applies_legacy_directional_shading_to_full_cube_faces() {
+    let mut chunks = store(1, 1, 8192);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    chunks
+        .set_block(BlockPos::new(1, 1, 1), BlockState::from_raw(1))
+        .unwrap();
+    make_ready(&mut chunks, handle);
+
+    let mesh = ChunkMesh::build(&chunks, handle, 0, 36).unwrap();
+    assert_eq!(mesh.vertices().len(), 36);
+    let mut face_vertex_counts = [0; 6];
+    for triangle in mesh.vertices().chunks_exact(3) {
+        let axis = (0..3)
+            .find(|&axis| {
+                triangle[0].position[axis] == triangle[1].position[axis]
+                    && triangle[1].position[axis] == triangle[2].position[axis]
+            })
+            .expect("each cube triangle lies on one block face");
+        let minimum = triangle[0].position[axis] == 1.0;
+        let (face_index, expected_color) = match (axis, minimum) {
+            (0, true) => (0, 0xff99_9999),  // west, 0.6
+            (0, false) => (1, 0xff99_9999), // east, 0.6
+            (1, true) => (2, 0xff7f_7f7f),  // down, 0.5
+            (1, false) => (3, 0xffff_ffff), // up, 1.0
+            (2, true) => (4, 0xffcc_cccc),  // north, 0.8
+            (2, false) => (5, 0xffcc_cccc), // south, 0.8
+            _ => unreachable!(),
+        };
+        face_vertex_counts[face_index] += 3;
+        assert!(triangle.iter().all(|vertex| vertex.color == expected_color));
+    }
+    assert_eq!(face_vertex_counts, [6; 6]);
+}
+
+#[test]
 fn chunk_mesh_treats_the_legacy_double_stone_slab_as_a_full_cube() {
     let mut chunks = store(1, 1, 8192);
     let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();

@@ -2851,6 +2851,7 @@ fn append_face_rect(
     ];
     let u_extent = u1 - u0;
     let v_extent = v1 - v0;
+    let face_color = legacy_face_shade(face);
     // Chunk-face positions use v=0 at the block's lower edge, while the
     // atlas is uploaded in top-to-bottom image row order (GU v=0 samples its
     // first row). Reverse V here so a block's upper edge samples the texture's
@@ -2872,10 +2873,21 @@ fn append_face_rect(
             ],
             uv,
             texture,
-            color: 0xffff_ffff,
+            color: face_color,
         });
     }
     Ok(())
+}
+
+/// Minecraft 1.5.2's standard block renderer applies fixed diffuse factors
+/// per face before the world light value is applied by its light map.
+const fn legacy_face_shade(face: BlockFace) -> u32 {
+    match face {
+        BlockFace::Down => 0xff7f_7f7f,
+        BlockFace::Up => 0xffff_ffff,
+        BlockFace::West | BlockFace::East => 0xff99_9999,
+        BlockFace::North | BlockFace::South => 0xffcc_cccc,
+    }
 }
 
 /// Returns the original 1.5.2 bark UVs for the faces of horizontal logs.
