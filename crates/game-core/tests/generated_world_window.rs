@@ -3,6 +3,7 @@ use rustcraft_core::chunk_mesh::ChunkMesh;
 use rustcraft_core::chunks::{
     BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
 };
+use rustcraft_core::lightmap::{LightmapInputs, build_legacy_lightmap};
 use rustcraft_core::streaming::{
     ChunkWindow, MeshReplacementError, MeshReplacementStage, StreamingStep, StreamingTransition,
 };
@@ -15,11 +16,11 @@ const MESH_VERTEX_BUDGET: usize = 8192;
 const RUNTIME_MESH_CAPACITY: usize = 48;
 
 #[test]
-fn seed_three_radius_two_window_fits_expanded_runtime_mesh_capacity() {
+fn seed_three_radius_two_lightmapped_meshes_fit_runtime_capacity() {
     const WINDOW_RADIUS: i32 = 2;
     const WINDOW_CHUNKS: usize = 25;
     const RESIDENT_CAPACITY: usize = WINDOW_CHUNKS + 5;
-    const MESH_CAPACITY: usize = 160;
+    const MESH_CAPACITY: usize = WINDOW_CHUNKS * 16 * 3;
 
     let mut chunks = ChunkStore::new(ChunkStoreConfig::new(
         RESIDENT_CAPACITY,
@@ -56,6 +57,8 @@ fn seed_three_radius_two_window_fits_expanded_runtime_mesh_capacity() {
     let mut mesh_count = 0;
     let mut vertex_count = 0;
     let mut section_count = 0;
+    let window = ChunkWindow::new(WINDOW_RADIUS as u8).unwrap();
+    let lightmap = build_legacy_lightmap(&LightmapInputs::overworld_for_time(0, 0.0));
     for &handle in &handles {
         for section_y in 0..16 {
             if chunks
@@ -66,8 +69,21 @@ fn seed_three_radius_two_window_fits_expanded_runtime_mesh_capacity() {
                 continue;
             }
             section_count += 1;
-            let mesh = ChunkMesh::build(&chunks, handle, section_y, MESH_VERTEX_BUDGET).unwrap();
-            for vertices in [mesh.vertices(), mesh.cutout_vertices()] {
+            let mesh = ChunkMesh::build_in_window_with_lightmap(
+                &chunks,
+                handle,
+                section_y,
+                MESH_VERTEX_BUDGET,
+                window,
+                ChunkPos::new(0, 0),
+                &lightmap,
+            )
+            .unwrap();
+            for vertices in [
+                mesh.vertices(),
+                mesh.cutout_vertices(),
+                mesh.translucent_vertices(),
+            ] {
                 assert!(vertices.len() <= MESH_VERTEX_BUDGET);
                 if !vertices.is_empty() {
                     mesh_count += 1;
