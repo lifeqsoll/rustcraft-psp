@@ -1,5 +1,9 @@
 # RustCraft PSP status
 
+## 2026-12-06 render-audit r22 candidate
+
+The fresh PSP candidate at `dist/RustCraft-PSP-Render-Audit-20261206-r22/EBOOT.PBP` is built from `29fd73b418dd4c090b3cbf51c565817d366e4dfb`, uses Disc ID `RCPS00027` / save profile `RCPSF027`, packages with `MEMSIZE=1`, and has SHA-256 `16e4f5c3f7ba71a71d0a4a366d5836e3d0869849122e796d306868b288e90a3e`. It includes full-cube per-face light sampling and neighbor light-revision invalidation. No PPSSPP or physical PSP run has been made for r22; the moving blue bands are not declared fixed. Physical capture steps are beside the EBOOT in `TESTING.md`.
+
 ## 2026-12-06 lightmap oracle slice
 
 The Rust core reproduces the original 1.5.2 `GameRenderer.updateLightMap` 16×16 table for seven controlled conditions: day, night, gamma 0.5, Nether tint, lightning, torch flicker, and sunrise blending. A headless harness runs the verified client JAR and captures all 256 pixels per condition; a host differential test compares every output pixel. The generated-world path uses a fixed full-day Overworld table and resident SkyLight/BlockLight. Full-cube faces sample the adjacent light cell selected by the original 1.5.2 renderer; that table color is composed with the existing byte-quantized face shade. Partial/custom geometry still uses block-sampled tint. New chunks rebuild direct SkyLight; a loaded 3×3 pass propagates it around spawn and after generated streaming. Completed runtime light changes queue nonempty sections for remeshing. Host tests cover six directional samples, cross-chunk light-revision invalidation, both-channel sampling, and the original table fixtures. This remains incomplete: corner interpolation and bounds-specific sampling for partial/custom blocks, dynamic time/weather/effects, SkyLight recalculation after opacity edits, PSP timing/memory, and visual comparison remain open. D02 remains **IN_PROGRESS**.
