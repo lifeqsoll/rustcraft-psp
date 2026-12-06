@@ -905,9 +905,9 @@ fn fluid_corner_height(
 fn liquid_height_material_is_non_solid(state: BlockState) -> bool {
     matches!(
         state.legacy_id().raw(),
-        0 | 6 | 8..=11 | 31 | 32 | 37 | 38 | 39 | 40 | 50 | 51 | 55 | 59 | 63 | 65 | 66
-            | 68..=78 | 83 | 90 | 93 | 94 | 101 | 102 | 104..=106 | 111 | 115 | 117 | 119
-            | 131 | 132 | 140..=143 | 147..=150 | 157 | 160 | 171 | 175
+        0 | 6 | 8..=11 | 27 | 28 | 31 | 32 | 37..=40 | 50 | 51 | 55 | 59 | 65 | 66 | 69
+            | 75..=78 | 83 | 90 | 93 | 94 | 104..=106 | 111 | 115 | 119 | 127 | 131 | 132
+            | 140..=144 | 149 | 150 | 157
     )
 }
 
@@ -1728,7 +1728,7 @@ fn legacy_block_is_solid_render(id: u16) -> bool {
 mod snow_solid_render_tests {
     use super::{
         BlockState, legacy_fence_connects_to_neighbor, legacy_fence_solid_cube_neighbor,
-        pane_neighbor_connects, snow_neighbor_is_normal_cube,
+        liquid_height_material_is_non_solid, pane_neighbor_connects, snow_neighbor_is_normal_cube,
     };
 
     const JAVA_1_5_2_SOLID_RENDER_IDS: &[u16] = &[
@@ -1796,6 +1796,31 @@ mod snow_solid_render_tests {
                 assert_eq!(actual, expected, "pane ID {pane_id}, neighbor ID {id}");
             }
         }
+    }
+
+    #[test]
+    fn liquid_corner_material_predicate_matches_the_java_152_registry() {
+        let mut checked = 0;
+        for line in include_str!("../tests/fixtures/mc152_fluid_material_solid_v1.tsv").lines() {
+            let mut fields = line.split('\t');
+            assert_eq!(fields.next(), Some("BLOCK"));
+            let id = fields.next().unwrap().parse::<u16>().unwrap();
+            let registered = fields.next().unwrap() == "1";
+            let solid = fields.next().unwrap() == "1";
+            if !registered {
+                continue;
+            }
+            assert_eq!(
+                liquid_height_material_is_non_solid(BlockState::from_raw(id)),
+                !solid,
+                "legacy block ID {id}"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 150,
+            "fixture covered only {checked} vanilla blocks"
+        );
     }
 }
 
