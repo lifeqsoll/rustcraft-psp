@@ -10,6 +10,27 @@ pub(crate) fn move_to_front<T: Copy + Eq>(items: &mut [T], target: T) -> bool {
     true
 }
 
+/// Moves the requested work to the front in the supplied order without
+/// allocating. Targets that are absent or repeated are ignored.
+pub(crate) fn move_many_to_front<T: Copy + Eq>(items: &mut [T], targets: &[T]) -> usize {
+    let mut front = 0;
+    for target in targets {
+        if items[..front].contains(target) {
+            continue;
+        }
+        let Some(relative_index) = items[front..].iter().position(|item| item == target) else {
+            continue;
+        };
+        let index = front + relative_index;
+        if index != front {
+            items.copy_within(front..index, front + 1);
+            items[front] = *target;
+        }
+        front += 1;
+    }
+    front
+}
+
 /// Keeps progressive slices of one mesh on the same baked lightmap revision.
 pub(crate) struct MeshLightmapSnapshot([u32; 256]);
 
@@ -39,7 +60,9 @@ pub(crate) const fn continue_priority_mesh_batch(
 
 #[cfg(test)]
 mod tests {
-    use super::{MeshLightmapSnapshot, continue_priority_mesh_batch, move_to_front};
+    use super::{
+        MeshLightmapSnapshot, continue_priority_mesh_batch, move_many_to_front, move_to_front,
+    };
 
     #[test]
     fn prioritizes_an_existing_item_and_preserves_remaining_order() {
@@ -67,6 +90,24 @@ mod tests {
 
         assert_eq!(queue, [3, 5, 8]);
         assert!(!move_to_front::<u8>(&mut [], 1));
+    }
+
+    #[test]
+    fn prioritizes_all_edit_dependencies_before_older_refreshes() {
+        let mut queue = [10, 20, 30, 40, 50, 60];
+
+        assert_eq!(move_many_to_front(&mut queue, &[40, 20, 60]), 3);
+
+        assert_eq!(queue, [40, 20, 60, 10, 30, 50]);
+    }
+
+    #[test]
+    fn multi_priority_queue_ignores_missing_and_duplicate_targets() {
+        let mut queue = [10, 20, 30, 40];
+
+        assert_eq!(move_many_to_front(&mut queue, &[30, 30, 99, 10]), 2);
+
+        assert_eq!(queue, [30, 10, 20, 40]);
     }
 
     #[test]

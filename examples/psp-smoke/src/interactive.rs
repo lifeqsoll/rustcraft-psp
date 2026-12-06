@@ -82,8 +82,11 @@ const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
 const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
 const LIGHT_REBUILD_WORK_PER_FRAME: usize = 16_384;
-// Nearby sections can have expensive layers. Only let the edited section
-// consume extra work, and cap that extra frame time to keep input responsive.
+// A block edit can affect at most four chunks by two vertical sections with
+// the current radius-two mesh dependency rule.
+const MAX_EDIT_MESH_PRIORITY_SECTIONS: usize = 16;
+// Nearby sections can have expensive layers. Let all sections affected by an
+// edit consume extra work, and cap that extra frame time to keep input usable.
 const EDIT_MESH_Y_LAYERS_PER_FRAME: u8 = 1;
 const EDIT_MESH_PRIORITY_BUDGET_MICROS: u64 = 4_000;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
@@ -354,7 +357,8 @@ struct DirtyMeshSection {
 struct DirtyMeshQueue {
     sections: [Option<DirtyMeshSection>; RESIDENT_CHUNKS * 16],
     len: usize,
-    priority_section: Option<DirtyMeshSection>,
+    priority_sections: [Option<DirtyMeshSection>; MAX_EDIT_MESH_PRIORITY_SECTIONS],
+    priority_len: usize,
 }
 
 struct PendingMeshBuild {
@@ -365,10 +369,12 @@ struct PendingMeshBuild {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MeshRefreshProgress {
+    chunk: ChunkPos,
     section_y: u8,
     layer_end: u8,
     complete: bool,
     restarted: bool,
+    priority: bool,
     pending_sections: usize,
 }
 
@@ -377,7 +383,8 @@ impl DirtyMeshQueue {
         Self {
             sections: [None; RESIDENT_CHUNKS * 16],
             len: 0,
-            priority_section: None,
+            priority_sections: [None; MAX_EDIT_MESH_PRIORITY_SECTIONS],
+            priority_len: 0,
         }
     }
 
@@ -393,28 +400,49 @@ impl DirtyMeshQueue {
         Ok(())
     }
 
-    fn prioritize(&mut self, section: DirtyMeshSection) {
-        self.priority_section = Some(section);
-        crate::mesh_edit_queue::move_to_front(
+    fn prioritize(&mut self, sections: &[Option<DirtyMeshSection>]) -> PlatformResult<()> {
+        if sections.len() > self.priority_sections.len() {
+            return Err(allocation_error());
+        }
+        self.priority_sections.fill(None);
+        self.priority_len = 0;
+        for section in sections.iter().copied().flatten() {
+            let priority = Some(section);
+            if self.priority_sections[..self.priority_len].contains(&priority) {
+                continue;
+            }
+            self.priority_sections[self.priority_len] = priority;
+            self.priority_len += 1;
+        }
+        crate::mesh_edit_queue::move_many_to_front(
             &mut self.sections[..self.len],
-            Some(section),
+            &self.priority_sections[..self.priority_len],
         );
+        Ok(())
     }
 
     fn is_priority(&self, section: DirtyMeshSection) -> bool {
-        self.priority_section == Some(section)
+        self.priority_sections[..self.priority_len].contains(&Some(section))
     }
 
     fn clear_priority(&mut self, section: DirtyMeshSection) {
-        if self.is_priority(section) {
-            self.priority_section = None;
-        }
+        let Some(index) = self.priority_sections[..self.priority_len]
+            .iter()
+            .position(|candidate| *candidate == Some(section))
+        else {
+            return;
+        };
+        self.priority_sections
+            .copy_within(index + 1..self.priority_len, index);
+        self.priority_len -= 1;
+        self.priority_sections[self.priority_len] = None;
     }
 
     fn clear(&mut self) {
         self.sections[..self.len].fill(None);
         self.len = 0;
-        self.priority_section = None;
+        self.priority_sections.fill(None);
+        self.priority_len = 0;
     }
 
     fn pop_front(&mut self) -> Option<DirtyMeshSection> {
@@ -1324,6 +1352,8 @@ impl InteractiveWorld {
         let edited_chunk = edited.chunk();
         let edited_section_y = u8::try_from(edited.y.div_euclid(16)).ok();
         let mut edited_mesh_section = None;
+        let mut affected_sections = [None; MAX_EDIT_MESH_PRIORITY_SECTIONS];
+        let mut affected_count = 0;
         for &handle in &self.chunk_handles {
             let position = self.chunks.position(handle).map_err(chunk_error)?;
             if !self.window.contains(center, position) {
@@ -1338,6 +1368,11 @@ impl InteractiveWorld {
                     if position == edited_chunk && edited_section_y == Some(section_y) {
                         edited_mesh_section = Some(section);
                     }
+                    if affected_count == affected_sections.len() {
+                        return Err(allocation_error());
+                    }
+                    affected_sections[affected_count] = Some(section);
+                    affected_count += 1;
                     if self
                         .pending_mesh_build
                         .as_ref()
@@ -1363,9 +1398,12 @@ impl InteractiveWorld {
                     .ok_or_else(|| invalid_error(Operation::Render))?;
                 queue.insert(stale_pending.section)?;
             }
-            queue.prioritize(edited_section);
+            crate::mesh_edit_queue::move_to_front(
+                &mut affected_sections[..affected_count],
+                Some(edited_section),
+            );
         }
-        Ok(())
+        queue.prioritize(&affected_sections[..affected_count])
     }
 
     fn queue_mesh_sections_for_light_changes(
@@ -1435,6 +1473,7 @@ impl InteractiveWorld {
             dirty.clear_priority(section);
             return Ok(None);
         }
+        let priority = dirty.is_priority(section);
 
         let has_section_storage = self
             .chunks
@@ -1496,10 +1535,12 @@ impl InteractiveWorld {
                         if error == ChunkMeshError::SourceChanged {
                             pending.mesh = None;
                             return Ok(Some(MeshRefreshProgress {
+                                chunk: position,
                                 section_y: section.section_y,
                                 layer_end: 0,
                                 complete: false,
                                 restarted: true,
+                                priority,
                                 pending_sections: dirty.len().saturating_add(1),
                             }));
                         }
@@ -1543,10 +1584,12 @@ impl InteractiveWorld {
         let complete = !has_section_storage || section_mesh.is_some();
         if !complete {
             return Ok(Some(MeshRefreshProgress {
+                chunk: position,
                 section_y: section.section_y,
                 layer_end,
                 complete: false,
                 restarted,
+                priority,
                 pending_sections: dirty.len().saturating_add(1),
             }));
         }
@@ -1629,10 +1672,12 @@ impl InteractiveWorld {
         dirty.clear_priority(section);
 
         Ok(Some(MeshRefreshProgress {
+            chunk: position,
             section_y: section.section_y,
             layer_end,
             complete: true,
             restarted,
+            priority,
             pending_sections: dirty.len(),
         }))
     }
@@ -4224,6 +4269,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     )?)?);
     log.startup_stage(storage, "gameplay_ui_ready");
     let mut inventory_open = cfg!(feature = "inventory-preview");
+    let mut inventory_trace_pending = false;
     let mut inventory_widget_invalidation = InventoryWidgetInvalidation::default();
     let mut inventory_repeat_at = 0_u64;
     let mut controller = ControllerMapper::default();
@@ -4402,6 +4448,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 creative_inventory.commit_hotbar_selection(&mut hotbar);
             }
             inventory_open = !inventory_open;
+            inventory_trace_pending = inventory_open;
             controller.switch_context(
                 if inventory_open {
                     InputContext::PlayerInventory
@@ -4429,6 +4476,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     creative_inventory.scroll_row()
                 ),
             );
+            log.flush(storage);
         }
 
         if inventory_open {
@@ -4519,6 +4567,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             player.position(),
             tick_clock.tick_index(),
         )?;
+        if inventory_trace_pending {
+            log.line(storage, "inventory_trace,stage=streaming_complete");
+            log.flush(storage);
+        }
         if let Some(event) = streaming.event {
             match event {
                 StreamEvent::Loaded(position) => {
@@ -5038,6 +5090,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 ),
             }
         }
+        if inventory_trace_pending {
+            log.line(storage, "inventory_trace,stage=lighting_complete");
+            log.flush(storage);
+        }
 
         let accounted_before_sync = heap.current_bytes();
         sync_heap_usage(&world, renderer.memory_bytes() as u64, &mut heap)?;
@@ -5057,16 +5113,23 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 log.line(
                     storage,
                     format_args!(
-                        "block_edit_mesh,sections={},section_y={},layer_end={},complete={},restarted={},pending={},elapsed_us={elapsed_us}",
+                        "block_edit_mesh,chunk_x={},chunk_z={},sections={},section_y={},layer_end={},complete={},restarted={},priority={},pending={},elapsed_us={elapsed_us}",
+                        progress.chunk.x,
+                        progress.chunk.z,
                         usize::from(progress.complete),
                         progress.section_y,
                         progress.layer_end,
                         progress.complete,
                         progress.restarted,
+                        progress.priority,
                         progress.pending_sections
                     ),
                 );
             }
+        }
+        if inventory_trace_pending {
+            log.line(storage, "inventory_trace,stage=mesh_refresh_complete");
+            log.flush(storage);
         }
 
         let player_view = player.view().map_err(player_error)?;
@@ -5108,6 +5171,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             dropped_item_mesh_dirty = false;
         }
         if update_hud {
+            if inventory_trace_pending {
+                log.line(storage, "inventory_trace,stage=hud_build_begin");
+                log.flush(storage);
+            }
             let hud = make_hud(
                 show_diagnostics,
                 quick_actions_open,
@@ -5199,11 +5266,19 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 }
                 inventory_widget_invalidation.mark_rendered();
             }
+            if inventory_trace_pending {
+                log.line(storage, "inventory_trace,stage=hud_upload_complete");
+                log.flush(storage);
+            }
             last_hud_update = now;
             update_hud = false;
         }
         let hud_transform = hud_model(&player_view)?;
         renderer.begin_frame(&camera, rgba(119, 171, 221, 255))?;
+        if inventory_trace_pending {
+            log.line(storage, "inventory_trace,stage=begin_frame_complete");
+            log.flush(storage);
+        }
         let render_layer_mode = if cfg!(feature = "render-layer-diagnostic") {
             let mode = RenderLayerMode::at(
                 now.saturating_sub(simulation_started),
@@ -5313,13 +5388,25 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         if render_layer_mode.draws_ui() {
             renderer.begin_overlay_passes()?;
             if inventory_open {
+                if inventory_trace_pending {
+                    log.line(storage, "inventory_trace,stage=draw_begin");
+                    log.flush(storage);
+                }
                 renderer.draw_mesh(inventory_dim_mesh, &hud_transform)?;
                 renderer.draw_mesh(inventory_panel_mesh, &hud_transform)?;
+                if inventory_trace_pending {
+                    log.line(storage, "inventory_trace,stage=panel_draw_complete");
+                    log.flush(storage);
+                }
                 if let Some(mesh) = inventory_tabs_mesh {
                     renderer.draw_mesh(mesh, &hud_transform)?;
                 }
                 if let Some(mesh) = inventory_icon_mesh {
                     renderer.draw_mesh(mesh, &hud_transform)?;
+                }
+                if inventory_trace_pending {
+                    log.line(storage, "inventory_trace,stage=catalog_draw_complete");
+                    log.flush(storage);
                 }
                 if let Some(mesh) = inventory_cursor_mesh {
                     renderer.draw_mesh(mesh, &hud_transform)?;
@@ -5327,6 +5414,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 // The inventory HUD contains the control legend; show it below
                 // the panel while the regular gameplay HUD is hidden.
                 renderer.draw_mesh(hud_mesh, &hud_transform)?;
+                if inventory_trace_pending {
+                    log.line(storage, "inventory_trace,stage=overlay_draw_complete");
+                    log.flush(storage);
+                }
             } else {
                 renderer.draw_mesh(hud_mesh, &hud_transform)?;
                 renderer.draw_mesh(hotbar_bar_mesh, &hud_transform)?;
@@ -5345,6 +5436,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
 
         let frame_started = last_frame_started;
+        if inventory_trace_pending {
+            log.line(storage, "inventory_trace,stage=submit_begin");
+            log.flush(storage);
+        }
         #[cfg(any(
             feature = "glass-preview",
             feature = "glass-preview-empty",
@@ -5364,6 +5459,19 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             log.flush(storage);
         }
         let submit_result = renderer.submit_frame();
+        if inventory_trace_pending {
+            match &submit_result {
+                Ok(_) => log.line(storage, "inventory_trace,stage=submit_complete"),
+                Err(error) => log.line(
+                    storage,
+                    format_args!(
+                        "inventory_trace,stage=submit_error,operation={:?},kind={:?},code={}",
+                        error.operation, error.kind, error.code
+                    ),
+                ),
+            }
+            log.flush(storage);
+        }
         #[cfg(any(
             feature = "glass-preview",
             feature = "glass-preview-empty",
@@ -5386,6 +5494,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             render_stats_logged = true;
         }
         frame_metrics = submit_result?;
+        inventory_trace_pending = false;
         let frame_end = clock.now_micros()?;
         stats.frame_micros = frame_end.saturating_sub(frame_started);
         last_frame_started = frame_end;
