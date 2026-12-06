@@ -137,13 +137,20 @@ macro_rules! savedata_path {
         )
     };
 }
+// The user-provided original texture pack has a stable location independent
+// of the per-build save profile used to isolate worlds and diagnostics.
+macro_rules! original_asset_path {
+    ($relative:literal) => {
+        concat!("ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/", $relative)
+    };
+}
 const LOG_PATH: &str = savedata_path!("DIAG.CSV");
 const LOG_DIRECTORY: &str = concat!("ms0:/PSP/SAVEDATA/", env!("RUSTCRAFT_SAVE_PROFILE"));
 const REGION_DIRECTORY: &str = savedata_path!("WORLD/region/");
-const TEXTURE_ATLAS_PATH: &str = savedata_path!("WORLD/atlas.rgba");
-const HOTBAR_TEXTURE_PATH: &str = savedata_path!("WORLD/hotbar.rgba");
-const CREATIVE_INVENTORY_PANEL_PATH: &str = savedata_path!("WORLD/creative-inventory.rgba");
-const CREATIVE_INVENTORY_TABS_PATH: &str = savedata_path!("WORLD/creative-tabs.rgba");
+const TEXTURE_ATLAS_PATH: &str = original_asset_path!("atlas.rgba");
+const HOTBAR_TEXTURE_PATH: &str = original_asset_path!("hotbar.rgba");
+const CREATIVE_INVENTORY_PANEL_PATH: &str = original_asset_path!("creative-inventory.rgba");
+const CREATIVE_INVENTORY_TABS_PATH: &str = original_asset_path!("creative-tabs.rgba");
 const BUILD_ID: &str = env!("RUSTCRAFT_BUILD_ID");
 const STONE: BlockState = BlockState::from_raw(1);
 const GAME_INPUT_QUEUE_CAPACITY: usize = 64;
