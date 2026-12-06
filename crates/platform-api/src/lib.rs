@@ -824,6 +824,13 @@ impl FramebufferLayout {
         self.back_color_offset
     }
 
+    /// Returns both color-surface offsets in stable front/back order.
+    /// Backends can initialize every allocated color page before enabling
+    /// scanout, so a cold launch never displays uninitialized eDRAM contents.
+    pub const fn color_surface_offsets(&self) -> [u32; 2] {
+        [self.front_color_offset, self.back_color_offset]
+    }
+
     /// Returns a color-surface offset only when the requested span covers one
     /// complete front or back color surface. This is useful before reading or
     /// writing a hardware framebuffer through a raw address.

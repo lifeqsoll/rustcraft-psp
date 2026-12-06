@@ -19,6 +19,25 @@ fn psp_framebuffer_layout_matches_spec_and_fits_standard_vram() {
 }
 
 #[test]
+fn initial_display_clear_covers_both_color_surfaces() {
+    let layout = FramebufferLayout::new(480, 272, 512, 2, 2, 16, 2 * 1024 * 1024).unwrap();
+    let surface_bytes = 512 * 272 * 2;
+    let offsets = layout.color_surface_offsets();
+
+    assert_eq!(
+        offsets,
+        [layout.front_color_offset(), layout.back_color_offset()]
+    );
+    for offset in offsets {
+        assert_eq!(
+            layout.color_surface_offset(offset, surface_bytes),
+            Some(offset)
+        );
+    }
+    assert!(offsets.contains(&layout.back_color_offset()));
+}
+
+#[test]
 fn framebuffer_readback_accepts_only_complete_front_or_back_color_surfaces() {
     let layout = FramebufferLayout::new(480, 272, 512, 2, 2, 16, 2 * 1024 * 1024).unwrap();
     let surface_bytes = 512 * 272 * 2;

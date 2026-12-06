@@ -483,6 +483,27 @@ impl<
             sys::sceGuFrontFace(FrontFaceDirection::CounterClockwise);
             sys::sceGuShadeModel(ShadingModel::Smooth);
             sys::sceGuDisable(GuState::Texture2D);
+            // sceGuDisplay(true) below exposes the configured back page before
+            // the first game frame is submitted. Initialize both color pages
+            // first so cold launches cannot scan out stale eDRAM contents.
+            sys::sceGuDepthMask(0);
+            sys::sceGuClearColor(0);
+            sys::sceGuClearDepth(0);
+            for offset in self.framebuffer.color_surface_offsets() {
+                sys::sceGuDrawBuffer(
+                    DisplayPixelFormat::Psm5650,
+                    offset as *mut c_void,
+                    i32::from(FRAME_STRIDE),
+                );
+                sys::sceGuClear(ClearBuffer::COLOR_BUFFER_BIT | ClearBuffer::DEPTH_BUFFER_BIT);
+            }
+            // The first rendered frame targets the front page, matching the
+            // Rust-side draw_offset initialized above.
+            sys::sceGuDrawBuffer(
+                DisplayPixelFormat::Psm5650,
+                self.framebuffer.front_color_offset() as *mut c_void,
+                i32::from(FRAME_STRIDE),
+            );
             sys::sceGuFinish();
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             sys::sceGuDisplay(true);
