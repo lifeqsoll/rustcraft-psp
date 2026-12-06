@@ -148,8 +148,13 @@ macro_rules! original_asset_path {
         concat!("ms0:/PSP/SAVEDATA/RUSTCFT1/WORLD/", $relative)
     };
 }
-const LOG_PATH: &str = savedata_path!("DIAG.CSV");
-const LOG_DIRECTORY: &str = concat!("ms0:/PSP/SAVEDATA/", env!("RUSTCRAFT_SAVE_PROFILE"));
+const WORLD_PROFILE_DIRECTORY: &str = concat!("ms0:/PSP/SAVEDATA/", env!("RUSTCRAFT_SAVE_PROFILE"));
+const DIAGNOSTIC_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RCPSF032";
+const LOG_PATH: &str = concat!(
+    "ms0:/PSP/SAVEDATA/RCPSF032/DIAG-",
+    env!("RUSTCRAFT_BUILD_ID"),
+    ".CSV"
+);
 const REGION_DIRECTORY: &str = savedata_path!("WORLD/region/");
 const TEXTURE_ATLAS_PATH: &str = original_asset_path!("atlas.rgba");
 const HOTBAR_TEXTURE_PATH: &str = original_asset_path!("hotbar.rgba");
@@ -3893,7 +3898,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     log.startup_stage(storage, "lifecycle_ready");
     let world_catalog = if cfg!(feature = "generated-world") {
         log.startup_stage(storage, "world_catalog_begin");
-        let catalog = CreativeWorldCatalog::new(LOG_DIRECTORY)
+        let catalog = CreativeWorldCatalog::new(WORLD_PROFILE_DIRECTORY)
             .map_err(|error| world_directory_error(error, Operation::Open))?;
         log.startup_stage(storage, "world_catalog_ready");
         Some(catalog)
@@ -4541,6 +4546,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 );
             }
             if mapped.inventory_pick_one {
+                inventory_trace_pending = true;
                 let result = creative_inventory.click_cross(&mut hotbar);
                 update_hud = true;
                 if result == CreativeInventoryAction::Changed {
@@ -4549,6 +4555,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 log_inventory_action(storage, log, "one_item", result, &creative_inventory);
             }
             if mapped.inventory_pick_stack {
+                inventory_trace_pending = true;
                 let result = creative_inventory.click_left(&mut hotbar);
                 update_hud = true;
                 if result == CreativeInventoryAction::Changed {
@@ -4557,6 +4564,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 log_inventory_action(storage, log, "stack", result, &creative_inventory);
             }
             if mapped.inventory_split_stack {
+                inventory_trace_pending = true;
                 let result = creative_inventory.click_right(&mut hotbar);
                 update_hud = true;
                 if result == CreativeInventoryAction::Changed {
@@ -4571,6 +4579,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 );
             }
             if mapped.inventory_quick_transfer {
+                inventory_trace_pending = true;
                 let result = creative_inventory.quick_transfer(&mut hotbar);
                 update_hud = true;
                 if result == CreativeInventoryAction::Changed {
@@ -5699,6 +5708,10 @@ fn log_inventory_action(
             inventory.selection()
         ),
     );
+    // Persist the action before the changed widgets are uploaded and drawn.
+    // This keeps a PSP freeze from discarding the only record of the selected
+    // catalog item and carried stack.
+    log.flush(storage);
 }
 
 fn make_hud(
@@ -6824,7 +6837,7 @@ impl SessionLog {
             enabled: false,
             last_error: None,
         };
-        match storage.open_dir(LOG_DIRECTORY) {
+        match storage.open_dir(DIAGNOSTIC_DIRECTORY) {
             Ok(directory) => {
                 if let Err(error) = storage.close_dir(directory) {
                     psp::dprintln!(
@@ -6834,11 +6847,11 @@ impl SessionLog {
                     );
                 }
             }
-            Err(_) if storage.create_dir(LOG_DIRECTORY).is_ok() => {}
+            Err(_) if storage.create_dir(DIAGNOSTIC_DIRECTORY).is_ok() => {}
             Err(error) => {
                 psp::dprintln!(
                     "RUSTCRAFT_LOG_UNAVAILABLE directory={} kind={:?} code={:#x}",
-                    LOG_DIRECTORY,
+                    DIAGNOSTIC_DIRECTORY,
                     error.kind,
                     error.code as u32
                 );
