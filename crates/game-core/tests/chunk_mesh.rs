@@ -144,6 +144,46 @@ fn make_ready(chunks: &mut ChunkStore, handle: ChunkHandle) {
     }
 }
 
+type FluidOraclePlacement = (i32, i32, i32, u16);
+type FluidOracleCase = (&'static str, &'static [FluidOraclePlacement]);
+
+fn java_152_liquid_vertices(case: &str) -> Vec<[f32; 5]> {
+    let mut vertices = Vec::new();
+    let mut expected_count = None;
+    for line in include_str!("fixtures/mc152_fluid_mesh_vertices_v1.tsv").lines() {
+        let mut fields = line.split('\t');
+        match fields.next() {
+            Some("CASE") if fields.next() == Some(case) => {
+                let _emitted = fields.next().expect("emitted flag");
+                expected_count = Some(
+                    fields
+                        .next()
+                        .expect("vertex count")
+                        .parse::<usize>()
+                        .expect("valid vertex count"),
+                );
+            }
+            Some("V") if fields.next() == Some(case) => {
+                let _index = fields.next().expect("vertex index");
+                let x = fields.next().expect("x").parse().expect("valid x");
+                let y = fields.next().expect("y").parse().expect("valid y");
+                let z = fields.next().expect("z").parse().expect("valid z");
+                let u = fields.next().expect("u").parse().expect("valid u");
+                let v = fields.next().expect("v").parse().expect("valid v");
+                vertices.push([x, y, z, u, v]);
+            }
+            _ => {}
+        }
+    }
+    let expected_count = expected_count.unwrap_or_else(|| panic!("missing Java fluid case {case}"));
+    assert_eq!(
+        vertices.len(),
+        expected_count,
+        "incomplete Java fixture case {case}"
+    );
+    vertices
+}
+
 fn visible_faces(solids: &[(i32, i32, i32)]) -> BTreeSet<(i32, i32, i32, u8)> {
     let mut faces = BTreeSet::new();
     for &(x, y, z) in solids {
@@ -1582,6 +1622,83 @@ fn chunk_mesh_boundary_tokens_cover_all_neighbor_directions() {
             mesh.is_stale(&chunks),
             "boundary edit in neighbor ({dx},{dz}) must invalidate this mesh"
         );
+    }
+}
+
+fn approximate_vertex_sets(vertices: &[[f32; 5]]) -> Vec<[f32; 5]> {
+    const EPSILON: f32 = 0.000_1;
+    let mut unique = Vec::new();
+    for &vertex in vertices {
+        if !unique.iter().any(|known: &[f32; 5]| {
+            known
+                .iter()
+                .zip(vertex)
+                .all(|(left, right)| (left - right).abs() <= EPSILON)
+        }) {
+            unique.push(vertex);
+        }
+    }
+    unique
+}
+
+#[test]
+fn liquid_mesh_vertices_match_the_minecraft_152_render_oracle() {
+    let cases: [FluidOracleCase; 4] = [
+        ("water_source", &[(8, 64, 8, 9)]),
+        (
+            "water_flow_east",
+            &[(8, 64, 8, 8 | (1 << 12)), (9, 64, 8, 9)],
+        ),
+        ("lava_source", &[(8, 64, 8, 11)]),
+        ("water_fall", &[(8, 64, 8, 8 | (8 << 12)), (8, 65, 8, 9)]),
+    ];
+
+    for (case, placements) in cases {
+        let mut chunks = store(1, 16, 8192);
+        let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        for &(x, y, z, raw_state) in placements {
+            chunks
+                .set_block(BlockPos::new(x, y, z), BlockState::from_raw(raw_state))
+                .unwrap();
+        }
+        make_ready(&mut chunks, handle);
+        let mesh = ChunkMesh::build(&chunks, handle, 4, 512).unwrap();
+        let rust_vertices = mesh.translucent_vertices();
+        let java_vertices = java_152_liquid_vertices(case);
+        let rust_vertices: Vec<_> = rust_vertices
+            .iter()
+            .map(|vertex| {
+                [
+                    vertex.position[0],
+                    vertex.position[1],
+                    vertex.position[2],
+                    vertex.uv[0],
+                    vertex.uv[1],
+                ]
+            })
+            .collect();
+        let java_vertices: Vec<_> = java_vertices
+            .iter()
+            .map(|vertex| [vertex[0], vertex[1] - 64.0, vertex[2], vertex[3], vertex[4]])
+            .collect();
+        let rust_unique = approximate_vertex_sets(&rust_vertices);
+        let java_unique = approximate_vertex_sets(&java_vertices);
+        assert_eq!(
+            rust_unique.len(),
+            java_unique.len(),
+            "{case}: unique Rust/Java position+UV vertex count differs"
+        );
+        for expected in &java_unique {
+            assert!(
+                rust_unique.iter().any(|actual| {
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(left, right)| (left - right).abs() <= 0.000_1)
+                }),
+                "{case}: missing Java 1.5.2 vertex {expected:?}"
+            );
+        }
     }
 }
 

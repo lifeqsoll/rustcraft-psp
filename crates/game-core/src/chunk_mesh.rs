@@ -601,6 +601,8 @@ enum FluidKind {
     Lava,
 }
 
+const FLUID_FACE_EPSILON: f32 = 0.001;
+
 impl FluidKind {
     const fn from_block_state(state: BlockState) -> Option<Self> {
         match state.legacy_id().raw() {
@@ -655,6 +657,12 @@ fn append_fluid_mesh(
 
     let y = block.y;
     let mut heights = [0.0_f32; 4];
+    // Match 1.5.2: lower the shared corner heights only when drawing the top.
+    let top_face_epsilon = if visible[fluid_face_index(BlockFace::Up)] {
+        FLUID_FACE_EPSILON
+    } else {
+        0.0
+    };
     for (index, (dx, dz)) in [(0, 0), (0, 1), (1, 1), (1, 0)].into_iter().enumerate() {
         let corner_x = block
             .x
@@ -664,7 +672,8 @@ fn append_fluid_mesh(
             .z
             .checked_add(dz)
             .ok_or(ChunkMeshError::ArithmeticOverflow)?;
-        heights[index] = fluid_corner_height(world, corner_x, y, corner_z, kind)? - 0.001;
+        heights[index] =
+            fluid_corner_height(world, corner_x, y, corner_z, kind)? - top_face_epsilon;
     }
 
     let base = [
@@ -705,10 +714,10 @@ fn append_fluid_mesh(
             vertices,
             vertex_budget,
             [
-                [base[0], base[1], base[2] + 1.0],
-                [base[0], base[1], base[2]],
-                [base[0] + 1.0, base[1], base[2]],
-                [base[0] + 1.0, base[1], base[2] + 1.0],
+                [base[0], base[1] + FLUID_FACE_EPSILON, base[2] + 1.0],
+                [base[0], base[1] + FLUID_FACE_EPSILON, base[2]],
+                [base[0] + 1.0, base[1] + FLUID_FACE_EPSILON, base[2]],
+                [base[0] + 1.0, base[1] + FLUID_FACE_EPSILON, base[2] + 1.0],
             ],
             [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
             kind.still_texture(),
@@ -729,30 +738,31 @@ fn append_fluid_mesh(
             continue;
         }
         let shade = if side_index < 2 { 0.8 } else { 0.6 };
+        let epsilon = FLUID_FACE_EPSILON;
         let corners = match face {
             BlockFace::North => [
-                [1.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0],
-                [0.0, heights[0], 0.0],
-                [1.0, heights[3], 0.0],
+                [1.0, 0.0, epsilon],
+                [0.0, 0.0, epsilon],
+                [0.0, heights[0], epsilon],
+                [1.0, heights[3], epsilon],
             ],
             BlockFace::South => [
-                [0.0, 0.0, 1.0],
-                [1.0, 0.0, 1.0],
-                [1.0, heights[2], 1.0],
-                [0.0, heights[1], 1.0],
+                [0.0, 0.0, 1.0 - epsilon],
+                [1.0, 0.0, 1.0 - epsilon],
+                [1.0, heights[2], 1.0 - epsilon],
+                [0.0, heights[1], 1.0 - epsilon],
             ],
             BlockFace::West => [
-                [0.0, 0.0, 1.0],
-                [0.0, 0.0, 0.0],
-                [0.0, heights[0], 0.0],
-                [0.0, heights[1], 1.0],
+                [epsilon, 0.0, 1.0],
+                [epsilon, 0.0, 0.0],
+                [epsilon, heights[0], 0.0],
+                [epsilon, heights[1], 1.0],
             ],
             BlockFace::East => [
-                [1.0, 0.0, 0.0],
-                [1.0, 0.0, 1.0],
-                [1.0, heights[2], 1.0],
-                [1.0, heights[3], 0.0],
+                [1.0 - epsilon, 0.0, 0.0],
+                [1.0 - epsilon, 0.0, 1.0],
+                [1.0 - epsilon, heights[2], 1.0],
+                [1.0 - epsilon, heights[3], 0.0],
             ],
             BlockFace::Down | BlockFace::Up => unreachable!(),
         };
@@ -770,11 +780,16 @@ fn append_fluid_mesh(
             BlockFace::East => heights[2],
             BlockFace::Down | BlockFace::Up => unreachable!(),
         };
+        let (u_left, u_right) = if matches!(face, BlockFace::North | BlockFace::South) {
+            (0.5, 0.0)
+        } else {
+            (0.0, 0.5)
+        };
         let uv = [
-            [0.0, 0.5],
-            [0.5, 0.5],
-            [0.5, (1.0 - top_right) * 0.5],
-            [0.0, (1.0 - top_left) * 0.5],
+            [u_left, 0.5],
+            [u_right, 0.5],
+            [u_right, (1.0 - top_right) * 0.5],
+            [u_left, (1.0 - top_left) * 0.5],
         ];
         append_fluid_quad(
             vertices,
@@ -967,10 +982,10 @@ fn flowing_top_uv(angle: f32) -> [[f32; 2]; 4] {
     let sine = libm::sinf(angle) * 0.25;
     let cosine = libm::cosf(angle) * 0.25;
     [
-        [0.5 + (-sine - cosine), 0.5 + (-sine + cosine)],
-        [0.5 + (-sine + cosine), 0.5 + (sine + cosine)],
-        [0.5 + (sine + cosine), 0.5 + (sine - cosine)],
-        [0.5 + (sine - cosine), 0.5 + (-sine - cosine)],
+        [0.5 + (-cosine - sine), 0.5 + (-cosine + sine)],
+        [0.5 + (-cosine + sine), 0.5 + (cosine + sine)],
+        [0.5 + (cosine + sine), 0.5 + (cosine - sine)],
+        [0.5 + (cosine - sine), 0.5 + (-cosine - sine)],
     ]
 }
 
