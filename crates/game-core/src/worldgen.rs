@@ -1035,3 +1035,188 @@ fn crop_area(
 fn square(value: f64) -> f64 {
     value * value
 }
+
+#[cfg(test)]
+mod internal_layer_oracle_tests {
+    use super::{BiomeGenerationError, BiomeSource, Layer, LayerOp, LegacyWorldType};
+    use alloc::collections::{BTreeMap, BTreeSet};
+    use alloc::vec::Vec;
+
+    type StageTrace = (char, usize, &'static str, Vec<i32>);
+
+    #[derive(Clone, Copy)]
+    struct TestArea {
+        x: i32,
+        z: i32,
+        width: usize,
+        height: usize,
+    }
+
+    fn mapped_layer_name(op: LayerOp) -> &'static str {
+        match op {
+            LayerOp::Island => "IslandLayer",
+            LayerOp::FuzzyZoom => "FuzzyZoomLayer",
+            LayerOp::Zoom => "NormalZoomLayer",
+            LayerOp::AddIsland => "AddIslandLayer",
+            LayerOp::AddSnow => "AddSnowyBiomesLayer",
+            LayerOp::AddMushroom => "AddMushroomIslandLayer",
+            LayerOp::RiverInit => "RiverInitLayer",
+            LayerOp::River => "RiverLayer",
+            LayerOp::Smooth => "SmoothLayer",
+            LayerOp::BiomeInit { .. } => "BiomeInitLayer",
+            LayerOp::Hills => "RegionHillsLayer",
+            LayerOp::Shore => "ShoreLayer",
+            LayerOp::HumidLakes => "HumidLakesLayer",
+            LayerOp::RiverMix => "OceanRiverMixerLayer",
+            LayerOp::Voronoi => "VoronoiZoomLayer",
+        }
+    }
+
+    fn collect_stages(
+        layer: &mut Layer,
+        branch: char,
+        depth: usize,
+        area: TestArea,
+        traces: &mut Vec<StageTrace>,
+    ) -> Result<(), BiomeGenerationError> {
+        traces.push((
+            branch,
+            depth,
+            mapped_layer_name(layer.op),
+            layer.get_area(area.x, area.z, area.width, area.height)?,
+        ));
+        if let Some(parent) = layer.parent.as_mut() {
+            collect_stages(parent, branch, depth + 1, area, traces)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn internal_biome_stages_match_vanilla_152_across_wg02_seed_set() {
+        let fixture = include_str!("../tests/fixtures/mc152-biome-layer-stages-v1.tsv");
+        let mut cases: BTreeMap<&str, Vec<Vec<&str>>> = BTreeMap::new();
+        for line in fixture
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let fields: Vec<_> = line.split('|').collect();
+            assert_eq!(fields.len(), 11, "malformed internal-stage fixture row");
+            cases.entry(fields[0]).or_default().push(fields);
+        }
+
+        assert_eq!(
+            cases.len(),
+            16,
+            "WG-02 biome-stage slice requires 16 distinct fixed seeds"
+        );
+        let seeds: BTreeSet<i64> = cases
+            .values()
+            .map(|rows| rows[0][1].parse().unwrap())
+            .collect();
+        assert_eq!(seeds.len(), 16, "fixture seeds must be unique");
+        for required in [0, 1, -1, i64::MIN, i64::MAX] {
+            assert!(seeds.contains(&required), "missing edge seed {required}");
+        }
+        let coordinates: BTreeSet<(i32, i32)> = cases
+            .values()
+            .map(|rows| (rows[0][3].parse().unwrap(), rows[0][4].parse().unwrap()))
+            .collect();
+        assert_eq!(
+            coordinates.len(),
+            16,
+            "each seed needs a fixed coordinate case"
+        );
+        for boundary in [(-512, -512), (-1, -1), (0, 0), (15, 16), (511, 512)] {
+            assert!(
+                coordinates.contains(&boundary),
+                "missing signed or chunk-boundary coordinate {boundary:?}"
+            );
+        }
+        let world_types: BTreeSet<&str> = cases.values().map(|rows| rows[0][2]).collect();
+        assert!(
+            ["default", "largeBiomes", "default_1_1"]
+                .iter()
+                .all(|world_type| world_types.contains(world_type)),
+            "fixture must cover every historical generator type"
+        );
+
+        for (case_id, rows) in cases {
+            let first = &rows[0];
+            let seed = first[1].parse::<i64>().unwrap();
+            let world_type = match first[2] {
+                "default" => LegacyWorldType::Default,
+                "largeBiomes" => LegacyWorldType::LargeBiomes,
+                "default_1_1" => LegacyWorldType::Default1_1,
+                other => panic!("unknown world type {other} in {case_id}"),
+            };
+            let x = first[3].parse::<i32>().unwrap();
+            let z = first[4].parse::<i32>().unwrap();
+            let width = first[5].parse::<usize>().unwrap();
+            let height = first[6].parse::<usize>().unwrap();
+            assert_eq!(width * height, 64, "each seed needs at least 64 columns");
+            let area = TestArea {
+                x,
+                z,
+                width,
+                height,
+            };
+
+            let mut source = BiomeSource::new(seed, world_type);
+            let mut actual = Vec::new();
+            actual.push((
+                'n',
+                0,
+                mapped_layer_name(source.noise_root.op),
+                source.noise_root.get_area(x, z, width, height).unwrap(),
+            ));
+            actual.push((
+                'v',
+                0,
+                mapped_layer_name(source.block_root.op),
+                source.block_root.get_area(x, z, width, height).unwrap(),
+            ));
+            collect_stages(
+                source.noise_root.parent.as_mut().unwrap(),
+                'b',
+                0,
+                area,
+                &mut actual,
+            )
+            .unwrap();
+            collect_stages(
+                source.noise_root.second_parent.as_mut().unwrap(),
+                'c',
+                0,
+                area,
+                &mut actual,
+            )
+            .unwrap();
+            assert_eq!(actual.len(), rows.len(), "stage count in {case_id}");
+
+            for (row, (branch, depth, layer_name, actual_values)) in rows.iter().zip(actual) {
+                assert_eq!(
+                    row[7].parse::<char>().unwrap(),
+                    branch,
+                    "branch in {case_id}"
+                );
+                assert_eq!(
+                    row[8].parse::<usize>().unwrap(),
+                    depth,
+                    "depth in {case_id}"
+                );
+                assert_eq!(
+                    row[9], layer_name,
+                    "mapped layer in {case_id} stage {depth}"
+                );
+                let expected: Vec<i32> = row[10]
+                    .split(',')
+                    .map(|value| value.parse().unwrap())
+                    .collect();
+                assert_eq!(
+                    actual_values, expected,
+                    "vanilla 1.5.2 mismatch in {case_id}, branch {branch}, stage {depth} ({layer_name})"
+                );
+            }
+        }
+    }
+}
