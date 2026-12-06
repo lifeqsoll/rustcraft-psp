@@ -6,4 +6,4 @@ pub(crate) const SNAPSHOT_HEADER: [u8; 16] = [
     0x01, 0x00, // Pixel format marker: PSP PSM5650 (BGR5650).
 ];
 
-pub(crate) const SNAPSHOT_PATH: &str = "ms0:/PSP/SAVEDATA/RCPSF016/FRAMEBUFFER.RAW";
+pub(crate) const SNAPSHOT_PATH: &str = "ms0:/PSP/SAVEDATA/RCPSF017/FRAMEBUFFER.RAW";

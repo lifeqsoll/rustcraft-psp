@@ -126,7 +126,7 @@ const LOG_MAX_BYTES: u64 = 256 * 1024;
 macro_rules! savedata_path {
     ($relative:literal) => {
         if cfg!(feature = "framebuffer-snapshot") {
-            concat!("ms0:/PSP/SAVEDATA/RCPSF016/", $relative)
+            concat!("ms0:/PSP/SAVEDATA/RCPSF017/", $relative)
         } else {
             concat!("ms0:/PSP/SAVEDATA/RUSTCFT1/", $relative)
         }
@@ -134,7 +134,7 @@ macro_rules! savedata_path {
 }
 const LOG_PATH: &str = savedata_path!("DIAG.CSV");
 const LOG_DIRECTORY: &str = if cfg!(feature = "framebuffer-snapshot") {
-    "ms0:/PSP/SAVEDATA/RCPSF016"
+    "ms0:/PSP/SAVEDATA/RCPSF017"
 } else {
     "ms0:/PSP/SAVEDATA/RUSTCFT1"
 };
