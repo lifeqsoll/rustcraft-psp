@@ -274,6 +274,14 @@ pub enum WorldFileReadError {
     TimeNotLong,
     DuplicateDayTime,
     DayTimeNotLong,
+    DuplicateRainTime,
+    RainTimeNotInt,
+    DuplicateRaining,
+    RainingNotByte,
+    DuplicateThunderTime,
+    ThunderTimeNotInt,
+    DuplicateThundering,
+    ThunderingNotByte,
 }
 
 impl LegacyWorldPaths {
@@ -980,6 +988,10 @@ fn read_level_time_file<S: Storage>(
 
     let mut time = None;
     let mut day_time = None;
+    let mut rain_time = None;
+    let mut raining = None;
+    let mut thunder_time = None;
+    let mut thundering = None;
     for field in data_fields {
         if nbt_name_is(&field.name, "Time") {
             if time.is_some() {
@@ -997,12 +1009,48 @@ fn read_level_time_file<S: Storage>(
                 return Err(WorldFileReadError::DayTimeNotLong);
             };
             day_time = Some(value);
+        } else if nbt_name_is(&field.name, "rainTime") {
+            if rain_time.is_some() {
+                return Err(WorldFileReadError::DuplicateRainTime);
+            }
+            let Tag::Int(value) = field.payload else {
+                return Err(WorldFileReadError::RainTimeNotInt);
+            };
+            rain_time = Some(value);
+        } else if nbt_name_is(&field.name, "raining") {
+            if raining.is_some() {
+                return Err(WorldFileReadError::DuplicateRaining);
+            }
+            let Tag::Byte(value) = field.payload else {
+                return Err(WorldFileReadError::RainingNotByte);
+            };
+            raining = Some(value != 0);
+        } else if nbt_name_is(&field.name, "thunderTime") {
+            if thunder_time.is_some() {
+                return Err(WorldFileReadError::DuplicateThunderTime);
+            }
+            let Tag::Int(value) = field.payload else {
+                return Err(WorldFileReadError::ThunderTimeNotInt);
+            };
+            thunder_time = Some(value);
+        } else if nbt_name_is(&field.name, "thundering") {
+            if thundering.is_some() {
+                return Err(WorldFileReadError::DuplicateThundering);
+            }
+            let Tag::Byte(value) = field.payload else {
+                return Err(WorldFileReadError::ThunderingNotByte);
+            };
+            thundering = Some(value != 0);
         }
     }
     let time = time.ok_or(WorldFileReadError::MissingTime)?;
     Ok(LegacyWorldTime {
         time,
         day_time: day_time.unwrap_or(time),
+        rain_time: rain_time.unwrap_or(0),
+        raining: raining.unwrap_or(false),
+        thunder_time: thunder_time.unwrap_or(0),
+        thundering: thundering.unwrap_or(false),
     })
 }
 

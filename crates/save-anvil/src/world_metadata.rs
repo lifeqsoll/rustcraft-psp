@@ -10,11 +10,15 @@ use crate::{
     Tag, compress, encode,
 };
 
-/// The two legacy time counters stored in `level.dat`.
+/// Legacy clock and weather state stored in `level.dat`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LegacyWorldTime {
     pub time: i64,
     pub day_time: i64,
+    pub rain_time: i32,
+    pub raining: bool,
+    pub thunder_time: i32,
+    pub thundering: bool,
 }
 
 /// World metadata supplied by the world/session owner.

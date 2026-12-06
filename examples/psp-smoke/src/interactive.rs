@@ -30,6 +30,7 @@ use rustcraft_core::{
         CreativeInventorySelection, CreativeInventoryTab, HOTBAR_SLOT_COUNT, ItemStack,
     },
     inventory_render::InventoryWidgetInvalidation,
+    java_compat::JavaRandom,
     lightmap::{LightmapInputs, build_legacy_lightmap},
     math::{Aabb, DVec3},
     player::{PlayerController, PlayerError, PlayerInput},
@@ -43,6 +44,7 @@ use rustcraft_core::{
         project_legacy_152_item_block_vertex,
     },
     world::{BlockPos, ChunkPos, RegionPos},
+    world_weather::WorldWeather,
     worldgen::{
         LegacyWorldType,
         terrain::{LegacyOverworldGenerator, TerrainGenerationError},
@@ -533,6 +535,8 @@ struct GeneratedWorldSession {
     paths: LegacyWorldPaths,
     seed: i64,
     world_time: WorldClock,
+    world_weather: WorldWeather,
+    world_random: JavaRandom,
     created: bool,
     player: Option<LegacyPlayerSaveState>,
 }
@@ -731,6 +735,7 @@ impl InteractiveWorld {
     fn build_generated(
         seed: i64,
         day_time: i64,
+        weather: WorldWeather,
         paths: LegacyWorldPaths,
         storage: &mut PspStorage,
         heap: &mut HeapAccounting,
@@ -928,7 +933,14 @@ impl InteractiveWorld {
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 failed_light_updates: [None; RESIDENT_CHUNKS],
-                lightmap: build_legacy_lightmap(&LightmapInputs::overworld_for_time(day_time, 0.0)),
+            lightmap: build_legacy_lightmap(&LightmapInputs::overworld_for_weather(
+                day_time,
+                0.0,
+                weather.previous_rain(),
+                weather.rain(),
+                weather.previous_thunder(),
+                weather.thunder(),
+            )),
             },
             spawn,
         ))
@@ -1320,9 +1332,17 @@ impl InteractiveWorld {
     fn update_lightmap_for_time(
         &mut self,
         day_time: i64,
+        weather: WorldWeather,
         queue: &mut DirtyMeshQueue,
     ) -> PlatformResult<bool> {
-        let lightmap = build_legacy_lightmap(&LightmapInputs::overworld_for_time(day_time, 0.0));
+        let lightmap = build_legacy_lightmap(&LightmapInputs::overworld_for_weather(
+            day_time,
+            0.0,
+            weather.previous_rain(),
+            weather.rain(),
+            weather.previous_thunder(),
+            weather.thunder(),
+        ));
         if lightmap == self.lightmap {
             return Ok(false);
         }
@@ -2860,10 +2880,10 @@ fn generated_world_data(
         last_played,
         level_name: NbtString::from_utf8("RustCraft Creative"),
         version: 19133,
-        rain_time: 0,
-        raining: false,
-        thunder_time: 0,
-        thundering: false,
+        rain_time: world_time.rain_time,
+        raining: world_time.raining,
+        thunder_time: world_time.thunder_time,
+        thundering: world_time.thundering,
         hardcore: false,
         allow_commands: true,
         initialized: true,
@@ -2947,6 +2967,10 @@ fn save_generated_world_metadata(
                 LegacyWorldTime {
                     time: session.world_time.time(),
                     day_time: session.world_time.day_time(),
+                    rain_time: session.world_weather.rain_time(),
+                    raining: session.world_weather.is_raining(),
+                    thunder_time: session.world_weather.thunder_time(),
+                    thundering: session.world_weather.is_thundering(),
                 },
             )?,
             NbtLimits::DEFAULT,
@@ -3998,6 +4022,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             paths,
             seed: opened.seed,
             world_time: WorldClock::new(world_time.time, world_time.day_time),
+            world_weather: WorldWeather::from_saved_state(
+                world_time.rain_time,
+                world_time.raining,
+                world_time.thunder_time,
+                world_time.thundering,
+            ),
+            world_random: JavaRandom::new(opened.seed),
             created: opened.created,
             player,
         })
@@ -4023,6 +4054,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 .ok_or_else(|| invalid_error(Operation::Open))?
                 .world_time
                 .day_time(),
+            generated_session
+                .as_ref()
+                .ok_or_else(|| invalid_error(Operation::Open))?
+                .world_weather,
             generated_session
                 .as_ref()
                 .ok_or_else(|| invalid_error(Operation::Open))?
@@ -4804,8 +4839,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 && let Some(session) = generated_session.as_mut()
             {
                 session.world_time.tick();
+                session
+                    .world_weather
+                    .tick(true, &mut session.world_random)
+                    .map_err(|_| invalid_error(Operation::Clock))?;
                 world.update_lightmap_for_time(
                     session.world_time.day_time(),
+                    session.world_weather,
                     &mut dirty_mesh_sections,
                 )?;
             }

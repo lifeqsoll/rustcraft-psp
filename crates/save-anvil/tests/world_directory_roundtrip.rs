@@ -1719,6 +1719,10 @@ fn world_time_loads_both_values_from_level_dat() {
     let mut data = world_data(Vec::new());
     data.time = 12_345;
     data.day_time = 23_999;
+    data.rain_time = 81_234;
+    data.raining = true;
+    data.thunder_time = 98_123;
+    data.thundering = true;
     paths
         .save_world_data(
             &mut storage,
@@ -1734,6 +1738,68 @@ fn world_time_loads_both_values_from_level_dat() {
 
     assert_eq!(time.time, 12_345);
     assert_eq!(time.day_time, 23_999);
+    assert_eq!(time.rain_time, 81_234);
+    assert!(time.raining);
+    assert_eq!(time.thunder_time, 98_123);
+    assert!(time.thundering);
+}
+
+#[test]
+fn world_time_defaults_missing_weather_tags_to_clear_weather() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let mut data = world_data(Vec::new());
+    data.rain_time = 81_234;
+    data.raining = true;
+    data.thunder_time = 98_123;
+    data.thundering = true;
+    let gzip =
+        build_legacy_level_dat(data, NbtLimits::DEFAULT, CompressionLimits::DEFAULT).unwrap();
+    let raw = decompress(&gzip, CompressionKind::Gzip, CompressionLimits::DEFAULT).unwrap();
+    let mut document = decode(&raw, NbtLimits::DEFAULT).unwrap();
+    let Tag::Compound(root_fields) = &mut document.payload else {
+        panic!("level.dat root must be a compound");
+    };
+    let data = root_fields
+        .iter_mut()
+        .find(|field| field.name == NbtString::from_utf8("Data"))
+        .unwrap();
+    let Tag::Compound(data_fields) = &mut data.payload else {
+        panic!("level.dat Data must be a compound");
+    };
+    data_fields.retain(|field| {
+        !["rainTime", "raining", "thunderTime", "thundering"]
+            .iter()
+            .any(|name| field.name == NbtString::from_utf8(name))
+    });
+    let raw = encode(&document, NbtLimits::DEFAULT).unwrap();
+    let gzip = compress(&raw, CompressionKind::Gzip, CompressionLimits::DEFAULT).unwrap();
+    let file = storage
+        .open(
+            paths.level_dat(),
+            OpenOptions {
+                read: false,
+                write: true,
+                create: true,
+                truncate: true,
+                append: false,
+            },
+        )
+        .unwrap();
+    write_all(&mut storage, file, &gzip).unwrap();
+    storage.flush(file).unwrap();
+    storage.close(file).unwrap();
+
+    let time = paths
+        .load_world_time(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        .unwrap();
+
+    assert_eq!(time.rain_time, 0);
+    assert!(!time.raining);
+    assert_eq!(time.thunder_time, 0);
+    assert!(!time.thundering);
 }
 
 #[test]

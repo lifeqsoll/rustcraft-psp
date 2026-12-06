@@ -78,8 +78,28 @@ impl LightmapInputs {
     /// here. The time and sunlight calculations follow `Dimension.getTimeOfDay`
     /// and the corresponding `World` bytecode.
     pub fn overworld_for_time(day_time: i64, partial_ticks: f32) -> Self {
+        Self::overworld_for_weather(day_time, partial_ticks, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    /// Builds Overworld inputs from saved `DayTime` and interpolated
+    /// previous/current rain and thunder strengths.
+    pub fn overworld_for_weather(
+        day_time: i64,
+        partial_ticks: f32,
+        previous_rain: f32,
+        rain: f32,
+        previous_thunder: f32,
+        thunder: f32,
+    ) -> Self {
         Self {
-            sky_brightness: legacy_overworld_sky_brightness(day_time, partial_ticks),
+            sky_brightness: legacy_overworld_sky_brightness_with_weather(
+                day_time,
+                partial_ticks,
+                previous_rain,
+                rain,
+                previous_thunder,
+                thunder,
+            ),
             ..Self::overworld_day()
         }
     }

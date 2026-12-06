@@ -96,3 +96,35 @@ fn weather_adjusted_sky_brightness_matches_original_world_bytecode() {
         );
     }
 }
+
+#[test]
+fn weather_lightmap_inputs_apply_the_same_interpolated_world_strengths() {
+    let day_time = 2_000;
+    let partial = 0.75;
+    let previous_rain = 0.2;
+    let rain = 0.6;
+    let previous_thunder = 0.1;
+    let thunder = 0.5;
+    let inputs = LightmapInputs::overworld_for_weather(
+        day_time,
+        partial,
+        previous_rain,
+        rain,
+        previous_thunder,
+        thunder,
+    );
+    let expected = rustcraft_core::lightmap::legacy_overworld_sky_brightness_with_weather(
+        day_time,
+        partial,
+        previous_rain,
+        rain,
+        previous_thunder,
+        thunder,
+    );
+
+    assert_eq!(inputs.sky_brightness, expected);
+    assert_eq!(
+        LightmapInputs::overworld_for_time(day_time, partial).sky_brightness,
+        rustcraft_core::lightmap::legacy_overworld_sky_brightness(day_time, partial)
+    );
+}
