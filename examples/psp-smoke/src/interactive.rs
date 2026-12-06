@@ -3821,7 +3821,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     } else {
         None
     };
-    let generated_session = if cfg!(feature = "generated-world") {
+    let mut generated_session = if cfg!(feature = "generated-world") {
         let (slot, requested_seed, _) =
             menu_selection.ok_or_else(|| invalid_error(Operation::Open))?;
         let now_millis = wall_clock_unix_millis()?;
