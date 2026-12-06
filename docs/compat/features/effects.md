@@ -8,6 +8,35 @@
 
 Observed 20 numeric effect IDs and translation keys on client and server. Duration, amplifier, stacking, particles and gameplay effects were not tested.
 
+### Captured numeric IDs and keys
+
+| ID | Observed key |
+|---:|---|
+| 1 | `potion.moveSpeed` |
+| 2 | `potion.moveSlowdown` |
+| 3 | `potion.digSpeed` |
+| 4 | `potion.digSlowDown` |
+| 5 | `potion.damageBoost` |
+| 6 | `potion.heal` |
+| 7 | `potion.harm` |
+| 8 | `potion.jump` |
+| 9 | `potion.confusion` |
+| 10 | `potion.regeneration` |
+| 11 | `potion.resistance` |
+| 12 | `potion.fireResistance` |
+| 13 | `potion.waterBreathing` |
+| 14 | `potion.invisibility` |
+| 15 | `potion.blindness` |
+| 16 | `potion.nightVision` |
+| 17 | `potion.hunger` |
+| 18 | `potion.weakness` |
+| 19 | `potion.poison` |
+| 20 | `potion.wither` |
+
+These are the observed registry identifiers and keys only. The list does not
+establish effect timing, duration, amplifier rules, gameplay effects, or
+client/server execution details.
+
 The local read-only census used the final verified client and server artifacts. Raw captures and internal Java symbols remain under `.agent-private/`. The public catalog contains only allowlisted identifiers and source-side presence.
 
 ## Inputs and preconditions
