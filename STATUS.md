@@ -1,5 +1,9 @@
 # RustCraft PSP status
 
+## Current world-generation checkpoint — 2026-12-07
+
+Source commit `a0dfe9c58a6330490343dc8af90ef40857d10b1c` adds an independent Rust cave-carving pass for Minecraft Java 1.5.2. Host differential tests match six fixed Java server-oracle cases, including negative chunk coordinates and a negative seed; the full `rustcraft-core` suite, strict crate Clippy, formatter check, and clean 24-row Java oracle rerun passed. The cave pass is not yet connected to runtime chunk creation. Ravines and runtime integration are next. This checkpoint has no EBOOT, PPSSPP, or physical PSP result and does not close world-generation or release gates.
+
 ## 2026-12-07 Anvil compression profile — scoped PPSSPP save/reload pass
 
 The level-1 miniz profile is used only for Anvil chunk zlib writes; general compression stays at level 6. Exact `MEMSIZE=1` EBOOT: `dist/RustCraft-PSP-Stream-FastDeflate-20261207-r1/EBOOT.PBP`, source `7192cf982a908cd51b83923940e5240288580a71`, SHA-256 `7252d55c0ba48ab18880df5f85edc9019c6e4e7eda016fe319c0df6af891b41b`, embedded PRX SHA-256 `e29de0af5eceb6dadafcac12cccbaf2834f455afe62ae38e12ecbf58bc669544`.
