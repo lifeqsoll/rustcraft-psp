@@ -1,6 +1,7 @@
 //! Journaled, streaming commits for legacy region chunk records.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use rustcraft_platform_api::{
     DirectoryEntry, OpenOptions, PlatformError, SeekFrom, Storage, read_exact, write_all,
 };
@@ -192,6 +193,55 @@ impl<F: Copy> RegionWriteJob<F> {
             .saturating_add(self.region_path.capacity())
             .saturating_add(self.journal_path.capacity())
             .saturating_add(self.journal_temp_path.capacity())
+    }
+
+    /// Number of payload bytes the committed record adds to its region file.
+    pub fn append_bytes_len(&self) -> usize {
+        self.plan.append_sectors().len()
+    }
+
+    /// Apply a completed transaction to the caller's resident region snapshot.
+    /// This lets a world cache serve another chunk in the same region without
+    /// rereading the just-committed file. Failed or in-progress jobs cannot
+    /// publish their plan into memory.
+    pub fn apply_completed_to_snapshot(
+        &self,
+        snapshot: &mut Vec<u8>,
+    ) -> Result<(), TransactionError> {
+        if self.stage != RegionWriteStage::Complete || snapshot.len() != self.snapshot_len {
+            return Err(TransactionError::InvalidPlan);
+        }
+        let location_end = self
+            .header_offset
+            .checked_add(4)
+            .ok_or(TransactionError::InvalidPlan)?;
+        let timestamp_end = self
+            .timestamp_offset
+            .checked_add(4)
+            .ok_or(TransactionError::InvalidPlan)?;
+        if snapshot.get(self.header_offset..location_end) != Some(self.old_location.as_slice())
+            || snapshot.get(self.timestamp_offset..timestamp_end)
+                != Some(self.old_timestamp.as_slice())
+        {
+            return Err(TransactionError::ConcurrentModification);
+        }
+        let new_len = self
+            .snapshot_len
+            .checked_add(self.plan.append_sectors().len())
+            .ok_or(TransactionError::RegionTooLarge)?;
+        snapshot
+            .try_reserve_exact(new_len.saturating_sub(snapshot.len()))
+            .map_err(|_| TransactionError::AllocationFailed)?;
+        snapshot.extend_from_slice(self.plan.append_sectors());
+        snapshot
+            .get_mut(self.header_offset..location_end)
+            .ok_or(TransactionError::InvalidPlan)?
+            .copy_from_slice(&self.plan.location_entry());
+        snapshot
+            .get_mut(self.timestamp_offset..timestamp_end)
+            .ok_or(TransactionError::InvalidPlan)?
+            .copy_from_slice(&self.plan.timestamp_entry());
+        Ok(())
     }
 
     fn step_inner<S: Storage<File = F>>(

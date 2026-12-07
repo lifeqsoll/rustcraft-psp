@@ -39,6 +39,10 @@ impl CachedRegion {
         &self.bytes
     }
 
+    pub fn bytes_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
+
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }

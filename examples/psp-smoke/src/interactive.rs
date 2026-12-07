@@ -479,6 +479,7 @@ struct CompletedStreamChunkSave {
     position: ChunkPos,
     timing: StreamChunkSaveTiming,
     elapsed_us: u64,
+    region_cache_updated: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -717,7 +718,10 @@ struct StreamPrecommitTiming {
 struct StreamChunkSaveTiming {
     lighting_us: u64,
     chunk_build_us: u64,
-    region_preparation_us: u64,
+    region_cache_setup_us: u64,
+    region_plan_us: u64,
+    transaction_setup_us: u64,
+    synchronous_preparation_us: u64,
     region_commit_us: u64,
 }
 
@@ -1321,8 +1325,8 @@ impl InteractiveWorld {
             if let (Some(timing), Some(started)) =
                 (timing.as_deref_mut(), region_preparation_started)
             {
-                timing.region_preparation_us = timing
-                    .region_preparation_us
+                timing.region_cache_setup_us = timing
+                    .region_cache_setup_us
                     .saturating_add(save_clock.now_micros()?.saturating_sub(started));
             }
             let snapshot = self
@@ -1331,6 +1335,11 @@ impl InteractiveWorld {
                 .ok_or_else(|| invalid_error(Operation::Write))?
                 .bytes();
             if defer_stream_commit {
+                let region_plan_started = if timing.is_some() {
+                    Some(save_clock.now_micros()?)
+                } else {
+                    None
+                };
                 let plan = prepare_chunk_write(
                     snapshot,
                     region_position,
@@ -1342,6 +1351,18 @@ impl InteractiveWorld {
                 .map_err(|error| {
                     world_directory_error(WorldDirectoryError::RegionWrite(error), Operation::Write)
                 })?;
+                if let (Some(timing), Some(started)) =
+                    (timing.as_deref_mut(), region_plan_started)
+                {
+                    timing.region_plan_us = timing
+                        .region_plan_us
+                        .saturating_add(save_clock.now_micros()?.saturating_sub(started));
+                }
+                let transaction_setup_started = if timing.is_some() {
+                    Some(save_clock.now_micros()?)
+                } else {
+                    None
+                };
                 let job = RegionWriteJob::<i32>::new(
                     region_paths.file(),
                     region_paths.journal(),
@@ -1369,6 +1390,13 @@ impl InteractiveWorld {
                 {
                     heap.release(accounted_bytes)?;
                     return Err(chunk_error(error));
+                }
+                if let (Some(timing), Some(started)) =
+                    (timing.as_deref_mut(), transaction_setup_started)
+                {
+                    timing.transaction_setup_us = timing
+                        .transaction_setup_us
+                        .saturating_add(save_clock.now_micros()?.saturating_sub(started));
                 }
                 self.pending_stream_save = Some(PendingStreamChunkSave {
                     handle,
@@ -1476,19 +1504,38 @@ impl InteractiveWorld {
             .pending_stream_save
             .take()
             .ok_or_else(|| invalid_error(Operation::Memory))?;
-        let lifecycle = self.chunks.mark_saved_after_commit(pending.handle);
-        heap.release(pending.accounted_bytes)?;
-        if let Some(previous) = self.region_cache.take() {
+        let region_position = pending.position.region_and_local().0;
+        let append_bytes = u64::try_from(pending.job.append_bytes_len())
+            .map_err(|_| invalid_error(Operation::Heap))?;
+        let mut region_cache_updated = false;
+        if let Some(cache) = self.region_cache.as_mut()
+            && cache.position() == region_position
+            && heap.reserve(append_bytes).is_ok()
+        {
+            match pending
+                .job
+                .apply_completed_to_snapshot(cache.bytes_mut())
+            {
+                Ok(()) => region_cache_updated = true,
+                Err(_) => heap.release(append_bytes)?,
+            }
+        }
+        if !region_cache_updated
+            && let Some(previous) = self.region_cache.take()
+        {
             let bytes = u64::try_from(previous.bytes().len())
                 .map_err(|_| invalid_error(Operation::Heap))?;
             drop(previous);
             heap.release(bytes)?;
         }
+        let lifecycle = self.chunks.mark_saved_after_commit(pending.handle);
+        heap.release(pending.accounted_bytes)?;
         lifecycle.map_err(chunk_error)?;
         Ok(Some(CompletedStreamChunkSave {
             position: pending.position,
             timing: pending.timing,
             elapsed_us: pending.elapsed_us,
+            region_cache_updated,
         }))
     }
 
@@ -2368,6 +2415,9 @@ impl InteractiveWorld {
                     pending.elapsed_us = pending
                         .elapsed_us
                         .saturating_add(preparation_elapsed_us);
+                    if !save_already_pending {
+                        pending.timing.synchronous_preparation_us = preparation_elapsed_us;
+                    }
                 }
                 if let Err(failure) = result {
                     let Err(failure) = self.finish_stream_precommit(
@@ -2436,14 +2486,18 @@ impl InteractiveWorld {
                     log.line(
                         storage,
                         format_args!(
-                            "stream,precommit_saved=true,x={},z={},save_us={},lighting_us={},chunk_build_us={},region_preparation_us={},region_commit_us={}",
+                            "stream,precommit_saved=true,x={},z={},save_us={},lighting_us={},chunk_build_us={},region_cache_setup_us={},region_plan_us={},transaction_setup_us={},synchronous_preparation_us={},region_commit_us={},region_cache_updated={}",
                             completed.position.x,
                             completed.position.z,
                             completed.elapsed_us,
                             completed.timing.lighting_us,
                             completed.timing.chunk_build_us,
-                            completed.timing.region_preparation_us,
-                            completed.timing.region_commit_us
+                            completed.timing.region_cache_setup_us,
+                            completed.timing.region_plan_us,
+                            completed.timing.transaction_setup_us,
+                            completed.timing.synchronous_preparation_us,
+                            completed.timing.region_commit_us,
+                            completed.region_cache_updated
                         ),
                     );
                     log.flush(storage);

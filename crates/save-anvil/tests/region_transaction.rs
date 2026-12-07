@@ -510,6 +510,12 @@ fn incremental_region_write_failure_recovers_partial_append_to_old_chunk() {
         &storage.get(REGION_PATH).unwrap()[..SECTOR_BYTES * 2],
         &snapshot[..SECTOR_BYTES * 2],
     );
+    let mut cached_snapshot = snapshot.clone();
+    assert_eq!(
+        job.apply_completed_to_snapshot(&mut cached_snapshot),
+        Err(TransactionError::InvalidPlan),
+    );
+    assert_eq!(cached_snapshot, snapshot);
 
     storage.failure = Failure::None;
     recover_region_write(
@@ -521,6 +527,56 @@ fn incremental_region_write_failure_recovers_partial_append_to_old_chunk() {
     .unwrap();
     assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
     assert!(storage.get(JOURNAL_PATH).is_none());
+}
+
+#[test]
+fn completed_incremental_write_updates_cached_snapshot_to_committed_region_bytes() {
+    let snapshot = initial_region();
+    let plan = prepare(&snapshot);
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    let mut cached_snapshot = snapshot.clone();
+    let mut job = RegionWriteJob::<usize>::new(
+        REGION_PATH,
+        JOURNAL_PATH,
+        JOURNAL_TEMP_PATH,
+        &snapshot,
+        plan,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+
+    assert_eq!(
+        job.apply_completed_to_snapshot(&mut cached_snapshot),
+        Err(TransactionError::InvalidPlan),
+    );
+    assert_eq!(cached_snapshot, snapshot);
+
+    while !job.step(&mut storage, 512).unwrap() {}
+    job.apply_completed_to_snapshot(&mut cached_snapshot)
+        .unwrap();
+    assert_eq!(
+        cached_snapshot.as_slice(),
+        storage.get(REGION_PATH).unwrap()
+    );
+
+    let next_plan = prepare(&cached_snapshot);
+    let mut next_job = RegionWriteJob::<usize>::new(
+        REGION_PATH,
+        JOURNAL_PATH,
+        JOURNAL_TEMP_PATH,
+        &cached_snapshot,
+        next_plan,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+    while !next_job.step(&mut storage, 512).unwrap() {}
+    next_job
+        .apply_completed_to_snapshot(&mut cached_snapshot)
+        .unwrap();
+    assert_eq!(
+        cached_snapshot.as_slice(),
+        storage.get(REGION_PATH).unwrap()
+    );
 }
 
 #[test]
