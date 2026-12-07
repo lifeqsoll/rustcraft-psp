@@ -51,6 +51,10 @@ use rustcraft_core::{
         terrain::{LegacyOverworldGenerator, TerrainGenerationError},
     },
 };
+#[cfg(feature = "mesh-profile")]
+use rustcraft_core::chunk_mesh::{
+    MeshBuildProfile, MeshBuildProfileScope, MeshBuildProfiler,
+};
 use rustcraft_platform_api::{
     Buttons, Camera, Clock, Diagnostics, ErrorKind, FrameMetrics, HeapAccounting, InputState,
     InputTracker, IntervalTimer, Lifecycle, LifecycleEvents, Matrix4, MeshData, MonotonicClock,
@@ -705,6 +709,8 @@ struct MeshUploadMeasurement {
     vertex_count: usize,
     rebuilt_chunk_count: usize,
     reused_mesh_count: usize,
+    #[cfg(feature = "mesh-profile")]
+    profile: MeshBuildProfile,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -749,6 +755,8 @@ impl Default for MeshUploadMeasurement {
             vertex_count: 0,
             rebuilt_chunk_count: 0,
             reused_mesh_count: 0,
+            #[cfg(feature = "mesh-profile")]
+            profile: MeshBuildProfile::default(),
         }
     }
 }
@@ -758,6 +766,8 @@ struct MeshBuildTiming {
     geometry_build_us: u64,
     vertex_convert_us: u64,
     renderer_upload_us: u64,
+    #[cfg(feature = "mesh-profile")]
+    profile: MeshBuildProfile,
 }
 
 #[derive(Clone, Copy)]
@@ -2922,6 +2932,10 @@ impl InteractiveWorld {
                 upload.geometry_build_us = pending.timing.geometry_build_us;
                 upload.vertex_convert_us = pending.timing.vertex_convert_us;
                 upload.renderer_upload_us = pending.timing.renderer_upload_us;
+                #[cfg(feature = "mesh-profile")]
+                {
+                    upload.profile = pending.timing.profile;
+                }
                 upload.eviction_us = eviction_us;
                 upload.mesh_count = self.meshes.len();
                 upload.vertex_count = self.meshes.iter().map(|mesh| mesh.vertices).sum();
@@ -3716,15 +3730,58 @@ fn build_next_stream_mesh_slice(
             .unwrap_or(0);
         let end_y = start_y.saturating_add(1).min(16);
         let geometry_started = clock.now_micros()?;
-        let part = match ChunkMesh::build_in_window_y_range_with_lightmap(
-            chunks,
-            handle,
-            pending.section_y,
-            CHUNK_MESH_VERTEX_BUDGET,
-            ChunkMeshYRange::new(start_y, end_y),
-            (window, pending.center),
-            pending.lightmap.pixels(),
-        ) {
+        #[cfg(feature = "mesh-profile")]
+        let mut slice_profile = MeshBuildProfile::default();
+        #[cfg(feature = "mesh-profile")]
+        let mut profile_clock_failed = false;
+        #[cfg(feature = "mesh-profile")]
+        let mut profile_clock = || match clock.now_micros() {
+            Ok(value) => value,
+            Err(_) => {
+                profile_clock_failed = true;
+                0
+            }
+        };
+        #[cfg(feature = "mesh-profile")]
+        let mut profiler = MeshBuildProfiler::new(&mut profile_clock, &mut slice_profile);
+        let build_result = {
+            #[cfg(feature = "mesh-profile")]
+            {
+                ChunkMesh::build_in_window_y_range_with_lightmap_profiled(
+                    chunks,
+                    handle,
+                    pending.section_y,
+                    CHUNK_MESH_VERTEX_BUDGET,
+                    MeshBuildProfileScope {
+                        local_y_range: ChunkMeshYRange::new(start_y, end_y),
+                        visible_window: (window, pending.center),
+                    },
+                    pending.lightmap.pixels(),
+                    &mut profiler,
+                )
+            }
+            #[cfg(not(feature = "mesh-profile"))]
+            {
+                ChunkMesh::build_in_window_y_range_with_lightmap(
+                    chunks,
+                    handle,
+                    pending.section_y,
+                    CHUNK_MESH_VERTEX_BUDGET,
+                    ChunkMeshYRange::new(start_y, end_y),
+                    (window, pending.center),
+                    pending.lightmap.pixels(),
+                )
+            }
+        };
+        #[cfg(feature = "mesh-profile")]
+        {
+            drop(profiler);
+            drop(profile_clock);
+            if profile_clock_failed {
+                return Err(invalid_error(Operation::Clock));
+            }
+        }
+        let part = match build_result {
             Ok(mesh) => mesh,
             Err(error) => {
                 MESH_FAILURE.record(
@@ -3738,6 +3795,8 @@ fn build_next_stream_mesh_slice(
                 return Err(mesh_error(error));
             }
         };
+        #[cfg(feature = "mesh-profile")]
+        pending.timing.profile.merge(slice_profile);
         pending.timing.geometry_build_us = pending
             .timing
             .geometry_build_us
@@ -4063,6 +4122,8 @@ fn upload_window_meshes_timed(
         vertex_count: meshes.iter().map(|mesh| mesh.vertices).sum(),
         rebuilt_chunk_count: rebuild_chunks.len(),
         reused_mesh_count,
+        #[cfg(feature = "mesh-profile")]
+        profile: stage_timing.profile,
     };
     result
 }
@@ -6270,6 +6331,26 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                             upload.reused_mesh_count,
                             upload.mesh_count,
                             upload.vertex_count
+                        ),
+                    );
+                    #[cfg(feature = "mesh-profile")]
+                    log.line(
+                        storage,
+                        format_args!(
+                            "mesh_profile,interval=32,block_calls={},block_samples={},block_sampled_us={},shape_calls={},shape_samples={},shape_sampled_us={},ao_calls={},ao_samples={},ao_sampled_us={},emission_calls={},emission_samples={},emission_sampled_us={},emitted_vertices={}",
+                            upload.profile.block_lookup_calls,
+                            upload.profile.block_lookup_samples,
+                            upload.profile.block_lookup_sampled_us,
+                            upload.profile.shape_classification_calls,
+                            upload.profile.shape_classification_samples,
+                            upload.profile.shape_classification_sampled_us,
+                            upload.profile.ao_sample_calls,
+                            upload.profile.ao_sample_samples,
+                            upload.profile.ao_sampled_us,
+                            upload.profile.vertex_emission_calls,
+                            upload.profile.vertex_emission_samples,
+                            upload.profile.vertex_emission_sampled_us,
+                            upload.profile.emitted_vertices,
                         ),
                     );
                 }

@@ -86,6 +86,174 @@ impl ChunkMeshYRange {
     }
 }
 
+/// Sampled work and elapsed time for the expensive stages of a section build.
+/// Enabled only by the `mesh-profile` feature used by diagnostic builds.
+#[cfg(feature = "mesh-profile")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MeshBuildProfile {
+    pub block_lookup_calls: u64,
+    pub block_lookup_samples: u64,
+    pub block_lookup_sampled_us: u64,
+    pub shape_classification_calls: u64,
+    pub shape_classification_samples: u64,
+    pub shape_classification_sampled_us: u64,
+    pub ao_sample_calls: u64,
+    pub ao_sample_samples: u64,
+    pub ao_sampled_us: u64,
+    pub vertex_emission_calls: u64,
+    pub vertex_emission_samples: u64,
+    pub vertex_emission_sampled_us: u64,
+    pub emitted_vertices: u64,
+}
+
+#[cfg(feature = "mesh-profile")]
+impl MeshBuildProfile {
+    /// Merges the sampled totals from another bounded mesh slice.
+    pub fn merge(&mut self, other: Self) {
+        self.block_lookup_calls = self
+            .block_lookup_calls
+            .saturating_add(other.block_lookup_calls);
+        self.block_lookup_samples = self
+            .block_lookup_samples
+            .saturating_add(other.block_lookup_samples);
+        self.block_lookup_sampled_us = self
+            .block_lookup_sampled_us
+            .saturating_add(other.block_lookup_sampled_us);
+        self.shape_classification_calls = self
+            .shape_classification_calls
+            .saturating_add(other.shape_classification_calls);
+        self.shape_classification_samples = self
+            .shape_classification_samples
+            .saturating_add(other.shape_classification_samples);
+        self.shape_classification_sampled_us = self
+            .shape_classification_sampled_us
+            .saturating_add(other.shape_classification_sampled_us);
+        self.ao_sample_calls = self.ao_sample_calls.saturating_add(other.ao_sample_calls);
+        self.ao_sample_samples = self
+            .ao_sample_samples
+            .saturating_add(other.ao_sample_samples);
+        self.ao_sampled_us = self.ao_sampled_us.saturating_add(other.ao_sampled_us);
+        self.vertex_emission_calls = self
+            .vertex_emission_calls
+            .saturating_add(other.vertex_emission_calls);
+        self.vertex_emission_samples = self
+            .vertex_emission_samples
+            .saturating_add(other.vertex_emission_samples);
+        self.vertex_emission_sampled_us = self
+            .vertex_emission_sampled_us
+            .saturating_add(other.vertex_emission_sampled_us);
+        self.emitted_vertices = self.emitted_vertices.saturating_add(other.emitted_vertices);
+    }
+
+    pub fn sampled_stage_totals(&self) -> [(u64, u64, u64); 4] {
+        [
+            (
+                self.block_lookup_calls,
+                self.block_lookup_samples,
+                self.block_lookup_sampled_us,
+            ),
+            (
+                self.shape_classification_calls,
+                self.shape_classification_samples,
+                self.shape_classification_sampled_us,
+            ),
+            (
+                self.ao_sample_calls,
+                self.ao_sample_samples,
+                self.ao_sampled_us,
+            ),
+            (
+                self.vertex_emission_calls,
+                self.vertex_emission_samples,
+                self.vertex_emission_sampled_us,
+            ),
+        ]
+    }
+}
+
+#[cfg(feature = "mesh-profile")]
+const MESH_PROFILE_SAMPLE_INTERVAL: u64 = 32;
+
+#[cfg(feature = "mesh-profile")]
+#[derive(Clone, Copy)]
+enum MeshProfileStage {
+    BlockLookup,
+    ShapeClassification,
+    AmbientOcclusion,
+    VertexEmission,
+}
+
+#[cfg(feature = "mesh-profile")]
+struct MeshBuildProfileContext<'a> {
+    clock: &'a mut dyn FnMut() -> u64,
+    profile: &'a mut MeshBuildProfile,
+}
+
+/// Bundles the bounded slice coordinates for diagnostic mesh profiling.
+#[cfg(feature = "mesh-profile")]
+#[derive(Clone, Copy)]
+pub struct MeshBuildProfileScope {
+    pub local_y_range: ChunkMeshYRange,
+    pub visible_window: (ChunkWindow, ChunkPos),
+}
+
+/// Timer and destination counters for a diagnostic mesh build.
+#[cfg(feature = "mesh-profile")]
+pub struct MeshBuildProfiler<'a> {
+    context: MeshBuildProfileContext<'a>,
+}
+
+#[cfg(feature = "mesh-profile")]
+impl MeshBuildProfileContext<'_> {
+    fn begin(&mut self, stage: MeshProfileStage) -> Option<(MeshProfileStage, u64)> {
+        let calls = match stage {
+            MeshProfileStage::BlockLookup => &mut self.profile.block_lookup_calls,
+            MeshProfileStage::ShapeClassification => &mut self.profile.shape_classification_calls,
+            MeshProfileStage::AmbientOcclusion => &mut self.profile.ao_sample_calls,
+            MeshProfileStage::VertexEmission => &mut self.profile.vertex_emission_calls,
+        };
+        *calls = calls.saturating_add(1);
+        let should_sample = *calls % MESH_PROFILE_SAMPLE_INTERVAL == 0;
+        should_sample.then(|| (stage, (self.clock)()))
+    }
+
+    fn finish(&mut self, sample: Option<(MeshProfileStage, u64)>) {
+        let Some((stage, started)) = sample else {
+            return;
+        };
+        let elapsed = (self.clock)().saturating_sub(started);
+        let (samples, total) = match stage {
+            MeshProfileStage::BlockLookup => (
+                &mut self.profile.block_lookup_samples,
+                &mut self.profile.block_lookup_sampled_us,
+            ),
+            MeshProfileStage::ShapeClassification => (
+                &mut self.profile.shape_classification_samples,
+                &mut self.profile.shape_classification_sampled_us,
+            ),
+            MeshProfileStage::AmbientOcclusion => (
+                &mut self.profile.ao_sample_samples,
+                &mut self.profile.ao_sampled_us,
+            ),
+            MeshProfileStage::VertexEmission => (
+                &mut self.profile.vertex_emission_samples,
+                &mut self.profile.vertex_emission_sampled_us,
+            ),
+        };
+        *samples = samples.saturating_add(1);
+        *total = total.saturating_add(elapsed);
+    }
+}
+
+#[cfg(feature = "mesh-profile")]
+impl<'a> MeshBuildProfiler<'a> {
+    pub fn new(clock: &'a mut dyn FnMut() -> u64, profile: &'a mut MeshBuildProfile) -> Self {
+        Self {
+            context: MeshBuildProfileContext { clock, profile },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ChunkMeshBuildScope<'a> {
     visible_window: Option<(ChunkWindow, ChunkPos)>,
@@ -285,6 +453,35 @@ impl ChunkMesh {
         )
     }
 
+    /// Profiled variant of the bounded builder for diagnostic EBOOTs.
+    #[cfg(feature = "mesh-profile")]
+    pub fn build_in_window_y_range_with_lightmap_profiled(
+        chunks: &ChunkStore,
+        handle: ChunkHandle,
+        section_y: u8,
+        vertex_budget: usize,
+        scope: MeshBuildProfileScope,
+        lightmap: &[u32; 256],
+        profiler: &mut MeshBuildProfiler<'_>,
+    ) -> Result<Self, ChunkMeshError> {
+        Self::build_inner_with_profile(
+            chunks,
+            handle,
+            section_y,
+            vertex_budget,
+            ChunkMeshBuildScope {
+                visible_window: Some(scope.visible_window),
+                local_y_range: scope.local_y_range,
+                lightmap: Some(lightmap),
+                #[cfg(test)]
+                eager_block_light_sampling: false,
+                #[cfg(test)]
+                disable_center_section_reader: false,
+            },
+            Some(&mut profiler.context),
+        )
+    }
+
     /// Appends the next consecutive Y slice to this partial mesh.
     pub fn append_slice(&mut self, part: Self, vertex_budget: usize) -> Result<(), ChunkMeshError> {
         if vertex_budget > MAX_SECTION_MESH_VERTICES {
@@ -375,6 +572,25 @@ impl ChunkMesh {
         section_y: u8,
         vertex_budget: usize,
         scope: ChunkMeshBuildScope<'_>,
+    ) -> Result<Self, ChunkMeshError> {
+        Self::build_inner_with_profile(
+            chunks,
+            handle,
+            section_y,
+            vertex_budget,
+            scope,
+            #[cfg(feature = "mesh-profile")]
+            None,
+        )
+    }
+
+    fn build_inner_with_profile(
+        chunks: &ChunkStore,
+        handle: ChunkHandle,
+        section_y: u8,
+        vertex_budget: usize,
+        scope: ChunkMeshBuildScope<'_>,
+        #[cfg(feature = "mesh-profile")] mut profile: Option<&mut MeshBuildProfileContext<'_>>,
     ) -> Result<Self, ChunkMeshError> {
         let ChunkMeshBuildScope {
             visible_window,
@@ -498,6 +714,73 @@ impl ChunkMesh {
                 )?
             }};
         }
+        macro_rules! profile_block_query {
+            ($position:expr) => {{
+                #[cfg(feature = "mesh-profile")]
+                {
+                    profile_block_query(&mut profile, &mesh_world, $position)
+                }
+                #[cfg(not(feature = "mesh-profile"))]
+                {
+                    mesh_world.block($position)
+                }
+            }};
+        }
+        macro_rules! profile_shape_query {
+            ($position:expr, $state:expr) => {{
+                #[cfg(feature = "mesh-profile")]
+                {
+                    profile_shape_query(&mut profile, &mesh_world, $position, $state)
+                }
+                #[cfg(not(feature = "mesh-profile"))]
+                {
+                    shape_for_mesh_world(&mesh_world, $position, $state)
+                }
+            }};
+        }
+        macro_rules! profile_ao_sample {
+            ($block:expr, $face:expr, $plane:expr, $cache:expr) => {{
+                #[cfg(feature = "mesh-profile")]
+                let sample = profile
+                    .as_deref_mut()
+                    .and_then(|profile| profile.begin(MeshProfileStage::AmbientOcclusion));
+                let result = sample_ambient_occlusion_face(
+                    &mesh_world,
+                    $block,
+                    $face,
+                    $plane,
+                    lightmap.is_some(),
+                    $cache,
+                );
+                #[cfg(feature = "mesh-profile")]
+                if let Some(profile) = profile.as_deref_mut() {
+                    profile.finish(sample);
+                }
+                result?
+            }};
+        }
+        macro_rules! profile_vertex_emission {
+            ($vertices:expr, $budget:expr, $context:expr, $face:expr, $plane:expr, $visible:expr, $lighting:expr $(,)?) => {{
+                #[cfg(feature = "mesh-profile")]
+                let sample = profile
+                    .as_deref_mut()
+                    .and_then(|profile| profile.begin(MeshProfileStage::VertexEmission));
+                #[cfg(feature = "mesh-profile")]
+                let previous_len = $vertices.len();
+                let result = append_visible_rectangles(
+                    $vertices, $budget, $context, $face, $plane, $visible, $lighting,
+                );
+                #[cfg(feature = "mesh-profile")]
+                if let Some(profile) = profile.as_deref_mut() {
+                    profile.profile.emitted_vertices = profile
+                        .profile
+                        .emitted_vertices
+                        .saturating_add(($vertices.len() - previous_len) as u64);
+                    profile.finish(sample);
+                }
+                result?
+            }};
+        }
 
         for local_y in local_y_start..local_y_end {
             let mut ao_read_cache = None;
@@ -508,7 +791,7 @@ impl ChunkMesh {
                         origin.y + i32::from(local_y),
                         origin.z + local_z,
                     );
-                    let state = match mesh_world.block(block) {
+                    let state = match profile_block_query!(block) {
                         BlockQuery::Loaded(state) => state,
                         BlockQuery::Unloaded => return Err(ChunkMeshError::ChunkNotReady),
                         BlockQuery::OutOfBounds => continue,
@@ -623,7 +906,7 @@ impl ChunkMesh {
                         )?;
                         continue;
                     }
-                    let shape = shape_for_mesh_world(&mesh_world, block, state)?;
+                    let shape = profile_shape_query!(block, state)?;
                     if shape.is_empty() {
                         continue;
                     }
@@ -639,7 +922,7 @@ impl ChunkMesh {
                                 let neighbor = block
                                     .offset_checked(dx, dy, dz)
                                     .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
-                                match mesh_world.block(neighbor) {
+                                match profile_block_query!(neighbor) {
                                     BlockQuery::Loaded(neighbor_state)
                                         if matches!(neighbor_state.legacy_id().raw(), 20 | 79) =>
                                     {
@@ -650,11 +933,7 @@ impl ChunkMesh {
                                         }
                                     }
                                     BlockQuery::Loaded(neighbor_state) if is_translucent_ice => {
-                                        let shape = shape_for_mesh_world(
-                                            &mesh_world,
-                                            neighbor,
-                                            neighbor_state,
-                                        )?;
+                                        let shape = profile_shape_query!(neighbor, neighbor_state)?;
                                         if shape.0 == u8::MAX {
                                             BlockShape::FULL
                                         } else {
@@ -665,7 +944,7 @@ impl ChunkMesh {
                                         BlockShape::EMPTY
                                     }
                                     BlockQuery::Loaded(neighbor_state) => {
-                                        shape_for_mesh_world(&mesh_world, neighbor, neighbor_state)?
+                                        profile_shape_query!(neighbor, neighbor_state)?
                                     }
                                     // Preserve the established section-boundary behavior:
                                     // an unloaded edge is exposed, world height is occluded.
@@ -729,14 +1008,12 @@ impl ChunkMesh {
                                     ao_read_cache =
                                         Some(MeshReadCache::new_y_layer(origin, local_y)?);
                                 }
-                                let sample = sample_ambient_occlusion_face(
-                                    &mesh_world,
+                                let sample = profile_ao_sample!(
                                     block,
                                     face,
                                     plane,
-                                    lightmap.is_some(),
-                                    ao_read_cache.as_mut().expect("AO read cache initialized"),
-                                )?;
+                                    ao_read_cache.as_mut().expect("AO read cache initialized")
+                                );
                                 (Some(sample.shades), sample.corner_brightness)
                             } else {
                                 (None, None)
@@ -756,7 +1033,7 @@ impl ChunkMesh {
                             if is_translucent_glass || is_translucent_ice {
                                 let pass_budget = vertex_budget
                                     .saturating_sub(vertices.len() + cutout_vertices.len());
-                                append_visible_rectangles(
+                                profile_vertex_emission!(
                                     &mut translucent_vertices,
                                     pass_budget,
                                     context,
@@ -764,12 +1041,12 @@ impl ChunkMesh {
                                     plane,
                                     visible,
                                     lighting,
-                                )?;
+                                );
                             } else {
                                 let pass_budget = vertex_budget.saturating_sub(
                                     cutout_vertices.len() + translucent_vertices.len(),
                                 );
-                                append_visible_rectangles(
+                                profile_vertex_emission!(
                                     &mut vertices,
                                     pass_budget,
                                     context,
@@ -777,7 +1054,7 @@ impl ChunkMesh {
                                     plane,
                                     visible,
                                     lighting,
-                                )?;
+                                );
                             }
                         }
                     }
@@ -1979,6 +2256,39 @@ impl<'a> MeshWorld<'a> {
         let handle = self.neighbor_handles[index].ok_or(ChunkError::ChunkNotResident)?;
         self.chunks.packed_light_from_handle(handle, position)
     }
+}
+
+#[cfg(feature = "mesh-profile")]
+fn profile_block_query(
+    profile: &mut Option<&mut MeshBuildProfileContext<'_>>,
+    world: &MeshWorld<'_>,
+    position: BlockPos,
+) -> BlockQuery {
+    let sample = profile
+        .as_deref_mut()
+        .and_then(|profile| profile.begin(MeshProfileStage::BlockLookup));
+    let result = world.block(position);
+    if let Some(profile) = profile.as_deref_mut() {
+        profile.finish(sample);
+    }
+    result
+}
+
+#[cfg(feature = "mesh-profile")]
+fn profile_shape_query(
+    profile: &mut Option<&mut MeshBuildProfileContext<'_>>,
+    world: &MeshWorld<'_>,
+    position: BlockPos,
+    state: BlockState,
+) -> Result<BlockShape, ChunkMeshError> {
+    let sample = profile
+        .as_deref_mut()
+        .and_then(|profile| profile.begin(MeshProfileStage::ShapeClassification));
+    let result = shape_for_mesh_world(world, position, state);
+    if let Some(profile) = profile.as_deref_mut() {
+        profile.finish(sample);
+    }
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -4241,7 +4551,87 @@ mod mesh_read_cache_tests {
         BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
         LIGHT_NIBBLE_BYTES,
     };
+    #[cfg(feature = "mesh-profile")]
+    use crate::streaming::ChunkWindow;
     use crate::world::{BlockPos, ChunkPos};
+
+    #[cfg(feature = "mesh-profile")]
+    #[test]
+    fn sampled_mesh_profile_counts_work_and_preserves_geometry() {
+        use super::{MeshBuildProfile, MeshBuildProfileScope, MeshBuildProfiler};
+
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(1, 1, 16 * 1024, 1).with_light_budget(1, 2 * LIGHT_NIBBLE_BYTES),
+        )
+        .unwrap();
+        let center = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        for z in 0..16 {
+            for x in 0..16 {
+                chunks
+                    .set_block(BlockPos::new(x, 10, z), BlockState::from_raw(1))
+                    .unwrap();
+            }
+        }
+        make_ready(&mut chunks, center);
+        let lightmap = [0xffff_ffff; 256];
+        let expected = ChunkMesh::build_in_window_y_range_with_lightmap(
+            &chunks,
+            center,
+            0,
+            24_576,
+            ChunkMeshYRange::new(10, 11),
+            (ChunkWindow::new(1).unwrap(), ChunkPos::new(0, 0)),
+            &lightmap,
+        )
+        .unwrap();
+
+        let mut ticks = 0_u64;
+        let mut clock = || {
+            ticks += 1;
+            ticks
+        };
+        let mut profile = MeshBuildProfile::default();
+        let mut profiler = MeshBuildProfiler::new(&mut clock, &mut profile);
+        let profiled = ChunkMesh::build_in_window_y_range_with_lightmap_profiled(
+            &chunks,
+            center,
+            0,
+            24_576,
+            MeshBuildProfileScope {
+                local_y_range: ChunkMeshYRange::new(10, 11),
+                visible_window: (ChunkWindow::new(1).unwrap(), ChunkPos::new(0, 0)),
+            },
+            &lightmap,
+            &mut profiler,
+        )
+        .unwrap();
+
+        assert_eq!(profiled, expected);
+        assert!(profile.block_lookup_calls > 0);
+        assert!(profile.shape_classification_calls > 0);
+        assert!(profile.ao_sample_calls > 0);
+        assert!(profile.vertex_emission_calls > 0);
+        assert_eq!(
+            profile.emitted_vertices,
+            (profiled.vertices().len()
+                + profiled.cutout_vertices().len()
+                + profiled.translucent_vertices().len()) as u64
+        );
+        for (calls, samples, elapsed) in profile.sampled_stage_totals() {
+            assert!(calls >= samples);
+            assert!(
+                samples > 0,
+                "stage totals: {:?}",
+                profile.sampled_stage_totals()
+            );
+            assert_eq!(elapsed, samples);
+        }
+        let mut merged = MeshBuildProfile::default();
+        merged.merge(profile);
+        merged.merge(profile);
+        assert_eq!(merged.block_lookup_calls, profile.block_lookup_calls * 2);
+        assert_eq!(merged.emitted_vertices, profile.emitted_vertices * 2);
+    }
 
     fn make_ready(chunks: &mut ChunkStore, handle: ChunkHandle) {
         chunks.enqueue_generation(handle).unwrap();

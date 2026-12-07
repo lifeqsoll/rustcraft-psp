@@ -8,6 +8,9 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[features]
+mesh-profile = []
+
 [dependencies]
 libm = { version = "=0.2.16", default-features = false }
 

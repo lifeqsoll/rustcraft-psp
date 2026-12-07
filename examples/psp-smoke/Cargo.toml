@@ -25,5 +25,6 @@ glass-preview = ["generated-world", "rustcraft-platform-psp/render-stats"]
 glass-preview-empty = ["generated-world", "rustcraft-platform-psp/render-stats"]
 glass-preview-opaque = ["generated-world", "rustcraft-platform-psp/render-stats"]
 framebuffer-snapshot = ["generated-world", "rustcraft-platform-psp/framebuffer-snapshot"]
+mesh-profile = ["generated-world", "rustcraft-core/mesh-profile"]
 
 [workspace]
