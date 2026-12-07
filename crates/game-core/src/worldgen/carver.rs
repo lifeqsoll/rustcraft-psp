@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use super::terrain::biome_surface_properties;
 use crate::java_compat::{JavaRandom, JavaRandomError};
+use crate::worldgen::population::MapGeneratorSourceSeed;
 
 const CHUNK_SIZE: usize = 16;
 const CHUNK_HEIGHT: usize = 128;
@@ -94,18 +95,13 @@ impl LegacyOverworldCarver {
             return Err(CarverError::InvalidBiomeBuffer);
         }
 
-        let mut world_random = JavaRandom::new(world_seed);
-        let seed_x = world_random.next_long();
-        let seed_z = world_random.next_long();
+        let source_seed = MapGeneratorSourceSeed::new(world_seed);
         let mut stats = CarverStats::default();
         for source_x_offset in -CARVER_RANGE..=CARVER_RANGE {
             let source_x = chunk_x.wrapping_add(source_x_offset);
             for source_z_offset in -CARVER_RANGE..=CARVER_RANGE {
                 let source_z = chunk_z.wrapping_add(source_z_offset);
-                let source_seed = i64::from(source_x).wrapping_mul(seed_x)
-                    ^ i64::from(source_z).wrapping_mul(seed_z)
-                    ^ world_seed;
-                let mut source_random = JavaRandom::new(source_seed);
+                let mut source_random = source_seed.random_for_source_chunk(source_x, source_z);
                 self.generate_source_chunk(
                     &mut source_random,
                     source_x,
@@ -142,13 +138,8 @@ impl LegacyOverworldCarver {
         if biome_ids.len() != BIOMES_PER_CHUNK {
             return Err(CarverError::InvalidBiomeBuffer);
         }
-        let mut world_random = JavaRandom::new(world_seed);
-        let seed_x = world_random.next_long();
-        let seed_z = world_random.next_long();
-        let source_seed = i64::from(source_x).wrapping_mul(seed_x)
-            ^ i64::from(source_z).wrapping_mul(seed_z)
-            ^ world_seed;
-        let mut source_random = JavaRandom::new(source_seed);
+        let mut source_random =
+            MapGeneratorSourceSeed::new(world_seed).random_for_source_chunk(source_x, source_z);
         let mut stats = CarverStats::default();
         self.generate_source_chunk(
             &mut source_random,
@@ -182,18 +173,13 @@ impl LegacyOverworldCarver {
             return Err(CarverError::InvalidBiomeBuffer);
         }
 
-        let mut world_random = JavaRandom::new(world_seed);
-        let seed_x = world_random.next_long();
-        let seed_z = world_random.next_long();
+        let source_seed = MapGeneratorSourceSeed::new(world_seed);
         let mut stats = CarverStats::default();
         for source_x_offset in -CARVER_RANGE..=CARVER_RANGE {
             let source_x = chunk_x.wrapping_add(source_x_offset);
             for source_z_offset in -CARVER_RANGE..=CARVER_RANGE {
                 let source_z = chunk_z.wrapping_add(source_z_offset);
-                let source_seed = i64::from(source_x).wrapping_mul(seed_x)
-                    ^ i64::from(source_z).wrapping_mul(seed_z)
-                    ^ world_seed;
-                let mut source_random = JavaRandom::new(source_seed);
+                let mut source_random = source_seed.random_for_source_chunk(source_x, source_z);
                 self.generate_ravine_source_chunk(
                     &mut source_random,
                     source_x,
@@ -230,13 +216,8 @@ impl LegacyOverworldCarver {
         if biome_ids.len() != BIOMES_PER_CHUNK {
             return Err(CarverError::InvalidBiomeBuffer);
         }
-        let mut world_random = JavaRandom::new(world_seed);
-        let seed_x = world_random.next_long();
-        let seed_z = world_random.next_long();
-        let source_seed = i64::from(source_x).wrapping_mul(seed_x)
-            ^ i64::from(source_z).wrapping_mul(seed_z)
-            ^ world_seed;
-        let mut source_random = JavaRandom::new(source_seed);
+        let mut source_random =
+            MapGeneratorSourceSeed::new(world_seed).random_for_source_chunk(source_x, source_z);
         let mut stats = CarverStats::default();
         self.generate_ravine_source_chunk(
             &mut source_random,
