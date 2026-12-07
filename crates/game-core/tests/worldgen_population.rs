@@ -1,11 +1,13 @@
 use rustcraft_core::worldgen::{
     population::{MapGeneratorSourceSeed, overworld_population_seed},
-    structure::MineshaftStartPredicate,
+    structure::{MapGeneratorSourceWindow, MineshaftStartPredicate, MineshaftStartWindow},
 };
 
 const POPULATION_SEEDS: &str = include_str!("fixtures/mc152-population-seeds-v1.tsv");
 const MAPGEN_SOURCE_SEEDS: &str = include_str!("fixtures/mc152-mapgen-source-seeds-v1.tsv");
 const MINESHAFT_CANDIDATES: &str = include_str!("fixtures/mc152-mineshaft-candidates-v1.tsv");
+const MINESHAFT_SOURCE_WINDOWS: &str =
+    include_str!("fixtures/mc152-mineshaft-source-windows-v1.tsv");
 
 #[test]
 fn overworld_population_seed_matches_java_152_server_vectors() {
@@ -101,4 +103,62 @@ fn mineshaft_source_candidate_matches_java_152_server_vectors() {
     }
     assert_eq!(cases, 660);
     assert!(candidates > 0, "fixture must cover successful candidates");
+}
+
+#[test]
+fn map_generator_source_window_matches_the_original_x_major_scan() {
+    for (target_x, target_z) in [(0, 0), (-12, 7), (90, -80)] {
+        let positions: Vec<_> = MapGeneratorSourceWindow::new(target_x, target_z).collect();
+        assert_eq!(positions.len(), 289);
+        assert_eq!(positions[0], (target_x - 8, target_z - 8));
+        assert_eq!(positions[16], (target_x - 8, target_z + 8));
+        assert_eq!(positions[17], (target_x - 7, target_z - 8));
+        assert_eq!(positions[288], (target_x + 8, target_z + 8));
+    }
+
+    assert_eq!(MineshaftStartWindow::new(0, 0, 0).count(), 0);
+    assert_eq!(MineshaftStartWindow::new(0, -12, 7).count(), 0);
+}
+
+#[test]
+fn mineshaft_start_window_candidates_match_java_152_server_vectors() {
+    use std::collections::BTreeMap;
+
+    let mut expected = BTreeMap::<(i64, i32, i32), Vec<(i32, i32, i64, i64)>>::new();
+    for line in MINESHAFT_SOURCE_WINDOWS
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        assert_eq!(fields.len(), 7, "fixture row: {line}");
+        let key = (
+            fields[0].parse().unwrap(),
+            fields[1].parse().unwrap(),
+            fields[2].parse().unwrap(),
+        );
+        expected.entry(key).or_default().push((
+            fields[3].parse().unwrap(),
+            fields[4].parse().unwrap(),
+            fields[5].parse().unwrap(),
+            fields[6].parse().unwrap(),
+        ));
+    }
+
+    let candidate_count: usize = expected.values().map(Vec::len).sum();
+    assert_eq!(expected.len(), 7);
+    assert_eq!(candidate_count, 21);
+    for ((world_seed, target_x, target_z), expected_candidates) in expected {
+        let actual_candidates: Vec<_> = MineshaftStartWindow::new(world_seed, target_x, target_z)
+            .map(|candidate| {
+                let next_long = candidate.into_random().next_long();
+                (
+                    candidate.source_x,
+                    candidate.source_z,
+                    candidate.source_seed,
+                    next_long,
+                )
+            })
+            .collect();
+        assert_eq!(actual_candidates, expected_candidates);
+    }
 }

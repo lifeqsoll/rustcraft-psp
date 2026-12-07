@@ -42,7 +42,10 @@ The mineshaft source-chunk candidate predicate is now implemented as a
 detached kernel. It consumes the `StructureFeature` skip draw, then matches
 the original 1% chance and distance-based check. 660 controlled vectors,
 including signed extremes and successful candidates, match the verified server.
-This does not construct a mineshaft start or place any of its pieces.
+The shared source-window iterator also matches the 17×17, x-major/z-minor
+`MapGenBase` order. Its mineshaft scan matches 21 candidate outputs across 15
+controlled windows and returns each source RNG at the state needed to begin a
+start. This does not construct a mineshaft start or place any of its pieces.
 
 The original 1.5.2 Anvil writer saves generated structure pieces as ordinary
 section blocks and stores the `TerrainPopulated` flag; it does not write a
@@ -69,7 +72,8 @@ and population-aware streaming remain incomplete.
   `mc152-lake-stage-v1.tsv`, `mc152-dungeon-feature-v1.tsv`, and
   `mc152-enchanted-book-enchantments-v1.tsv`,
   `mc152-mapgen-source-seeds-v1.tsv`, and
-  `mc152-mineshaft-candidates-v1.tsv`.
+  `mc152-mineshaft-candidates-v1.tsv`,
+  `mc152-mineshaft-source-windows-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
   release, plus strict Clippy and formatting checks.
 - The last EBOOT and PPSSPP results describe base terrain only; see the current
