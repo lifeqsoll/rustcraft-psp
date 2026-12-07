@@ -4,9 +4,10 @@ use alloc::vec::Vec;
 use core::convert::TryFrom;
 use rustcraft_core::world::{ChunkPos, RegionChunkPos, RegionPos};
 
+use crate::compression::compress_fast;
 use crate::{
     CompressionError, CompressionKind, CompressionLimits, NamedTag, NbtError, NbtLimits, Tag,
-    compress, encode,
+    encode,
 };
 
 pub const REGION_SECTOR_BYTES: usize = 4096;
@@ -311,7 +312,7 @@ where
     stage_timings.nbt_encode_us = stage_elapsed::<MEASURE, _>(&mut now_micros, stage_started);
 
     stage_started = stage_start::<MEASURE, _>(&mut now_micros);
-    let compressed = compress(&nbt_bytes, CompressionKind::Zlib, limits.compression)?;
+    let compressed = compress_fast(&nbt_bytes, CompressionKind::Zlib, limits.compression)?;
     drop(nbt_bytes);
     stage_timings.compression_us = stage_elapsed::<MEASURE, _>(&mut now_micros, stage_started);
 

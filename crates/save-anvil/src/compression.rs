@@ -99,6 +99,24 @@ pub fn compress(
     kind: CompressionKind,
     limits: CompressionLimits,
 ) -> Result<Vec<u8>, CompressionError> {
+    compress_at_level(input, kind, limits, 6)
+}
+
+/// Compress an Anvil chunk with miniz's fast greedy parser profile.
+pub(crate) fn compress_fast(
+    input: &[u8],
+    kind: CompressionKind,
+    limits: CompressionLimits,
+) -> Result<Vec<u8>, CompressionError> {
+    compress_at_level(input, kind, limits, 1)
+}
+
+fn compress_at_level(
+    input: &[u8],
+    kind: CompressionKind,
+    limits: CompressionLimits,
+    level: i32,
+) -> Result<Vec<u8>, CompressionError> {
     if input.len() > limits.max_input_bytes {
         return Err(CompressionError::InputTooLarge);
     }
@@ -121,41 +139,82 @@ pub fn compress(
     output.resize(output_cap, 0);
 
     let gzip = kind == CompressionKind::Gzip;
-    let (deflate_start, deflate_end) = if gzip {
+    let deflate_start = if gzip {
         output[..GZIP_HEADER.len()].copy_from_slice(&GZIP_HEADER);
-        (GZIP_HEADER.len(), output.len() - 8)
+        GZIP_HEADER.len()
     } else {
-        (0, output.len())
+        0
     };
     let window_bits = if gzip { 0 } else { 15 };
-    let flags = create_comp_flags_from_zip_params(6, window_bits, 0);
+    let flags = create_comp_flags_from_zip_params(level, window_bits, 0);
     let mut compressor = Box::new(CompressorOxide::new(flags));
-    let (status, bytes_read, bytes_written) = deflate(
-        &mut compressor,
-        input,
-        &mut output[deflate_start..deflate_end],
-        TDEFLFlush::Finish,
-    );
-    match status {
-        TDEFLStatus::Done => {}
-        TDEFLStatus::PutBufFailed | TDEFLStatus::Okay => {
-            return Err(CompressionError::OutputTooLarge);
+    let mut input_offset = 0usize;
+    let mut output_offset = deflate_start;
+    loop {
+        let current_deflate_end = output
+            .len()
+            .checked_sub(if gzip { 8 } else { 0 })
+            .ok_or(CompressionError::OutputTooLarge)?;
+        let (status, bytes_read, bytes_written) = deflate(
+            &mut compressor,
+            &input[input_offset..],
+            &mut output[output_offset..current_deflate_end],
+            TDEFLFlush::Finish,
+        );
+        input_offset = input_offset
+            .checked_add(bytes_read)
+            .ok_or(CompressionError::LengthOverflow)?;
+        output_offset = output_offset
+            .checked_add(bytes_written)
+            .ok_or(CompressionError::LengthOverflow)?;
+        if input_offset > input.len() {
+            return Err(CompressionError::InvalidData);
         }
-        TDEFLStatus::BadParam => return Err(CompressionError::InvalidData),
+
+        match status {
+            TDEFLStatus::Done => break,
+            TDEFLStatus::Okay => {
+                let remaining = current_deflate_end.saturating_sub(output_offset);
+                if remaining < 30 {
+                    let current_len = output.len();
+                    let doubled = current_len.saturating_mul(2);
+                    let next_len = doubled
+                        .max(current_len.saturating_add(1))
+                        .min(limits.max_output_bytes);
+                    if next_len > current_len {
+                        output
+                            .try_reserve_exact(next_len - current_len)
+                            .map_err(|_| CompressionError::AllocationFailed)?;
+                        output.resize(next_len, 0);
+                    } else if remaining == 0 {
+                        return Err(CompressionError::OutputTooLarge);
+                    }
+                }
+                if bytes_read == 0 && bytes_written == 0 {
+                    let grew = output.len()
+                        > current_deflate_end
+                            .checked_add(if gzip { 8 } else { 0 })
+                            .ok_or(CompressionError::LengthOverflow)?;
+                    if !grew {
+                        return Err(CompressionError::OutputTooLarge);
+                    }
+                }
+            }
+            TDEFLStatus::PutBufFailed => return Err(CompressionError::OutputTooLarge),
+            TDEFLStatus::BadParam => return Err(CompressionError::InvalidData),
+        }
     }
-    if bytes_read != input.len() {
+    if input_offset != input.len() {
         return Err(CompressionError::InvalidData);
     }
 
     let final_len = if gzip {
-        let trailer = deflate_start
-            .checked_add(bytes_written)
-            .ok_or(CompressionError::LengthOverflow)?;
+        let trailer = output_offset;
         output[trailer..trailer + 4].copy_from_slice(&crc32(input).to_le_bytes());
         output[trailer + 4..trailer + 8].copy_from_slice(&(input.len() as u32).to_le_bytes());
         trailer + 8
     } else {
-        bytes_written
+        output_offset
     };
     if final_len > limits.max_output_bytes {
         return Err(CompressionError::OutputTooLarge);
@@ -399,4 +458,31 @@ fn crc32(bytes: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::{CompressionKind, CompressionLimits, compress, compress_fast, decompress};
+
+    #[test]
+    fn fast_zlib_profile_is_distinct_and_round_trips() {
+        let input = (0..131_072)
+            .map(|index| ((index / 251) ^ (index % 37)) as u8)
+            .collect::<Vec<_>>();
+
+        let balanced = compress(&input, CompressionKind::Zlib, CompressionLimits::DEFAULT).unwrap();
+        let fast =
+            compress_fast(&input, CompressionKind::Zlib, CompressionLimits::DEFAULT).unwrap();
+
+        assert_ne!(
+            fast, balanced,
+            "the fast profile must select its own deflate strategy"
+        );
+        assert_eq!(
+            decompress(&fast, CompressionKind::Zlib, CompressionLimits::DEFAULT).unwrap(),
+            input
+        );
+    }
 }
