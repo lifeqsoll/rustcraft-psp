@@ -1,5 +1,10 @@
 # RustCraft PSP status
 
+## 2026-12-07 deferred mesh BlockLight sampling — scoped PPSSPP validation; PSP pending
+
+For ordinary block shapes, base light is now sampled only when a face is visible; special block geometry keeps its existing sampling. A host reference build of a filled 16³ stone section produced identical opaque/cutout/translucent vertices while base-light samples fell from 4,096 to 1,156. The clean PSP EBOOT is `dist/RustCraft-PSP-Mesh-Light-Lazy-20261207-r1/EBOOT.PBP` (source `b47aa84c50cd41e9d43ab417116f77289bd6a2eb`, SHA-256 `d726eb71f929d20493536ed487481dd5fe7efdbe8c797a604ce24a91fe36dc38`, `MEMSIZE=1`). Exact-EBOOT PPSSPP testing loaded the signed Anvil boundary chunk and committed the moved window with 15 rebuilt / 50 reused meshes; original source regions were unchanged. Aggregate mesh timing improved slightly, but sampled frame time did not; 400 light-wait frames remain. This is emulator evidence only. B03/D02 remain IN_PROGRESS, and physical PSP rendering/performance are unverified.
+
+
 ## 2026-12-07 opacity-edit SkyLight and section-scoped mesh refresh — PPSSPP save/reload verified, PSP pending
 
 Opacity-changing block placement and mining enqueue a cooperative SkyLight rebuild. It recomputes direct columns and six-neighbor propagation in bounded steps, shares a revision-checked snapshot with the runtime BlockLight rebuild, and publishes the arrays together only after completion. The lighting batch now reports exact changed-section masks; mesh refresh queues only those sections and their vertical neighbors. Pending lighting is drained before Anvil save. Existing Java 1.5.2 fixture values are reused across before → placement → removal to catch stale lateral light; a resident ChunkStore test covers closing and reopening a roof opening.
