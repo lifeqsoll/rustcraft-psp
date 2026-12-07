@@ -17,6 +17,8 @@ const BIOME_BORDER: usize = 5;
 pub const LEGACY_BASE_CHUNK_HEIGHT: usize = 128;
 const CHUNK_EDGE: usize = 16;
 const BASE_CHUNK_BLOCKS: usize = CHUNK_EDGE * CHUNK_EDGE * LEGACY_BASE_CHUNK_HEIGHT;
+const BASE_INTERPOLATION_WORK: usize = (TERRAIN_WIDTH - 1) * (TERRAIN_WIDTH - 1) * 16;
+const SURFACE_REPLACEMENT_WORK: usize = CHUNK_EDGE * CHUNK_EDGE;
 const SEA_LEVEL: usize = 63;
 const AIR_ID: u8 = 0;
 const STONE_ID: u8 = 1;
@@ -121,6 +123,8 @@ pub enum TerrainGenerationError {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ChunkGenerationPass {
+    BaseTerrain,
+    Surface,
     Caves,
     Ravines,
     Complete,
@@ -133,25 +137,34 @@ pub struct PendingChunkGeneration {
     position: ChunkPos,
     blocks: Vec<u8>,
     biome_ids: Vec<u8>,
+    density: Vec<f64>,
+    surface_noise: Vec<f64>,
+    surface_random: JavaRandom,
     pass: ChunkGenerationPass,
     source_cursor: usize,
 }
 
 impl PendingChunkGeneration {
-    /// Number of cave and ravine source chunks already processed.
-    pub fn processed_source_chunks(&self) -> usize {
+    /// Number of terrain, surface, cave, and ravine work units already done.
+    pub fn processed_work_units(&self) -> usize {
         let per_pass = Self::source_chunks_per_pass();
         match self.pass {
-            ChunkGenerationPass::Caves => self.source_cursor,
-            ChunkGenerationPass::Ravines => per_pass + self.source_cursor,
-            ChunkGenerationPass::Complete => per_pass * 2,
+            ChunkGenerationPass::BaseTerrain => self.source_cursor,
+            ChunkGenerationPass::Surface => BASE_INTERPOLATION_WORK + self.source_cursor,
+            ChunkGenerationPass::Caves => {
+                BASE_INTERPOLATION_WORK + SURFACE_REPLACEMENT_WORK + self.source_cursor
+            }
+            ChunkGenerationPass::Ravines => {
+                BASE_INTERPOLATION_WORK + SURFACE_REPLACEMENT_WORK + per_pass + self.source_cursor
+            }
+            ChunkGenerationPass::Complete => Self::total_work_units(),
         }
     }
 
-    /// Total source chunks across the ordered cave and ravine passes.
-    pub const fn total_source_chunks() -> usize {
+    /// Total bounded work units across all generation stages.
+    pub const fn total_work_units() -> usize {
         let side = (CARVER_RANGE as usize) * 2 + 1;
-        side * side * 2
+        BASE_INTERPOLATION_WORK + SURFACE_REPLACEMENT_WORK + side * side * 2
     }
 
     /// Returns whether all historical source windows have been applied.
@@ -296,83 +309,17 @@ impl LegacyOverworldGenerator {
             .map_err(|_| TerrainGenerationError::AllocationFailed)?;
         blocks.resize(BASE_CHUNK_BLOCKS, AIR_ID);
 
-        for lattice_x in 0..TERRAIN_WIDTH - 1 {
-            for lattice_z in 0..TERRAIN_WIDTH - 1 {
-                for lattice_y in 0..16 {
-                    let mut lower_00 =
-                        density_sample(&density_map.density, lattice_x, lattice_z, lattice_y);
-                    let mut lower_01 =
-                        density_sample(&density_map.density, lattice_x, lattice_z + 1, lattice_y);
-                    let mut lower_10 =
-                        density_sample(&density_map.density, lattice_x + 1, lattice_z, lattice_y);
-                    let mut lower_11 = density_sample(
-                        &density_map.density,
-                        lattice_x + 1,
-                        lattice_z + 1,
-                        lattice_y,
-                    );
-                    let step_y_00 =
-                        (density_sample(&density_map.density, lattice_x, lattice_z, lattice_y + 1)
-                            - lower_00)
-                            * 0.125;
-                    let step_y_01 = (density_sample(
-                        &density_map.density,
-                        lattice_x,
-                        lattice_z + 1,
-                        lattice_y + 1,
-                    ) - lower_01)
-                        * 0.125;
-                    let step_y_10 = (density_sample(
-                        &density_map.density,
-                        lattice_x + 1,
-                        lattice_z,
-                        lattice_y + 1,
-                    ) - lower_10)
-                        * 0.125;
-                    let step_y_11 = (density_sample(
-                        &density_map.density,
-                        lattice_x + 1,
-                        lattice_z + 1,
-                        lattice_y + 1,
-                    ) - lower_11)
-                        * 0.125;
-
-                    for _sub_y in 0..8 {
-                        let step_x_00 = (lower_10 - lower_00) * 0.25;
-                        let step_x_01 = (lower_11 - lower_01) * 0.25;
-                        let mut x_00 = lower_00;
-                        let mut x_01 = lower_01;
-
-                        for sub_x in 0..4 {
-                            let step_z = (x_01 - x_00) * 0.25;
-                            let mut density = x_00 - step_z;
-                            for sub_z in 0..4 {
-                                density += step_z;
-                                let y = lattice_y * 8 + _sub_y;
-                                let block_id = if density > 0.0 {
-                                    STONE_ID
-                                } else if y < SEA_LEVEL {
-                                    WATER_ID
-                                } else {
-                                    AIR_ID
-                                };
-                                let block_index =
-                                    ((lattice_x * 4 + sub_x) * CHUNK_EDGE + lattice_z * 4 + sub_z)
-                                        * LEGACY_BASE_CHUNK_HEIGHT
-                                        + y;
-                                blocks[block_index] = block_id;
-                            }
-                            x_00 += step_x_00;
-                            x_01 += step_x_01;
-                        }
-
-                        lower_00 += step_y_00;
-                        lower_01 += step_y_01;
-                        lower_10 += step_y_10;
-                        lower_11 += step_y_11;
-                    }
-                }
-            }
+        for work_index in 0..BASE_INTERPOLATION_WORK {
+            let lattice_x = work_index / ((TERRAIN_WIDTH - 1) * 16);
+            let lattice_z = (work_index / 16) % (TERRAIN_WIDTH - 1);
+            let lattice_y = work_index % 16;
+            write_base_density_cell(
+                &density_map.density,
+                &mut blocks,
+                lattice_x,
+                lattice_z,
+                lattice_y,
+            );
         }
         Ok(blocks)
     }
@@ -434,77 +381,25 @@ impl LegacyOverworldGenerator {
                 .wrapping_add(i64::from(chunk_z).wrapping_mul(132_897_987_541)),
         );
 
-        // The Java surface pass walks z outside and x inside. Its block array
-        // remains x-major, while the biome array is z-major.
+        // Java walks z outside and x inside. Keep that order so the shared
+        // chunk-local RNG advances identically when the pass is sliced.
         for local_z in 0..CHUNK_EDGE {
             for local_x in 0..CHUNK_EDGE {
-                let biome_index = local_z * CHUNK_EDGE + local_x;
-                let biome_id = block_biomes[biome_index];
-                let surface = biome_surface_properties(biome_id)
-                    .ok_or(TerrainGenerationError::InvalidBiomeId(biome_id))?;
-                let noise_index = local_x * CHUNK_EDGE + local_z;
-                let depth =
-                    (surface_noise[noise_index] / 3.0 + 3.0 + random.next_double() * 0.25) as i32;
-                let mut remaining = -1;
-                let mut top_block_id = surface.top_block_id;
-                let mut filler_block_id = surface.filler_block_id;
-
-                for y in (0..LEGACY_BASE_CHUNK_HEIGHT).rev() {
-                    let block_index =
-                        (local_x * CHUNK_EDGE + local_z) * LEGACY_BASE_CHUNK_HEIGHT + y;
-                    if y <= random.next_int_bound(5)? as usize {
-                        blocks[block_index] = BEDROCK_ID;
-                        continue;
-                    }
-
-                    let block_id = blocks[block_index];
-                    if block_id == AIR_ID {
-                        remaining = -1;
-                        continue;
-                    }
-                    if block_id != STONE_ID {
-                        continue;
-                    }
-
-                    if remaining == -1 {
-                        if depth <= 0 {
-                            top_block_id = AIR_ID;
-                            filler_block_id = STONE_ID;
-                        } else if (SEA_LEVEL - 4..=SEA_LEVEL + 1).contains(&y) {
-                            top_block_id = surface.top_block_id;
-                            filler_block_id = surface.filler_block_id;
-                        }
-
-                        if y < SEA_LEVEL && top_block_id == AIR_ID {
-                            top_block_id = if surface.temperature < 0.15 {
-                                ICE_ID
-                            } else {
-                                WATER_ID
-                            };
-                        }
-
-                        remaining = depth;
-                        blocks[block_index] = if y >= SEA_LEVEL - 1 {
-                            top_block_id
-                        } else {
-                            filler_block_id
-                        };
-                    } else if remaining > 0 {
-                        remaining -= 1;
-                        blocks[block_index] = filler_block_id;
-                        if remaining == 0 && filler_block_id == SAND_ID {
-                            remaining = random.next_int_bound(4)?;
-                            filler_block_id = SANDSTONE_ID;
-                        }
-                    }
-                }
+                write_surface_column(
+                    &mut blocks,
+                    &block_biomes,
+                    &surface_noise,
+                    &mut random,
+                    local_x,
+                    local_z,
+                )?;
             }
         }
         Ok((blocks, block_biomes))
     }
 
-    /// Starts terrain generation through surface replacement. Carving remains
-    /// private in the returned job until both source windows finish.
+    /// Starts the terrain work job. Density sampling is prepared once; base
+    /// interpolation, surface replacement, and both carvers advance in slices.
     pub fn begin_chunk_generation(
         &mut self,
         position: ChunkPos,
@@ -512,81 +407,158 @@ impl LegacyOverworldGenerator {
         position
             .block_origin()
             .map_err(|_| TerrainGenerationError::Chunk(ChunkError::ChunkCoordinateOutOfRange))?;
-        let (blocks, biome_ids) =
-            self.surface_blocks_and_biomes_for_chunk(position.x, position.z)?;
+        let density_map = self.density_map_for_chunk(position.x, position.z)?;
+        let biome_ids = self.biome_ids_for_chunk(position.x, position.z)?;
+        let block_origin_x = position.x.wrapping_mul(CHUNK_EDGE as i32);
+        let block_origin_z = position.z.wrapping_mul(CHUNK_EDGE as i32);
+        let surface_noise = self.surface_noise.generate_region_3d(
+            block_origin_x,
+            block_origin_z,
+            0,
+            CHUNK_EDGE,
+            CHUNK_EDGE,
+            1,
+            0.0625,
+            0.0625,
+            0.0625,
+        )?;
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(BASE_CHUNK_BLOCKS)
+            .map_err(|_| TerrainGenerationError::AllocationFailed)?;
+        blocks.resize(BASE_CHUNK_BLOCKS, AIR_ID);
         Ok(PendingChunkGeneration {
             position,
             blocks,
             biome_ids,
-            pass: ChunkGenerationPass::Caves,
+            density: density_map.density,
+            surface_noise,
+            surface_random: JavaRandom::new(
+                i64::from(position.x)
+                    .wrapping_mul(341_873_128_712)
+                    .wrapping_add(i64::from(position.z).wrapping_mul(132_897_987_541)),
+            ),
+            pass: ChunkGenerationPass::BaseTerrain,
             source_cursor: 0,
         })
     }
 
-    /// Applies at most `source_budget` cave/ravine source chunks in original
-    /// Java ordering. A zero budget is a no-op. The return value is true only
-    /// once the ravine pass is complete.
+    /// Applies at most `work_budget` interpolation, surface-column, cave-source,
+    /// or ravine-source units in original Java order. Zero is a no-op. Returns
+    /// true only after the full chunk is ready for publication.
     pub fn advance_chunk_generation(
         &self,
         pending: &mut PendingChunkGeneration,
-        source_budget: usize,
+        work_budget: usize,
     ) -> Result<bool, TerrainGenerationError> {
         let side = (CARVER_RANGE as usize) * 2 + 1;
         let sources_per_pass = PendingChunkGeneration::source_chunks_per_pass();
-        let mut remaining = source_budget;
+        let mut remaining = work_budget;
 
-        while remaining > 0 && pending.pass != ChunkGenerationPass::Complete {
-            if pending.source_cursor == sources_per_pass {
-                pending.pass = match pending.pass {
-                    ChunkGenerationPass::Caves => ChunkGenerationPass::Ravines,
-                    ChunkGenerationPass::Ravines | ChunkGenerationPass::Complete => {
-                        ChunkGenerationPass::Complete
-                    }
-                };
-                pending.source_cursor = 0;
-                continue;
-            }
-
-            let source_x_offset = (pending.source_cursor / side) as i32 - CARVER_RANGE;
-            let source_z_offset = (pending.source_cursor % side) as i32 - CARVER_RANGE;
-            let source_x = pending.position.x.wrapping_add(source_x_offset);
-            let source_z = pending.position.z.wrapping_add(source_z_offset);
+        while remaining > 0 {
             match pending.pass {
-                ChunkGenerationPass::Caves => {
-                    self.carver.carve_cave_source_chunk(
-                        self.world_seed,
-                        source_x,
-                        source_z,
-                        pending.position.x,
-                        pending.position.z,
+                ChunkGenerationPass::BaseTerrain => {
+                    if pending.source_cursor == BASE_INTERPOLATION_WORK {
+                        pending.pass = ChunkGenerationPass::Surface;
+                        pending.source_cursor = 0;
+                        continue;
+                    }
+                    let work_index = pending.source_cursor;
+                    let lattice_x = work_index / ((TERRAIN_WIDTH - 1) * 16);
+                    let lattice_z = (work_index / 16) % (TERRAIN_WIDTH - 1);
+                    let lattice_y = work_index % 16;
+                    write_base_density_cell(
+                        &pending.density,
                         &mut pending.blocks,
-                        &pending.biome_ids,
-                    )?;
+                        lattice_x,
+                        lattice_z,
+                        lattice_y,
+                    );
+                    pending.source_cursor += 1;
+                    remaining -= 1;
                 }
-                ChunkGenerationPass::Ravines => {
-                    self.carver.carve_ravine_source_chunk(
-                        self.world_seed,
-                        source_x,
-                        source_z,
-                        pending.position.x,
-                        pending.position.z,
+                ChunkGenerationPass::Surface => {
+                    if pending.source_cursor == SURFACE_REPLACEMENT_WORK {
+                        pending.pass = ChunkGenerationPass::Caves;
+                        pending.source_cursor = 0;
+                        continue;
+                    }
+                    let local_z = pending.source_cursor / CHUNK_EDGE;
+                    let local_x = pending.source_cursor % CHUNK_EDGE;
+                    write_surface_column(
                         &mut pending.blocks,
                         &pending.biome_ids,
+                        &pending.surface_noise,
+                        &mut pending.surface_random,
+                        local_x,
+                        local_z,
                     )?;
+                    pending.source_cursor += 1;
+                    remaining -= 1;
+                }
+                ChunkGenerationPass::Caves | ChunkGenerationPass::Ravines => {
+                    if pending.source_cursor == sources_per_pass {
+                        pending.pass = if pending.pass == ChunkGenerationPass::Caves {
+                            ChunkGenerationPass::Ravines
+                        } else {
+                            ChunkGenerationPass::Complete
+                        };
+                        pending.source_cursor = 0;
+                        continue;
+                    }
+                    let source_x_offset = (pending.source_cursor / side) as i32 - CARVER_RANGE;
+                    let source_z_offset = (pending.source_cursor % side) as i32 - CARVER_RANGE;
+                    let source_x = pending.position.x.wrapping_add(source_x_offset);
+                    let source_z = pending.position.z.wrapping_add(source_z_offset);
+                    if pending.pass == ChunkGenerationPass::Caves {
+                        self.carver.carve_cave_source_chunk(
+                            self.world_seed,
+                            source_x,
+                            source_z,
+                            pending.position.x,
+                            pending.position.z,
+                            &mut pending.blocks,
+                            &pending.biome_ids,
+                        )?;
+                    } else {
+                        self.carver.carve_ravine_source_chunk(
+                            self.world_seed,
+                            source_x,
+                            source_z,
+                            pending.position.x,
+                            pending.position.z,
+                            &mut pending.blocks,
+                            &pending.biome_ids,
+                        )?;
+                    }
+                    pending.source_cursor += 1;
+                    remaining -= 1;
                 }
                 ChunkGenerationPass::Complete => break,
             }
-            pending.source_cursor += 1;
-            remaining -= 1;
         }
-
-        if pending.source_cursor == sources_per_pass {
-            pending.pass = match pending.pass {
-                ChunkGenerationPass::Caves if remaining > 0 => ChunkGenerationPass::Ravines,
-                ChunkGenerationPass::Ravines => ChunkGenerationPass::Complete,
-                pass => pass,
+        if work_budget > 0 {
+            let next_pass = match pending.pass {
+                ChunkGenerationPass::BaseTerrain
+                    if pending.source_cursor == BASE_INTERPOLATION_WORK =>
+                {
+                    Some(ChunkGenerationPass::Surface)
+                }
+                ChunkGenerationPass::Surface
+                    if pending.source_cursor == SURFACE_REPLACEMENT_WORK =>
+                {
+                    Some(ChunkGenerationPass::Caves)
+                }
+                ChunkGenerationPass::Caves if pending.source_cursor == sources_per_pass => {
+                    Some(ChunkGenerationPass::Ravines)
+                }
+                ChunkGenerationPass::Ravines if pending.source_cursor == sources_per_pass => {
+                    Some(ChunkGenerationPass::Complete)
+                }
+                _ => None,
             };
-            if pending.pass == ChunkGenerationPass::Ravines {
+            if let Some(next_pass) = next_pass {
+                pending.pass = next_pass;
                 pending.source_cursor = 0;
             }
         }
@@ -803,6 +775,127 @@ impl LegacyOverworldGenerator {
 
 fn density_sample(density: &[f64], x: usize, z: usize, y: usize) -> f64 {
     density[(x * TERRAIN_WIDTH + z) * TERRAIN_HEIGHT + y]
+}
+
+fn write_base_density_cell(
+    density: &[f64],
+    blocks: &mut [u8],
+    lattice_x: usize,
+    lattice_z: usize,
+    lattice_y: usize,
+) {
+    let mut lower_00 = density_sample(density, lattice_x, lattice_z, lattice_y);
+    let mut lower_01 = density_sample(density, lattice_x, lattice_z + 1, lattice_y);
+    let mut lower_10 = density_sample(density, lattice_x + 1, lattice_z, lattice_y);
+    let mut lower_11 = density_sample(density, lattice_x + 1, lattice_z + 1, lattice_y);
+    let step_y_00 =
+        (density_sample(density, lattice_x, lattice_z, lattice_y + 1) - lower_00) * 0.125;
+    let step_y_01 =
+        (density_sample(density, lattice_x, lattice_z + 1, lattice_y + 1) - lower_01) * 0.125;
+    let step_y_10 =
+        (density_sample(density, lattice_x + 1, lattice_z, lattice_y + 1) - lower_10) * 0.125;
+    let step_y_11 =
+        (density_sample(density, lattice_x + 1, lattice_z + 1, lattice_y + 1) - lower_11) * 0.125;
+
+    for sub_y in 0..8 {
+        let step_x_00 = (lower_10 - lower_00) * 0.25;
+        let step_x_01 = (lower_11 - lower_01) * 0.25;
+        let mut x_00 = lower_00;
+        let mut x_01 = lower_01;
+        for sub_x in 0..4 {
+            let step_z = (x_01 - x_00) * 0.25;
+            let mut block_density = x_00 - step_z;
+            for sub_z in 0..4 {
+                block_density += step_z;
+                let y = lattice_y * 8 + sub_y;
+                let block_id = if block_density > 0.0 {
+                    STONE_ID
+                } else if y < SEA_LEVEL {
+                    WATER_ID
+                } else {
+                    AIR_ID
+                };
+                let block_index = ((lattice_x * 4 + sub_x) * CHUNK_EDGE + lattice_z * 4 + sub_z)
+                    * LEGACY_BASE_CHUNK_HEIGHT
+                    + y;
+                blocks[block_index] = block_id;
+            }
+            x_00 += step_x_00;
+            x_01 += step_x_01;
+        }
+        lower_00 += step_y_00;
+        lower_01 += step_y_01;
+        lower_10 += step_y_10;
+        lower_11 += step_y_11;
+    }
+}
+
+fn write_surface_column(
+    blocks: &mut [u8],
+    biome_ids: &[u8],
+    surface_noise: &[f64],
+    random: &mut JavaRandom,
+    local_x: usize,
+    local_z: usize,
+) -> Result<(), TerrainGenerationError> {
+    let biome_id = biome_ids[local_z * CHUNK_EDGE + local_x];
+    let surface = biome_surface_properties(biome_id)
+        .ok_or(TerrainGenerationError::InvalidBiomeId(biome_id))?;
+    let noise_index = local_x * CHUNK_EDGE + local_z;
+    let depth = (surface_noise[noise_index] / 3.0 + 3.0 + random.next_double() * 0.25) as i32;
+    let mut remaining = -1;
+    let mut top_block_id = surface.top_block_id;
+    let mut filler_block_id = surface.filler_block_id;
+
+    for y in (0..LEGACY_BASE_CHUNK_HEIGHT).rev() {
+        let block_index = (local_x * CHUNK_EDGE + local_z) * LEGACY_BASE_CHUNK_HEIGHT + y;
+        if y <= random.next_int_bound(5)? as usize {
+            blocks[block_index] = BEDROCK_ID;
+            continue;
+        }
+
+        let block_id = blocks[block_index];
+        if block_id == AIR_ID {
+            remaining = -1;
+            continue;
+        }
+        if block_id != STONE_ID {
+            continue;
+        }
+
+        if remaining == -1 {
+            if depth <= 0 {
+                top_block_id = AIR_ID;
+                filler_block_id = STONE_ID;
+            } else if (SEA_LEVEL - 4..=SEA_LEVEL + 1).contains(&y) {
+                top_block_id = surface.top_block_id;
+                filler_block_id = surface.filler_block_id;
+            }
+
+            if y < SEA_LEVEL && top_block_id == AIR_ID {
+                top_block_id = if surface.temperature < 0.15 {
+                    ICE_ID
+                } else {
+                    WATER_ID
+                };
+            }
+
+            remaining = depth;
+            blocks[block_index] = if y >= SEA_LEVEL - 1 {
+                top_block_id
+            } else {
+                filler_block_id
+            };
+        } else if remaining > 0 {
+            remaining -= 1;
+            blocks[block_index] = filler_block_id;
+            if remaining == 0 && filler_block_id == SAND_ID {
+                remaining = random.next_int_bound(4)?;
+                filler_block_id = SANDSTONE_ID;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_biome_weights() -> [f32; 25] {

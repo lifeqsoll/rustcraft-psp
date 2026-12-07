@@ -89,19 +89,22 @@ fn bounded_generation_matches_java_fixtures_without_early_publication() {
         (-987_654_321, ChunkPos::new(-4, -7), 0x7dfefd1a),
         (3, ChunkPos::new(-6, -2), 0xb97b11dc),
     ] {
-        let mut results = [0_u32; 3];
-        for (result, budget) in results.iter_mut().zip([1, 17, 289]) {
-            *result = generate_with_source_budget(seed, position, budget);
+        let mut results = [0_u32; 4];
+        for (result, budget) in results.iter_mut().zip([1, 17, 64, 289]) {
+            *result = generate_with_work_budget(seed, position, budget);
         }
-        assert_eq!(results, [expected_crc; 3]);
+        assert_eq!(results, [expected_crc; 4]);
     }
 }
 
-fn generate_with_source_budget(seed: i64, position: ChunkPos, budget: usize) -> u32 {
+fn generate_with_work_budget(seed: i64, position: ChunkPos, budget: usize) -> u32 {
     let mut generator = LegacyOverworldGenerator::new(seed, LegacyWorldType::Default).unwrap();
     let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 8, 8 * 8192, 1)).unwrap();
     let handle = chunks.request_chunk(position).unwrap();
     let mut pending = generator.begin_chunk_generation(position).unwrap();
+    assert_eq!(pending.processed_work_units(), 0);
+    assert!(!generator.advance_chunk_generation(&mut pending, 0).unwrap());
+    assert_eq!(pending.processed_work_units(), 0);
 
     assert_eq!(
         generator.publish_chunk_generation(&mut chunks, handle, &pending),
@@ -114,6 +117,7 @@ fn generate_with_source_budget(seed: i64, position: ChunkPos, budget: usize) -> 
             .advance_chunk_generation(&mut pending, budget)
             .unwrap()
     );
+    assert_eq!(pending.processed_work_units(), budget);
     assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Requested));
     let origin = position.block_origin().unwrap();
     assert_eq!(

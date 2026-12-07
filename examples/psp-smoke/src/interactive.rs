@@ -88,7 +88,7 @@ const CHUNK_WINDOW_SIDE: usize = CHUNK_WINDOW_RADIUS as usize * 2 + 1;
 const CHUNK_WINDOW_CHUNKS: usize = CHUNK_WINDOW_SIDE * CHUNK_WINDOW_SIDE;
 const STREAM_STEP_CHUNKS: usize = CHUNK_WINDOW_SIDE;
 const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
-const GENERATED_WORLDGEN_SOURCES_PER_FRAME: usize = 289;
+const GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME: usize = 64;
 const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
 const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
@@ -489,7 +489,9 @@ struct PendingStreamChunkGeneration {
     handle: ChunkHandle,
     generation: PendingChunkGeneration,
     started_us: u64,
+    preparation_us: u64,
     slices: u32,
+    slice_total_us: u64,
     max_slice_us: u64,
 }
 
@@ -1054,13 +1056,22 @@ impl InteractiveWorld {
                         return Err(terrain_error(error));
                     }
                 };
+                let preparation_us =
+                    PspClock.now_micros()?.saturating_sub(generation_started);
                 let mut generation_slices = 0_u32;
                 let mut max_generation_slice_us = 0_u64;
+                let mut total_generation_slice_us = 0_u64;
+                loading.present(
+                    renderer,
+                    "terrain",
+                    pending.processed_work_units(),
+                    PendingChunkGeneration::total_work_units(),
+                )?;
                 loop {
                     let slice_started = PspClock.now_micros()?;
                     let complete = match generator.advance_chunk_generation(
                         &mut pending,
-                        GENERATED_WORLDGEN_SOURCES_PER_FRAME,
+                        GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME,
                     ) {
                         Ok(complete) => complete,
                         Err(error) => {
@@ -1073,20 +1084,23 @@ impl InteractiveWorld {
                         .saturating_sub(slice_started);
                     generation_slices = generation_slices.saturating_add(1);
                     max_generation_slice_us = max_generation_slice_us.max(slice_us);
+                    total_generation_slice_us = total_generation_slice_us.saturating_add(slice_us);
                     if complete {
                         break;
                     }
                     loading.present(
                         renderer,
                         "terrain",
-                        pending.processed_source_chunks(),
-                        PendingChunkGeneration::total_source_chunks(),
+                        pending.processed_work_units(),
+                        PendingChunkGeneration::total_work_units(),
                     )?;
                 }
+                let publish_started = PspClock.now_micros()?;
                 if let Err(error) = generator.publish_chunk_generation(&mut chunks, handle, &pending) {
                     let _ = chunks.evict_clean(handle);
                     return Err(terrain_error(error));
                 }
+                let publish_us = PspClock.now_micros()?.saturating_sub(publish_started);
                 for state in [
                     ChunkLifecycle::Lighting,
                     ChunkLifecycle::MeshPending,
@@ -1096,7 +1110,9 @@ impl InteractiveWorld {
                         .advance_lifecycle(handle, state)
                         .map_err(chunk_error)?;
                 }
+                let lighting_started = PspClock.now_micros()?;
                 rebuild_runtime_skylight_sections(&mut chunks, &[handle], heap)?;
+                let lighting_us = PspClock.now_micros()?.saturating_sub(lighting_started);
                 generated_any_chunk = true;
                 chunk_handles.push(handle);
                 loading.present(
@@ -1108,12 +1124,16 @@ impl InteractiveWorld {
                 log.line(
                     storage,
                     format_args!(
-                        "generation,stage=chunk_ready,seed={seed},x={},z={},sections={},slices={},max_slice_us={},elapsed_us={}",
+                        "generation,stage=chunk_ready,seed={seed},x={},z={},sections={},prepare_us={},slices={},slice_total_us={},max_slice_us={},publish_us={},lighting_us={},elapsed_us={}",
                         position.x,
                         position.z,
                         chunks.section_count(),
+                        preparation_us,
                         generation_slices,
+                        total_generation_slice_us,
                         max_generation_slice_us,
+                        publish_us,
+                        lighting_us,
                         PspClock.now_micros()?.saturating_sub(generation_started)
                     ),
                 );
@@ -2497,6 +2517,7 @@ impl InteractiveWorld {
                                     });
                                 }
                             };
+                            let generation_started = stream_clock.now_micros()?;
                             let generation = match self
                                 .generator
                                 .as_mut()
@@ -2514,13 +2535,18 @@ impl InteractiveWorld {
                                     });
                                 }
                             };
+                            let preparation_us = stream_clock
+                                .now_micros()?
+                                .saturating_sub(generation_started);
                             self.pending_stream_generation = Some(PendingStreamChunkGeneration {
                                 center,
                                 position,
                                 handle,
                                 generation,
-                                started_us: stream_clock.now_micros()?,
+                                started_us: generation_started,
+                                preparation_us,
                                 slices: 0,
+                                slice_total_us: 0,
                                 max_slice_us: 0,
                             });
                         }
@@ -2542,12 +2568,13 @@ impl InteractiveWorld {
                         .ok_or_else(|| invalid_error(Operation::Open))?
                         .advance_chunk_generation(
                             &mut pending.generation,
-                            GENERATED_WORLDGEN_SOURCES_PER_FRAME,
+                            GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME,
                         );
                     let slice_us = stream_clock
                         .now_micros()?
                         .saturating_sub(slice_started);
                     pending.slices = pending.slices.saturating_add(1);
+                    pending.slice_total_us = pending.slice_total_us.saturating_add(slice_us);
                     pending.max_slice_us = pending.max_slice_us.max(slice_us);
                     match complete {
                         Ok(false) => {
@@ -2607,10 +2634,12 @@ impl InteractiveWorld {
                             log.line(
                                 storage,
                                 format_args!(
-                                    "generation,stage=stream_chunk_ready,x={},z={},slices={},max_slice_us={},elapsed_us={elapsed_us}",
+                                    "generation,stage=stream_chunk_ready,x={},z={},prepare_us={},slices={},slice_total_us={},max_slice_us={},elapsed_us={elapsed_us}",
                                     position.x,
                                     position.z,
+                                    finished.preparation_us,
                                     finished.slices,
+                                    finished.slice_total_us,
                                     finished.max_slice_us
                                 ),
                             );
