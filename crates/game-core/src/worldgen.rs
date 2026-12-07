@@ -6,6 +6,7 @@
 //! separate work.
 
 pub mod carver;
+pub mod lake;
 pub mod noise;
 pub mod ore;
 pub mod population;

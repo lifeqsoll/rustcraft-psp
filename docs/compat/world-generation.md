@@ -20,27 +20,32 @@ the 16×16 snow/ice update pass. The decorator itself starts its ore sequence,
 then sand/clay/gravel patches and biome-selected trees before later plants.
 
 The Rust core now has oracle-checked population seed derivation, detached
-oak/birch tree and single ore-vein feature kernels, and the complete eight
-feature calls in the decorator's `placeVeins` stage. They are tested against
-outputs from the local, hash-verified 1.5.2 server JAR. The feature kernels
-stage cross-chunk block writes and reject unavailable neighbor data instead of
-treating it as air. Oracle tests compare block output and the shared Java RNG
-state after each individual vein and after the complete decorator stage.
+oak/birch tree, ore-vein, and lake feature kernels, the water/lava lake attempt
+stage from `OverworldChunkGenerator.populate`, and the complete eight feature
+calls in the decorator's `placeVeins` stage. They are tested against outputs
+from the local, hash-verified 1.5.2 server JAR. Feature writes are detached,
+cross-chunk coordinates are retained, and unavailable neighbor data is
+rejected instead of being treated as air. The lake-stage trace includes a
+case where a water lake overlaps the later lava lake, so the second feature
+reads staged water-lake writes.
 
-None of these kernels is connected to runtime chunk generation yet. They do not
-change the blocks in a playable world or the current PSP EBOOT. Tree and ore
-placement must wait for the prior RNG-consuming population stages and
-source-chunk write ordering; directly inserting features after ravines would
-produce incorrect seed compatibility. Structures, lakes, dungeons, sand/clay/
-gravel patches, vegetation, snow/ice, saved population state, and
-population-aware streaming remain incomplete.
+The lake-stage entry point expects the shared RNG after structure generation
+and the village-result flag from that stage. Its controlled fixtures exercise
+both village outcomes but do not run mineshaft, village, stronghold, or temple
+generation. Dungeon attempts and later biome decoration/snow stages are not
+included. These are verified kernels and stage slices only; they are not
+connected to runtime and do not change the playable world or current PSP EBOOT.
+Structures, dungeon attempts, sand/clay/gravel patches, biome-selected
+vegetation, snow/ice, saved population state, and population-aware streaming
+remain incomplete.
 
 ## Evidence
 
 - Private pinned-server mapping, bytecode, and oracle records are kept under
   `.agent-private/oracle/1.5.2/worldgen-population/`.
-- Host fixtures: `crates/game-core/tests/fixtures/mc152-population-seeds-v1.tsv`
-  and `crates/game-core/tests/fixtures/mc152-tree-feature-v1.tsv`.
+- Host fixtures: `crates/game-core/tests/fixtures/mc152-population-seeds-v1.tsv`,
+  `mc152-tree-feature-v1.tsv`, `mc152-lake-feature-v1.tsv`, and
+  `mc152-lake-stage-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
   release, plus strict Clippy and formatting checks.
 - The last EBOOT and PPSSPP results describe base terrain only; see the current
@@ -49,8 +54,8 @@ population-aware streaming remain incomplete.
 
 ## Next implementation slice
 
-Continue the original 1.5.2 population call chain from its first stage. Build
-the deterministic feature-stage trace and implement earlier structure and
-decoration stages in order, preserving the shared RNG state. Add runtime
-population only once source-chunk dependencies, boundary writes, and persisted
-population flags can be represented without publishing partial results.
+Continue the original 1.5.2 population call chain. Implement and trace the
+structure generators and dungeon attempts before connecting lake or ore
+stages to runtime. Then represent bounded cross-chunk writes, source-chunk
+ordering, and persisted population completion without publishing partial
+results.
