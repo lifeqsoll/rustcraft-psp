@@ -438,6 +438,7 @@ impl ChunkMesh {
             .map_err(|_| ChunkMeshError::AllocationFailed)?;
 
         for local_y in local_y_start..local_y_end {
+            let mut ao_read_cache = None;
             for local_z in 0..16 {
                 for local_x in 0..16 {
                     let block = BlockPos::new(
@@ -636,10 +637,15 @@ impl ChunkMesh {
                             };
                             let ambient_occlusion = if ao_enabled {
                                 if ao_neighborhood.is_none() {
+                                    if ao_read_cache.is_none() {
+                                        ao_read_cache =
+                                            Some(MeshReadCache::new_y_layer(origin, local_y)?);
+                                    }
                                     ao_neighborhood = Some(sample_ambient_occlusion_neighborhood(
                                         &mesh_world,
                                         block,
                                         lightmap.is_some(),
+                                        ao_read_cache.as_mut(),
                                     )?);
                                 }
                                 Some(sample_face_ambient_occlusion(
@@ -1269,10 +1275,181 @@ impl AmbientOcclusionNeighborhood {
     }
 }
 
+const MESH_READ_CACHE_EDGE: usize = 18;
+const MESH_READ_CACHE_LAYERS: usize = 3;
+const MESH_READ_CACHE_SAMPLE_COUNT: usize =
+    MESH_READ_CACHE_EDGE * MESH_READ_CACHE_EDGE * MESH_READ_CACHE_LAYERS;
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum CachedBlockQueryKind {
+    Uncached,
+    Unloaded,
+    OutOfBounds,
+    Loaded,
+    StorageError,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum CachedLightQueryKind {
+    Uncached,
+    Value,
+    ChunkNotResident,
+    BlockOutOfBounds,
+}
+
+#[derive(Clone, Copy)]
+struct CachedMeshRead {
+    state: BlockState,
+    block_query: CachedBlockQueryKind,
+    packed_light: u8,
+    light_query: CachedLightQueryKind,
+}
+
+impl CachedMeshRead {
+    const EMPTY: Self = Self {
+        state: BlockState::from_raw(0),
+        block_query: CachedBlockQueryKind::Uncached,
+        packed_light: 0,
+        light_query: CachedLightQueryKind::Uncached,
+    };
+
+    fn block_query(self, world: &MeshWorld<'_>, position: BlockPos) -> BlockQuery {
+        match self.block_query {
+            CachedBlockQueryKind::Uncached => world.block(position),
+            CachedBlockQueryKind::Unloaded => BlockQuery::Unloaded,
+            CachedBlockQueryKind::OutOfBounds => BlockQuery::OutOfBounds,
+            CachedBlockQueryKind::Loaded => BlockQuery::Loaded(self.state),
+            CachedBlockQueryKind::StorageError => BlockQuery::StorageError,
+        }
+    }
+}
+
+struct MeshReadCache {
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    samples: [CachedMeshRead; MESH_READ_CACHE_SAMPLE_COUNT],
+    #[cfg(test)]
+    block_reads: usize,
+    #[cfg(test)]
+    light_reads: usize,
+}
+
+impl MeshReadCache {
+    fn new_y_layer(section_origin: BlockPos, local_y: u8) -> Result<Self, ChunkMeshError> {
+        let min_x = section_origin.x.saturating_sub(1);
+        let layer_y = section_origin
+            .y
+            .checked_add(i32::from(local_y))
+            .ok_or(ChunkMeshError::ArithmeticOverflow)?;
+        let min_y = layer_y.saturating_sub(1);
+        let min_z = section_origin.z.saturating_sub(1);
+        let cache = Self {
+            min_x,
+            min_y,
+            min_z,
+            samples: [CachedMeshRead::EMPTY; MESH_READ_CACHE_SAMPLE_COUNT],
+            #[cfg(test)]
+            block_reads: 0,
+            #[cfg(test)]
+            light_reads: 0,
+        };
+        Ok(cache)
+    }
+
+    #[cfg(test)]
+    fn query_counts(&self) -> (usize, usize) {
+        (self.block_reads, self.light_reads)
+    }
+
+    fn sample_index(&self, position: BlockPos) -> Option<usize> {
+        let x = usize::try_from(position.x.checked_sub(self.min_x)?).ok()?;
+        let y = usize::try_from(position.y.checked_sub(self.min_y)?).ok()?;
+        let z = usize::try_from(position.z.checked_sub(self.min_z)?).ok()?;
+        if x >= MESH_READ_CACHE_EDGE || y >= MESH_READ_CACHE_LAYERS || z >= MESH_READ_CACHE_EDGE {
+            return None;
+        }
+        Some((y * MESH_READ_CACHE_EDGE + z) * MESH_READ_CACHE_EDGE + x)
+    }
+
+    fn block(&mut self, world: &MeshWorld<'_>, position: BlockPos) -> BlockQuery {
+        let Some(index) = self.sample_index(position) else {
+            return world.block(position);
+        };
+        if matches!(
+            self.samples[index].block_query,
+            CachedBlockQueryKind::Uncached
+        ) {
+            #[cfg(test)]
+            {
+                self.block_reads = self.block_reads.saturating_add(1);
+            }
+            let (state, block_query) = match world.block(position) {
+                BlockQuery::Unloaded => (BlockState::from_raw(0), CachedBlockQueryKind::Unloaded),
+                BlockQuery::OutOfBounds => {
+                    (BlockState::from_raw(0), CachedBlockQueryKind::OutOfBounds)
+                }
+                BlockQuery::Loaded(state) => (state, CachedBlockQueryKind::Loaded),
+                BlockQuery::StorageError => {
+                    (BlockState::from_raw(0), CachedBlockQueryKind::StorageError)
+                }
+            };
+            self.samples[index].state = state;
+            self.samples[index].block_query = block_query;
+        }
+        self.samples[index].block_query(world, position)
+    }
+
+    fn packed_light_at(
+        &mut self,
+        world: &MeshWorld<'_>,
+        position: BlockPos,
+    ) -> Result<u32, ChunkError> {
+        let Some(index) = self.sample_index(position) else {
+            return world.packed_light_at(position);
+        };
+        if matches!(
+            self.samples[index].light_query,
+            CachedLightQueryKind::Uncached
+        ) {
+            #[cfg(test)]
+            {
+                self.light_reads = self.light_reads.saturating_add(1);
+            }
+            let (packed_light, light_query) = match world.packed_light_at(position) {
+                Ok(value) => {
+                    let sky = ((value >> 20) & 0x0f) as u8;
+                    let block = ((value >> 4) & 0x0f) as u8;
+                    ((sky << 4) | block, CachedLightQueryKind::Value)
+                }
+                Err(ChunkError::ChunkNotResident) => (0, CachedLightQueryKind::ChunkNotResident),
+                Err(ChunkError::BlockOutOfBounds) => (0, CachedLightQueryKind::BlockOutOfBounds),
+                Err(_) => (0, CachedLightQueryKind::Uncached),
+            };
+            self.samples[index].packed_light = packed_light;
+            self.samples[index].light_query = light_query;
+        }
+        let sample = self.samples[index];
+        match sample.light_query {
+            CachedLightQueryKind::Uncached => world.packed_light_at(position),
+            CachedLightQueryKind::Value => {
+                let sky = u32::from(sample.packed_light >> 4);
+                let block = u32::from(sample.packed_light & 0x0f);
+                Ok((sky << 20) | (block << 4))
+            }
+            CachedLightQueryKind::ChunkNotResident => Err(ChunkError::ChunkNotResident),
+            CachedLightQueryKind::BlockOutOfBounds => Err(ChunkError::BlockOutOfBounds),
+        }
+    }
+}
+
 fn sample_ambient_occlusion_neighborhood(
     world: &MeshWorld<'_>,
     block: BlockPos,
     sample_light: bool,
+    mut read_cache: Option<&mut MeshReadCache>,
 ) -> Result<AmbientOcclusionNeighborhood, ChunkMeshError> {
     let mut samples = AmbientOcclusionNeighborhood {
         solid_bits: 0,
@@ -1287,7 +1464,11 @@ fn sample_ambient_occlusion_neighborhood(
                     .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
                 let index = ((dy + 1) * 9 + (dz + 1) * 3 + dx + 1) as u32;
                 if dx != 0 || dy != 0 || dz != 0 {
-                    let is_solid = match world.block(position) {
+                    let block_query = match read_cache.as_deref_mut() {
+                        Some(cache) => cache.block(world, position),
+                        None => world.block(position),
+                    };
+                    let is_solid = match block_query {
                         BlockQuery::Loaded(state) => {
                             legacy_block_is_solid_for_ambient_occlusion(state.legacy_id().raw())
                         }
@@ -1299,7 +1480,11 @@ fn sample_ambient_occlusion_neighborhood(
                     }
                 }
                 if sample_light {
-                    let packed_light = match world.packed_light_at(position) {
+                    let packed_light_query = match read_cache.as_deref_mut() {
+                        Some(cache) => cache.packed_light_at(world, position),
+                        None => world.packed_light_at(position),
+                    };
+                    let packed_light = match packed_light_query {
                         Ok(value) => value,
                         Err(ChunkError::ChunkNotResident | ChunkError::BlockOutOfBounds) => {
                             continue;
@@ -3729,5 +3914,144 @@ fn slab_texture(state: BlockState, face: BlockFace) -> Option<TextureTile> {
             _ => TextureTile::QuartzSide,
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod mesh_read_cache_tests {
+    use super::{MeshReadCache, MeshWorld, sample_ambient_occlusion_neighborhood};
+    use crate::blocks::BlockState;
+    use crate::chunks::{
+        BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
+        LIGHT_NIBBLE_BYTES,
+    };
+    use crate::world::{BlockPos, ChunkPos};
+
+    fn make_ready(chunks: &mut ChunkStore, handle: ChunkHandle) {
+        chunks.enqueue_generation(handle).unwrap();
+        let job = chunks.take_generation_job().unwrap();
+        chunks
+            .finish_generation_job(job, GenerationOutcome::Succeeded)
+            .unwrap();
+        for state in [
+            ChunkLifecycle::Lighting,
+            ChunkLifecycle::MeshPending,
+            ChunkLifecycle::Ready,
+        ] {
+            chunks.advance_lifecycle(handle, state).unwrap();
+        }
+    }
+
+    #[test]
+    fn cached_y_layer_reads_preserve_block_light_and_ao_results() {
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(2, 2, 16 * 1024, 2)
+                .with_light_budget(2, 2 * LIGHT_NIBBLE_BYTES * 2),
+        )
+        .unwrap();
+        let center = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        let east = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+        chunks
+            .set_block(BlockPos::new(1, 10, 1), BlockState::from_raw(1))
+            .unwrap();
+        chunks
+            .set_block(BlockPos::new(16, 10, 1), BlockState::from_raw(3))
+            .unwrap();
+        make_ready(&mut chunks, center);
+        make_ready(&mut chunks, east);
+
+        let block_light = [0x55; LIGHT_NIBBLE_BYTES];
+        let sky_light = [0xaa; LIGHT_NIBBLE_BYTES];
+        chunks
+            .replace_section_lights(center, 0, &block_light, &sky_light)
+            .unwrap();
+
+        let world = MeshWorld::new(&chunks, ChunkPos::new(0, 0), None);
+        let origin = BlockPos::new(0, 0, 0);
+        let mut cache = MeshReadCache::new_y_layer(origin, 10).unwrap();
+
+        assert!(core::mem::size_of::<MeshReadCache>() <= 8 * 1024);
+        assert_eq!(cache.query_counts(), (0, 0));
+        let probe = BlockPos::new(1, 10, 1);
+        assert_eq!(cache.block(&world, probe), world.block(probe));
+        assert_eq!(cache.block(&world, probe), world.block(probe));
+        assert_eq!(cache.query_counts(), (1, 0));
+        assert_eq!(
+            cache.packed_light_at(&world, probe),
+            world.packed_light_at(probe)
+        );
+        assert_eq!(
+            cache.packed_light_at(&world, probe),
+            world.packed_light_at(probe)
+        );
+        assert_eq!(cache.query_counts(), (1, 1));
+
+        for y in 9..=11 {
+            for z in -1..=16 {
+                for x in -1..=16 {
+                    let position = BlockPos::new(x, y, z);
+                    assert_eq!(cache.block(&world, position), world.block(position));
+                    assert_eq!(
+                        cache.packed_light_at(&world, position),
+                        world.packed_light_at(position)
+                    );
+                }
+            }
+        }
+        let outside_cache = BlockPos::new(17, 10, 1);
+        assert_eq!(
+            cache.block(&world, outside_cache),
+            world.block(outside_cache)
+        );
+        assert_eq!(
+            cache.packed_light_at(&world, outside_cache),
+            world.packed_light_at(outside_cache)
+        );
+
+        let target = BlockPos::new(1, 10, 1);
+        let direct = sample_ambient_occlusion_neighborhood(&world, target, true, None).unwrap();
+        let mut overlap_cache = MeshReadCache::new_y_layer(origin, 10).unwrap();
+        let cached =
+            sample_ambient_occlusion_neighborhood(&world, target, true, Some(&mut overlap_cache))
+                .unwrap();
+        assert_eq!(cached.solid_bits, direct.solid_bits);
+        assert_eq!(cached.light_bits, direct.light_bits);
+        assert_eq!(cached.packed_light, direct.packed_light);
+        let adjacent = sample_ambient_occlusion_neighborhood(
+            &world,
+            BlockPos::new(2, 10, 1),
+            true,
+            Some(&mut overlap_cache),
+        )
+        .unwrap();
+        let adjacent_direct =
+            sample_ambient_occlusion_neighborhood(&world, BlockPos::new(2, 10, 1), true, None)
+                .unwrap();
+        assert_eq!(adjacent.solid_bits, adjacent_direct.solid_bits);
+        assert_eq!(adjacent.light_bits, adjacent_direct.light_bits);
+        assert_eq!(adjacent.packed_light, adjacent_direct.packed_light);
+        let (block_reads, light_reads) = overlap_cache.query_counts();
+        assert!(
+            block_reads < 52,
+            "expected overlap, got {block_reads} block reads"
+        );
+        assert!(
+            light_reads < 54,
+            "expected overlap, got {light_reads} light reads"
+        );
+
+        let mut bottom_cache = MeshReadCache::new_y_layer(origin, 0).unwrap();
+        for y in -1..=1 {
+            let position = BlockPos::new(0, y, 0);
+            assert_eq!(bottom_cache.block(&world, position), world.block(position));
+            assert_eq!(
+                bottom_cache.packed_light_at(&world, position),
+                world.packed_light_at(position)
+            );
+        }
+        assert_eq!(
+            bottom_cache.block(&world, BlockPos::new(-1, 10, -1)),
+            BlockQuery::Unloaded
+        );
     }
 }
