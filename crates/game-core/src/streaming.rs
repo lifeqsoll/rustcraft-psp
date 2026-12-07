@@ -428,6 +428,14 @@ impl ChunkWindow {
         }
     }
 
+    /// Chooses the next bounded window center after collision detects an
+    /// unloaded neighboring chunk. Keep this to one step even when the player
+    /// is still inside the committed window: jumping directly to that player
+    /// chunk can require more load slots than a single streaming step allows.
+    pub const fn next_center_for_preload(current: ChunkPos, player: ChunkPos) -> ChunkPos {
+        Self::next_center(current, player)
+    }
+
     /// Fills `loads` and `evictions` in deterministic Z-major order.
     /// On any error, neither output slice is changed.
     pub fn plan(

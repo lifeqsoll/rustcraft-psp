@@ -5201,11 +5201,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     let player_chunk = player_chunk(player.position())?;
                     if world.streaming_transition.target_center().is_none() {
                         let committed_center = world.streaming_transition.committed_center();
-                        let center = if world.window.contains(committed_center, player_chunk) {
-                            player_chunk
-                        } else {
-                            ChunkWindow::next_center(committed_center, player_chunk)
-                        };
+                        let center = ChunkWindow::next_center_for_preload(
+                            committed_center,
+                            player_chunk,
+                        );
                         world.streaming_transition.begin(center);
                     }
                     streaming.transitioning = true;

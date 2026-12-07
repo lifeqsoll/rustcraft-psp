@@ -139,6 +139,38 @@ fn diagonal_player_travel_stages_one_chunk_edge_at_a_time() {
 }
 
 #[test]
+fn collision_preload_from_outer_edge_uses_one_bounded_center_step() {
+    let window = ChunkWindow::new(2).unwrap();
+    let committed = ChunkPos::new(0, 0);
+    let player_chunk = ChunkPos::new(-2, 0);
+    let mut current = [ChunkPos::new(0, 0); 25];
+    let mut index = 0;
+    for z in -2..=2 {
+        for x in -2..=2 {
+            current[index] = ChunkPos::new(x, z);
+            index += 1;
+        }
+    }
+    let mut loads = [ChunkPos::new(99, 99); 5];
+    let mut evictions = [ChunkPos::new(88, 88); 5];
+
+    assert!(window.contains(committed, player_chunk));
+    assert_eq!(
+        window.plan(player_chunk, &current, &mut loads, &mut evictions),
+        Err(ChunkWindowError::OutputCapacityTooSmall)
+    );
+
+    let preload_center = ChunkWindow::next_center_for_preload(committed, player_chunk);
+    assert_eq!(preload_center, ChunkPos::new(-1, 0));
+    let delta = window
+        .plan(preload_center, &current, &mut loads, &mut evictions)
+        .unwrap();
+    assert_eq!(delta.load_count, 5);
+    assert_eq!(delta.evict_count, 5);
+    assert!(loads.iter().all(|position| position.x == -3));
+}
+
+#[test]
 fn window_membership_uses_signed_chunk_coordinates() {
     let window = ChunkWindow::new(1).unwrap();
     let center = ChunkPos::new(-24, -21);
