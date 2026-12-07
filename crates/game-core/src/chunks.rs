@@ -326,26 +326,6 @@ impl DirtyLightScheduler {
         chunks: &ChunkStore,
         handles: &[ChunkHandle],
     ) -> Option<(ChunkHandle, u16)> {
-        self.next_ready_dirty_chunk_in(chunks, handles, None)
-    }
-
-    /// Selects the highest-coverage dirty group that also rebuilds `target`.
-    /// Returns `None` when no ready dirty group can update that chunk.
-    pub fn next_ready_dirty_chunk_for_target(
-        &mut self,
-        chunks: &ChunkStore,
-        handles: &[ChunkHandle],
-        target: ChunkPos,
-    ) -> Option<(ChunkHandle, u16)> {
-        self.next_ready_dirty_chunk_in(chunks, handles, Some(target))
-    }
-
-    fn next_ready_dirty_chunk_in(
-        &mut self,
-        chunks: &ChunkStore,
-        handles: &[ChunkHandle],
-        target: Option<ChunkPos>,
-    ) -> Option<(ChunkHandle, u16)> {
         let count = handles.len();
         if count == 0 {
             return None;
@@ -367,11 +347,6 @@ impl DirtyLightScheduler {
             let Ok(candidate) = chunks.position(handle) else {
                 continue;
             };
-            if target.is_some_and(|target| {
-                candidate.x.abs_diff(target.x) > 1 || candidate.z.abs_diff(target.z) > 1
-            }) {
-                continue;
-            }
             let mut neighborhood_dirty_sections = 0_u32;
             for &neighbor in handles {
                 if chunks.lifecycle(neighbor) != Ok(ChunkLifecycle::Ready) {
