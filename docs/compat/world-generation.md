@@ -38,6 +38,18 @@ reproduces signed-long source-chunk seeds. The cave and ravine passes use this
 shared primitive; eight signed and boundary-coordinate vectors match the
 Java-compatible oracle, while the existing full carver traces remain unchanged.
 
+The mineshaft source-chunk candidate predicate is now implemented as a
+detached kernel. It consumes the `StructureFeature` skip draw, then matches
+the original 1% chance and distance-based check. 660 controlled vectors,
+including signed extremes and successful candidates, match the verified server.
+This does not construct a mineshaft start or place any of its pieces.
+
+The original 1.5.2 Anvil writer saves generated structure pieces as ordinary
+section blocks and stores the `TerrainPopulated` flag; it does not write a
+separate structure-start NBT record. The start map is rebuilt from deterministic
+source chunks. Population completion and safe cross-chunk placement still need
+runtime support.
+
 The lake-stage entry point expects the shared RNG after structure generation
 and the village-result flag from that stage. Its controlled fixtures exercise
 both village outcomes but do not run mineshaft, village, stronghold, or temple
@@ -56,7 +68,8 @@ and population-aware streaming remain incomplete.
   `mc152-tree-feature-v1.tsv`, `mc152-lake-feature-v1.tsv`,
   `mc152-lake-stage-v1.tsv`, `mc152-dungeon-feature-v1.tsv`, and
   `mc152-enchanted-book-enchantments-v1.tsv`,
-  `mc152-mapgen-source-seeds-v1.tsv`.
+  `mc152-mapgen-source-seeds-v1.tsv`, and
+  `mc152-mineshaft-candidates-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
   release, plus strict Clippy and formatting checks.
 - The last EBOOT and PPSSPP results describe base terrain only; see the current
@@ -65,11 +78,12 @@ and population-aware streaming remain incomplete.
 
 ## Next implementation slice
 
-Continue the original 1.5.2 structure lifecycle. Trace structure-start NBT
-load/save, then implement the shared `acw.place` source-window discovery and
-piece-placement path. Keep lakes and eight dungeon attempts detached until all
-four structure calls preserve the population RNG and village lake rule. Then
-represent bounded cross-chunk writes, source-chunk ordering, and persisted
-population completion without publishing partial results. Add a targeted
-original-server trace for the rare golden-apple dungeon loot branch before
-the final compatibility gates.
+Continue the original 1.5.2 structure lifecycle. The structure-start NBT
+investigation is complete: starts are recomputed, while placed blocks and
+`TerrainPopulated` are stored in Anvil chunks. Next implement shared
+`acw.place` source-window discovery and mineshaft start/piece placement. Keep
+lakes and eight dungeon attempts detached until all four structure calls
+preserve the population RNG and village lake rule. Then represent bounded
+cross-chunk writes and source-chunk ordering without publishing partial
+results. Add an original-server trace for the rare golden-apple dungeon loot
+branch before the final compatibility gates.

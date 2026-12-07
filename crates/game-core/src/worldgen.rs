@@ -11,6 +11,7 @@ pub mod lake;
 pub mod noise;
 pub mod ore;
 pub mod population;
+pub mod structure;
 pub mod terrain;
 pub mod tree;
 
