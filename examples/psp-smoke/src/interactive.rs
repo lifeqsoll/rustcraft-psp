@@ -582,6 +582,7 @@ struct InteractiveWorld {
     pending_stream_mesh_build: Option<PendingStreamMeshBuild>,
     pending_light_rebuild: Option<PendingLightRebuild>,
     light_scheduler: DirtyLightScheduler,
+    stream_light_priority: Option<ChunkPos>,
     pending_skylight_centers: [Option<ChunkPos>; RESIDENT_CHUNKS],
     failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
     lightmap: [u32; 256],
@@ -890,6 +891,7 @@ impl InteractiveWorld {
                 pending_stream_mesh_build: None,
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
+                stream_light_priority: None,
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
                 failed_light_updates: [None; RESIDENT_CHUNKS],
                 lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
@@ -1100,6 +1102,7 @@ impl InteractiveWorld {
                 pending_stream_mesh_build: None,
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
+                stream_light_priority: None,
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
                 failed_light_updates: [None; RESIDENT_CHUNKS],
                 lightmap: build_legacy_lightmap(&LightmapInputs::overworld_for_weather(
@@ -1371,7 +1374,8 @@ impl InteractiveWorld {
                 return Ok(());
             }
 
-            let Some(report) = self.rebuild_one_dirty_light_chunk(true, false, usize::MAX, 0)
+            let Some(report) =
+                self.rebuild_one_dirty_light_chunk(true, false, None, usize::MAX, 0)
             else {
                 continue;
             };
@@ -1581,6 +1585,7 @@ impl InteractiveWorld {
             pending_stream_mesh_build: None,
             pending_light_rebuild: None,
             light_scheduler: DirtyLightScheduler::new(),
+            stream_light_priority: None,
             pending_skylight_centers: [None; RESIDENT_CHUNKS],
             failed_light_updates: [None; RESIDENT_CHUNKS],
             lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
@@ -2040,6 +2045,7 @@ impl InteractiveWorld {
     ) -> PlatformResult<StreamProgress> {
         #[cfg(not(feature = "diagnostic-long-log"))]
         let _ = log;
+        self.stream_light_priority = None;
         let player_chunk = player_chunk(player_position)?;
         if self.streaming_transition.target_center().is_none()
             && !self
@@ -2174,6 +2180,7 @@ impl InteractiveWorld {
             };
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
                 if self.generator.is_some() && self.pending_light_before_stream_save(handle)? {
+                    self.stream_light_priority = Some(position);
                     let elapsed = stream_clock
                         .now_micros()?
                         .saturating_sub(precommit_started);
@@ -2664,13 +2671,15 @@ impl InteractiveWorld {
         Ok(())
     }
 
-    fn pending_skylight_center(&self) -> Option<ChunkPos> {
+    fn pending_skylight_center(&self, priority: Option<ChunkPos>) -> Option<ChunkPos> {
         self.pending_skylight_centers
             .iter()
             .flatten()
             .copied()
             .find(|center| {
-                self.chunk_handles.iter().any(|&handle| {
+                priority.is_none_or(|target| {
+                    center.x.abs_diff(target.x) <= 1 && center.z.abs_diff(target.z) <= 1
+                }) && self.chunk_handles.iter().any(|&handle| {
                     self.chunks.position(handle) == Ok(*center)
                         && self.chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready)
                 })
@@ -2696,6 +2705,7 @@ impl InteractiveWorld {
         &mut self,
         force_rebuild: bool,
         skip_if_unlit_edit: bool,
+        priority_target: Option<ChunkPos>,
         operation_budget: usize,
         now_us: u64,
     ) -> Option<RuntimeLightReport> {
@@ -2747,7 +2757,8 @@ impl InteractiveWorld {
             }
         }
         let has_failed_light_work = self.failed_light_updates.iter().any(Option::is_some);
-        if !self.has_pending_skylight()
+        if priority_target.is_none()
+            && !self.has_pending_skylight()
             && can_skip_block_light_rebuild_for_edit(
                 skip_if_unlit_edit,
                 force_rebuild,
@@ -2786,13 +2797,19 @@ impl InteractiveWorld {
             return None;
         }
 
-        let skylight_center = self.pending_skylight_center();
+        let skylight_center = self.pending_skylight_center(priority_target);
         let (handle, dirty_sections) = if let Some(center) = skylight_center {
             let handle = self.chunk_handles.iter().copied().find(|&handle| {
                 self.chunks.position(handle) == Ok(center)
                     && self.chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready)
             })?;
             (handle, self.chunks.dirty_light_sections(handle).ok()?)
+        } else if let Some(target) = priority_target {
+            self.light_scheduler.next_ready_dirty_chunk_for_target(
+                &self.chunks,
+                &self.chunk_handles[..count],
+                target,
+            )?
         } else {
             self.light_scheduler
                 .next_ready_dirty_chunk(&self.chunks, &self.chunk_handles[..count])?
@@ -6400,6 +6417,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             let Some(report) = world.rebuild_one_dirty_light_chunk(
                 block_light_edit_requires_rebuild,
                 skip_unlit_block_light_edit,
+                world.stream_light_priority,
                 LIGHT_REBUILD_WORK_PER_FRAME,
                 lighting_started,
             ) else {

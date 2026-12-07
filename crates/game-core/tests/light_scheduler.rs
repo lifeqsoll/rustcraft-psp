@@ -148,3 +148,47 @@ fn dirty_neighbor_rebuild_detection_only_includes_three_by_three_groups() {
         target
     ));
 }
+
+#[test]
+fn targeted_scheduler_leaves_unrelated_dirty_groups_for_later_frames() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(3, 48, 3 * 16 * 8192, 3)).unwrap();
+    let mut handles = Vec::new();
+    for position in [
+        ChunkPos::new(0, 0),
+        ChunkPos::new(1, 0),
+        ChunkPos::new(0, 2),
+    ] {
+        let handle = chunks.request_chunk(position).unwrap();
+        ready(&mut chunks, handle);
+        handles.push(handle);
+    }
+
+    let target = handles[0];
+    let target_position = chunks.position(target).unwrap();
+    let mut scheduler = DirtyLightScheduler::new();
+    let mut rebuild_groups = 0;
+    while let Some((center_handle, dirty_sections)) =
+        scheduler.next_ready_dirty_chunk_for_target(&chunks, &handles, target_position)
+    {
+        assert_ne!(dirty_sections, 0);
+        let center = chunks.position(center_handle).unwrap();
+        assert!(center.x.abs_diff(target_position.x) <= 1);
+        assert!(center.z.abs_diff(target_position.z) <= 1);
+        for &handle in &handles {
+            let position = chunks.position(handle).unwrap();
+            if position.x.abs_diff(center.x) <= 1 && position.z.abs_diff(center.z) <= 1 {
+                let dirty = chunks.dirty_light_sections(handle).unwrap();
+                if dirty != 0 {
+                    chunks.clear_dirty_light_sections(handle, dirty).unwrap();
+                }
+            }
+        }
+        rebuild_groups += 1;
+    }
+
+    assert_eq!(rebuild_groups, 1);
+    assert!(!DirtyLightScheduler::has_ready_dirty_rebuild_covering(
+        &chunks, &handles, target
+    ));
+    assert_ne!(chunks.dirty_light_sections(handles[2]).unwrap(), 0);
+}
