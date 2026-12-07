@@ -128,6 +128,88 @@ fn radius_two_window_one_axis_shift_loads_and_evicts_five_chunks() {
 }
 
 #[test]
+fn mesh_rebuild_scope_after_westward_window_shift_includes_only_changed_neighborhoods() {
+    let window = ChunkWindow::new(2).unwrap();
+    let old_center = ChunkPos::new(0, 0);
+    let new_center = ChunkPos::new(-1, 0);
+    let mut resident = Vec::new();
+    for z in -2..=2 {
+        for x in -2..=2 {
+            resident.push(ChunkPos::new(x, z));
+        }
+        resident.push(ChunkPos::new(-3, z));
+    }
+    let mut actual = [ChunkPos::new(99, 99); 30];
+    let count = window
+        .mesh_rebuild_set(old_center, new_center, &resident, &mut actual)
+        .unwrap();
+
+    let mut expected = Vec::new();
+    for z in -2..=2 {
+        for x in [-2, 1, -3] {
+            expected.push(ChunkPos::new(x, z));
+        }
+    }
+    assert_eq!(&actual[..count], expected);
+    assert_eq!(
+        count, 15,
+        "only the incoming column and two changed neighbor columns rebuild"
+    );
+    let mut undersized = [ChunkPos::new(99, 99); 14];
+    assert_eq!(
+        window.mesh_rebuild_set(old_center, new_center, &resident, &mut undersized),
+        Err(ChunkWindowError::OutputCapacityTooSmall)
+    );
+    assert_eq!(undersized, [ChunkPos::new(99, 99); 14]);
+    let reusable = resident
+        .iter()
+        .filter(|&&chunk| {
+            window.contains(old_center, chunk)
+                && window.contains(new_center, chunk)
+                && !window.mesh_dependencies_changed(old_center, new_center, chunk)
+        })
+        .count();
+    assert_eq!(
+        reusable, 10,
+        "the interior overlap keeps its existing meshes"
+    );
+}
+
+#[test]
+fn mesh_rebuild_scope_is_symmetric_for_all_cardinal_window_shifts() {
+    let window = ChunkWindow::new(2).unwrap();
+    for new_center in [
+        ChunkPos::new(1, 0),
+        ChunkPos::new(0, 1),
+        ChunkPos::new(0, -1),
+    ] {
+        let old_center = ChunkPos::new(0, 0);
+        let mut resident = Vec::new();
+        for center in [old_center, new_center] {
+            for z in -2..=2 {
+                for x in -2..=2 {
+                    let chunk = ChunkPos::new(center.x + x, center.z + z);
+                    if !resident.contains(&chunk) {
+                        resident.push(chunk);
+                    }
+                }
+            }
+        }
+        let mut changed = [ChunkPos::new(99, 99); 30];
+        let count = window
+            .mesh_rebuild_set(old_center, new_center, &resident, &mut changed)
+            .unwrap();
+
+        assert_eq!(count, 15, "shift to {new_center:?}");
+        for (index, &chunk) in changed[..count].iter().enumerate() {
+            assert!(window.contains(new_center, chunk));
+            assert!(window.mesh_dependencies_changed(old_center, new_center, chunk));
+            assert!(!changed[..index].contains(&chunk));
+        }
+    }
+}
+
+#[test]
 fn diagonal_player_travel_stages_one_chunk_edge_at_a_time() {
     let active = ChunkPos::new(-24, -21);
     let requested = ChunkPos::new(-23, -20);

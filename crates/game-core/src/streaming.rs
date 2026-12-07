@@ -247,9 +247,9 @@ impl StreamingTransition {
         }
     }
 
-    /// Runs target-window mesh preflight for the latest ready plan. A failure
-    /// clears commit readiness, so callers cannot proceed to eviction or
-    /// center commit. The same gate is used by the runtime and host fixtures.
+    /// Runs target-window mesh-capacity preflight for the latest ready plan. A
+    /// failure clears commit readiness, so callers cannot proceed to eviction
+    /// or center commit. The same gate is used by the runtime and host fixtures.
     pub fn preflight_meshes<E>(
         &mut self,
         center: ChunkPos,
@@ -378,7 +378,7 @@ pub enum StreamingStep {
         position: ChunkPos,
         evict_count: usize,
     },
-    /// All target chunks are resident; preflight its meshes before eviction.
+    /// All target chunks are resident; preflight target mesh capacity before eviction.
     ReadyToCommit {
         center: ChunkPos,
         evict_count: usize,
@@ -408,6 +408,73 @@ impl ChunkWindow {
     /// Returns whether a signed chunk coordinate is inside a centered window.
     pub fn contains(self, center: ChunkPos, position: ChunkPos) -> bool {
         within(center, self.radius, position)
+    }
+
+    /// Returns whether `position` needs a new mesh after shifting from one
+    /// centered window to another.
+    ///
+    /// Meshes depend on neighboring chunk data for face culling and corner
+    /// lighting. A target-window chunk must therefore be rebuilt when it is
+    /// newly resident or when membership changes for any of its eight
+    /// neighboring chunks. Chunks whose local neighborhood remains identical
+    /// can keep their existing mesh handles across a streaming step.
+    pub fn mesh_dependencies_changed(
+        self,
+        old_center: ChunkPos,
+        new_center: ChunkPos,
+        position: ChunkPos,
+    ) -> bool {
+        if !self.contains(new_center, position) {
+            return false;
+        }
+        if !self.contains(old_center, position) {
+            return true;
+        }
+
+        for dz in -1_i32..=1 {
+            for dx in -1_i32..=1 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let (Some(x), Some(z)) = (position.x.checked_add(dx), position.z.checked_add(dz))
+                else {
+                    continue;
+                };
+                let neighbor = ChunkPos::new(x, z);
+                if self.contains(old_center, neighbor) != self.contains(new_center, neighbor) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Writes target-window resident chunks whose mesh cannot be reused after
+    /// a window shift. `resident` must contain unique chunk positions; the
+    /// returned count is bounded by its length.
+    pub fn mesh_rebuild_set(
+        self,
+        old_center: ChunkPos,
+        new_center: ChunkPos,
+        resident: &[ChunkPos],
+        output: &mut [ChunkPos],
+    ) -> Result<usize, ChunkWindowError> {
+        let count = resident
+            .iter()
+            .filter(|&&position| self.mesh_dependencies_changed(old_center, new_center, position))
+            .count();
+        if count > output.len() {
+            return Err(ChunkWindowError::OutputCapacityTooSmall);
+        }
+
+        let mut output_count = 0;
+        for &position in resident {
+            if self.mesh_dependencies_changed(old_center, new_center, position) {
+                output[output_count] = position;
+                output_count += 1;
+            }
+        }
+        Ok(output_count)
     }
 
     /// Advances at most one chunk along one axis toward a requested center.

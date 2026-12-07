@@ -647,6 +647,8 @@ struct MeshUploadMeasurement {
     elapsed_us: u64,
     mesh_count: usize,
     vertex_count: usize,
+    rebuilt_chunk_count: usize,
+    reused_mesh_count: usize,
 }
 
 impl Default for MeshUploadMeasurement {
@@ -655,6 +657,8 @@ impl Default for MeshUploadMeasurement {
             elapsed_us: 0,
             mesh_count: 0,
             vertex_count: 0,
+            rebuilt_chunk_count: 0,
+            reused_mesh_count: 0,
         }
     }
 }
@@ -1420,6 +1424,7 @@ impl InteractiveWorld {
                 center: self.streaming_transition.committed_center(),
                 lightmap: &self.lightmap,
             },
+            None,
             loading,
         )
     }
@@ -2012,12 +2017,31 @@ impl InteractiveWorld {
             outgoing_handles[index] = Some(handle);
         }
 
+        let old_center = self.streaming_transition.committed_center();
+        let mut rebuild_chunk_storage = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
+        let rebuild_count = self
+            .window
+            .mesh_rebuild_set(
+                old_center,
+                center,
+                &current[..self.chunk_handles.len()],
+                &mut rebuild_chunk_storage,
+            )
+            .map_err(|_| invalid_error(Operation::Memory))?;
+        let rebuild_chunks = &rebuild_chunk_storage[..rebuild_count];
         let preflight = {
             let transition = &mut self.streaming_transition;
             let chunks = &self.chunks;
             let chunk_handles = &self.chunk_handles;
             transition.preflight_meshes(center, || {
-                preflight_window_meshes(chunks, chunk_handles, self.window, center, &self.lightmap)
+                preflight_window_mesh_capacity(
+                    chunks,
+                    chunk_handles,
+                    &self.meshes,
+                    self.window,
+                    center,
+                    rebuild_chunks,
+                )
             })
         };
         match preflight {
@@ -2025,7 +2049,6 @@ impl InteractiveWorld {
             Ok(false) => return Err(invalid_error(Operation::Memory)),
             Err(error) => return Err(error),
         }
-        let old_center = self.streaming_transition.committed_center();
         let blocked_position = evictions[..evict_count]
             .first()
             .copied()
@@ -2055,6 +2078,7 @@ impl InteractiveWorld {
                         renderer,
                         texture,
                         mesh_window,
+                        rebuild_chunks,
                         &mut upload_measurement,
                     ),
                     MeshReplacementStage::Commit => chunks
@@ -2069,6 +2093,7 @@ impl InteractiveWorld {
                             renderer,
                             texture,
                             restore_mesh_window,
+                            None,
                             None,
                         )
                     }
@@ -2679,6 +2704,7 @@ fn upload_window_meshes_from_store(
     renderer: &mut HardwareRenderer,
     texture: rustcraft_platform_api::TextureHandle,
     context: MeshWindowContext<'_>,
+    rebuild_chunks: Option<&[ChunkPos]>,
     loading: Option<&mut WorldLoadingScreen>,
 ) -> PlatformResult<()> {
     let MeshWindowContext {
@@ -2692,6 +2718,9 @@ fn upload_window_meshes_from_store(
     for &chunk in chunk_handles {
         let position = chunks.position(chunk).map_err(chunk_error)?;
         if !window.contains(center, position) {
+            continue;
+        }
+        if rebuild_chunks.is_some_and(|chunks| !chunks.contains(&position)) {
             continue;
         }
         for section_y in 0..16 {
@@ -2837,12 +2866,26 @@ fn upload_window_meshes_timed(
     renderer: &mut HardwareRenderer,
     texture: rustcraft_platform_api::TextureHandle,
     context: MeshWindowContext<'_>,
+    rebuild_chunks: &[ChunkPos],
     measurement: &mut MeshUploadMeasurement,
 ) -> PlatformResult<()> {
     let mut clock = PspClock;
     let started = clock.now_micros()?;
+    let mut reused_mesh_count = 0;
     let result = (|| {
-        clear_world_meshes(meshes, renderer)?;
+        let MeshWindowContext { window, center, .. } = context;
+        let mut index = 0;
+        while index < meshes.len() {
+            let chunk_position = chunks.position(meshes[index].chunk).map_err(chunk_error)?;
+            if window.contains(center, chunk_position) && !rebuild_chunks.contains(&chunk_position)
+            {
+                index += 1;
+                continue;
+            }
+            renderer.release_mesh(meshes[index].handle)?;
+            meshes.swap_remove(index);
+        }
+        reused_mesh_count = meshes.len();
         upload_window_meshes_from_store(
             chunks,
             chunk_handles,
@@ -2850,14 +2893,18 @@ fn upload_window_meshes_timed(
             renderer,
             texture,
             context,
+            Some(rebuild_chunks),
             None,
-        )
+        )?;
+        Ok(())
     })();
     let elapsed_us = clock.now_micros()?.saturating_sub(started);
     *measurement = MeshUploadMeasurement {
         elapsed_us,
         mesh_count: meshes.len(),
         vertex_count: meshes.iter().map(|mesh| mesh.vertices).sum(),
+        rebuilt_chunk_count: rebuild_chunks.len(),
+        reused_mesh_count,
     };
     result
 }
@@ -3379,17 +3426,29 @@ fn block_coordinate(value: f64) -> PlatformResult<i32> {
     Ok(floored as i32)
 }
 
-fn preflight_window_meshes(
+fn preflight_window_mesh_capacity(
     chunks: &ChunkStore,
     chunk_handles: &[ChunkHandle],
+    existing_meshes: &[WorldMesh],
     window: ChunkWindow,
     center: ChunkPos,
-    lightmap: &[u32; 256],
+    rebuild_chunks: &[ChunkPos],
 ) -> PlatformResult<()> {
+    // Use the per-section worst-case draw-batch limit here. Exact meshes are
+    // built once in Replace; execute_mesh_commit restores the old window if
+    // a target mesh build or upload fails before eviction.
     let mut mesh_count = 0_usize;
+    for mesh in existing_meshes {
+        let position = chunks.position(mesh.chunk).map_err(chunk_error)?;
+        if window.contains(center, position) && !rebuild_chunks.contains(&position) {
+            mesh_count = mesh_count
+                .checked_add(1)
+                .ok_or_else(allocation_error)?;
+        }
+    }
     for &chunk in chunk_handles {
         let position = chunks.position(chunk).map_err(chunk_error)?;
-        if !window.contains(center, position) {
+        if !window.contains(center, position) || !rebuild_chunks.contains(&position) {
             continue;
         }
         for section_y in 0..16 {
@@ -3400,17 +3459,9 @@ fn preflight_window_meshes(
             {
                 continue;
             }
-            let mesh = ChunkMesh::build_in_window_with_lightmap(
-                chunks,
-                chunk,
-                section_y,
-                CHUNK_MESH_VERTEX_BUDGET,
-                window,
-                center,
-                lightmap,
-            )
-            .map_err(mesh_error)?;
-            mesh_count += section_mesh_batch_count(&mesh);
+            mesh_count = mesh_count
+                .checked_add(WORLD_MESH_BATCHES_PER_SECTION)
+                .ok_or_else(allocation_error)?;
             if mesh_count > SAVED_WORLD_MESHES {
                 return Err(allocation_error());
             }
@@ -4987,10 +5038,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     log.line(
                         storage,
                         format_args!(
-                            "stream,committed=true,center_x={},center_z={},mesh_replace_us={},mesh_count={},mesh_vertices={}",
+                            "stream,committed=true,center_x={},center_z={},mesh_replace_us={},rebuilt_chunks={},reused_meshes={},mesh_count={},mesh_vertices={}",
                             center.x,
                             center.z,
                             upload.elapsed_us,
+                            upload.rebuilt_chunk_count,
+                            upload.reused_mesh_count,
                             upload.mesh_count,
                             upload.vertex_count
                         ),
