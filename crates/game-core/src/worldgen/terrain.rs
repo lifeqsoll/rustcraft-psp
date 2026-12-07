@@ -7,7 +7,7 @@ use crate::chunks::{ChunkError, ChunkHandle, ChunkStore};
 use crate::java_compat::{JavaRandom, JavaRandomError};
 use crate::world::{BlockPos, ChunkPos};
 
-use super::carver::{CarverError, LegacyOverworldCarver};
+use super::carver::{CARVER_RANGE, CarverError, LegacyOverworldCarver};
 use super::noise::{NoiseGenerationError, OctaveNoise};
 use super::{BiomeGenerationError, BiomeQuery, BiomeSource, LegacyWorldType};
 
@@ -113,8 +113,56 @@ pub enum TerrainGenerationError {
     InvalidBiomeId(u8),
     InvalidBiomeArea,
     AllocationFailed,
+    GenerationIncomplete,
+    GenerationPositionMismatch,
     Random(JavaRandomError),
     Chunk(ChunkError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChunkGenerationPass {
+    Caves,
+    Ravines,
+    Complete,
+}
+
+/// A private, resumable 1.5.2 terrain result that is not visible to the world
+/// until both historical carving passes have completed.
+#[derive(Debug)]
+pub struct PendingChunkGeneration {
+    position: ChunkPos,
+    blocks: Vec<u8>,
+    biome_ids: Vec<u8>,
+    pass: ChunkGenerationPass,
+    source_cursor: usize,
+}
+
+impl PendingChunkGeneration {
+    /// Number of cave and ravine source chunks already processed.
+    pub fn processed_source_chunks(&self) -> usize {
+        let per_pass = Self::source_chunks_per_pass();
+        match self.pass {
+            ChunkGenerationPass::Caves => self.source_cursor,
+            ChunkGenerationPass::Ravines => per_pass + self.source_cursor,
+            ChunkGenerationPass::Complete => per_pass * 2,
+        }
+    }
+
+    /// Total source chunks across the ordered cave and ravine passes.
+    pub const fn total_source_chunks() -> usize {
+        let side = (CARVER_RANGE as usize) * 2 + 1;
+        side * side * 2
+    }
+
+    /// Returns whether all historical source windows have been applied.
+    pub fn is_complete(&self) -> bool {
+        self.pass == ChunkGenerationPass::Complete
+    }
+
+    const fn source_chunks_per_pass() -> usize {
+        let side = (CARVER_RANGE as usize) * 2 + 1;
+        side * side
+    }
 }
 
 impl From<BiomeGenerationError> for TerrainGenerationError {
@@ -455,49 +503,124 @@ impl LegacyOverworldGenerator {
         Ok((blocks, block_biomes))
     }
 
-    /// Generates and fills one requested chunk without publishing partial data.
-    ///
-    /// The legacy generator emits y=0..127. The upper half of the 1.5.2-era
-    /// `ChunkStore` stays air. The caller advances `Loading` through lighting
-    /// and mesh readiness after this method succeeds.
-    pub fn populate_chunk_store(
+    /// Starts terrain generation through surface replacement. Carving remains
+    /// private in the returned job until both source windows finish.
+    pub fn begin_chunk_generation(
         &mut self,
+        position: ChunkPos,
+    ) -> Result<PendingChunkGeneration, TerrainGenerationError> {
+        position
+            .block_origin()
+            .map_err(|_| TerrainGenerationError::Chunk(ChunkError::ChunkCoordinateOutOfRange))?;
+        let (blocks, biome_ids) =
+            self.surface_blocks_and_biomes_for_chunk(position.x, position.z)?;
+        Ok(PendingChunkGeneration {
+            position,
+            blocks,
+            biome_ids,
+            pass: ChunkGenerationPass::Caves,
+            source_cursor: 0,
+        })
+    }
+
+    /// Applies at most `source_budget` cave/ravine source chunks in original
+    /// Java ordering. A zero budget is a no-op. The return value is true only
+    /// once the ravine pass is complete.
+    pub fn advance_chunk_generation(
+        &self,
+        pending: &mut PendingChunkGeneration,
+        source_budget: usize,
+    ) -> Result<bool, TerrainGenerationError> {
+        let side = (CARVER_RANGE as usize) * 2 + 1;
+        let sources_per_pass = PendingChunkGeneration::source_chunks_per_pass();
+        let mut remaining = source_budget;
+
+        while remaining > 0 && pending.pass != ChunkGenerationPass::Complete {
+            if pending.source_cursor == sources_per_pass {
+                pending.pass = match pending.pass {
+                    ChunkGenerationPass::Caves => ChunkGenerationPass::Ravines,
+                    ChunkGenerationPass::Ravines | ChunkGenerationPass::Complete => {
+                        ChunkGenerationPass::Complete
+                    }
+                };
+                pending.source_cursor = 0;
+                continue;
+            }
+
+            let source_x_offset = (pending.source_cursor / side) as i32 - CARVER_RANGE;
+            let source_z_offset = (pending.source_cursor % side) as i32 - CARVER_RANGE;
+            let source_x = pending.position.x.wrapping_add(source_x_offset);
+            let source_z = pending.position.z.wrapping_add(source_z_offset);
+            match pending.pass {
+                ChunkGenerationPass::Caves => {
+                    self.carver.carve_cave_source_chunk(
+                        self.world_seed,
+                        source_x,
+                        source_z,
+                        pending.position.x,
+                        pending.position.z,
+                        &mut pending.blocks,
+                        &pending.biome_ids,
+                    )?;
+                }
+                ChunkGenerationPass::Ravines => {
+                    self.carver.carve_ravine_source_chunk(
+                        self.world_seed,
+                        source_x,
+                        source_z,
+                        pending.position.x,
+                        pending.position.z,
+                        &mut pending.blocks,
+                        &pending.biome_ids,
+                    )?;
+                }
+                ChunkGenerationPass::Complete => break,
+            }
+            pending.source_cursor += 1;
+            remaining -= 1;
+        }
+
+        if pending.source_cursor == sources_per_pass {
+            pending.pass = match pending.pass {
+                ChunkGenerationPass::Caves if remaining > 0 => ChunkGenerationPass::Ravines,
+                ChunkGenerationPass::Ravines => ChunkGenerationPass::Complete,
+                pass => pass,
+            };
+            if pending.pass == ChunkGenerationPass::Ravines {
+                pending.source_cursor = 0;
+            }
+        }
+        Ok(pending.is_complete())
+    }
+
+    /// Publishes a completed chunk generation job into a requested ChunkStore
+    /// slot. The store is untouched when the job is incomplete or mismatched.
+    pub fn publish_chunk_generation(
+        &self,
         chunks: &mut ChunkStore,
         handle: ChunkHandle,
-        position: ChunkPos,
+        pending: &PendingChunkGeneration,
     ) -> Result<(), TerrainGenerationError> {
-        if chunks.position(handle)? != position {
-            return Err(TerrainGenerationError::Chunk(ChunkError::ChunkNotResident));
+        if !pending.is_complete() {
+            return Err(TerrainGenerationError::GenerationIncomplete);
+        }
+        if chunks.position(handle)? != pending.position {
+            return Err(TerrainGenerationError::GenerationPositionMismatch);
         }
         if chunks.is_dirty(handle)? {
             return Err(TerrainGenerationError::Chunk(ChunkError::DirtyChunk));
         }
-        let origin = position
+        let origin = pending
+            .position
             .block_origin()
             .map_err(|_| TerrainGenerationError::Chunk(ChunkError::ChunkCoordinateOutOfRange))?;
-        let (mut blocks, block_biomes) =
-            self.surface_blocks_and_biomes_for_chunk(position.x, position.z)?;
-        self.carver.carve_caves(
-            self.world_seed,
-            position.x,
-            position.z,
-            &mut blocks,
-            &block_biomes,
-        )?;
-        self.carver.carve_ravines(
-            self.world_seed,
-            position.x,
-            position.z,
-            &mut blocks,
-            &block_biomes,
-        )?;
         chunks.begin_chunk_load(handle)?;
 
         for local_x in 0..CHUNK_EDGE {
             for local_z in 0..CHUNK_EDGE {
                 for y in 0..LEGACY_BASE_CHUNK_HEIGHT {
                     let index = (local_x * CHUNK_EDGE + local_z) * LEGACY_BASE_CHUNK_HEIGHT + y;
-                    let block_id = blocks[index];
+                    let block_id = pending.blocks[index];
                     if block_id == AIR_ID {
                         continue;
                     }
@@ -518,6 +641,25 @@ impl LegacyOverworldGenerator {
             }
         }
         Ok(())
+    }
+
+    /// Synchronous compatibility wrapper over the resumable generation path.
+    /// The legacy generator emits y=0..127; upper sections remain air.
+    pub fn populate_chunk_store(
+        &mut self,
+        chunks: &mut ChunkStore,
+        handle: ChunkHandle,
+        position: ChunkPos,
+    ) -> Result<(), TerrainGenerationError> {
+        if chunks.position(handle)? != position {
+            return Err(TerrainGenerationError::Chunk(ChunkError::ChunkNotResident));
+        }
+        if chunks.is_dirty(handle)? {
+            return Err(TerrainGenerationError::Chunk(ChunkError::DirtyChunk));
+        }
+        let mut pending = self.begin_chunk_generation(position)?;
+        while !self.advance_chunk_generation(&mut pending, usize::MAX)? {}
+        self.publish_chunk_generation(chunks, handle, &pending)
     }
 
     #[allow(clippy::too_many_arguments)]

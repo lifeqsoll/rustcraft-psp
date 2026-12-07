@@ -48,7 +48,9 @@ use rustcraft_core::{
     world_weather::WorldWeather,
     worldgen::{
         LegacyWorldType,
-        terrain::{LegacyOverworldGenerator, TerrainGenerationError},
+        terrain::{
+            LegacyOverworldGenerator, PendingChunkGeneration, TerrainGenerationError,
+        },
     },
 };
 #[cfg(feature = "mesh-profile")]
@@ -86,6 +88,7 @@ const CHUNK_WINDOW_SIDE: usize = CHUNK_WINDOW_RADIUS as usize * 2 + 1;
 const CHUNK_WINDOW_CHUNKS: usize = CHUNK_WINDOW_SIDE * CHUNK_WINDOW_SIDE;
 const STREAM_STEP_CHUNKS: usize = CHUNK_WINDOW_SIDE;
 const RESIDENT_CHUNKS: usize = CHUNK_WINDOW_CHUNKS + STREAM_STEP_CHUNKS;
+const GENERATED_WORLDGEN_SOURCES_PER_FRAME: usize = 289;
 const RESIDENT_LIGHT_SECTIONS: usize = RESIDENT_CHUNKS * 16;
 const RESIDENT_LIGHT_BYTES: usize = 1024 * 1024;
 const LIGHT_REBUILD_REGIONS_PER_FRAME: usize = 1;
@@ -480,6 +483,16 @@ struct PendingStreamChunkSave {
     accounted_bytes: u64,
 }
 
+struct PendingStreamChunkGeneration {
+    center: ChunkPos,
+    position: ChunkPos,
+    handle: ChunkHandle,
+    generation: PendingChunkGeneration,
+    started_us: u64,
+    slices: u32,
+    max_slice_us: u64,
+}
+
 struct CompletedStreamChunkSave {
     position: ChunkPos,
     timing: StreamChunkSaveTiming,
@@ -599,6 +612,7 @@ struct InteractiveWorld {
     stream_precommit_timing: StreamPrecommitTiming,
     region_cache: Option<CachedRegion>,
     generator: Option<LegacyOverworldGenerator>,
+    pending_stream_generation: Option<PendingStreamChunkGeneration>,
     generated_seed: Option<i64>,
     generated_paths: Option<LegacyWorldPaths>,
     pending_mesh_build: Option<PendingMeshBuild>,
@@ -922,6 +936,7 @@ impl InteractiveWorld {
                 stream_precommit_timing: StreamPrecommitTiming::default(),
                 region_cache: None,
                 generator: None,
+                pending_stream_generation: None,
                 generated_seed: None,
                 generated_paths: None,
                 pending_mesh_build: None,
@@ -1031,7 +1046,44 @@ impl InteractiveWorld {
                     }
                 }
                 let handle = chunks.request_chunk(position).map_err(chunk_error)?;
-                if let Err(error) = generator.populate_chunk_store(&mut chunks, handle, position) {
+                let generation_started = PspClock.now_micros()?;
+                let mut pending = match generator.begin_chunk_generation(position) {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        let _ = chunks.evict_clean(handle);
+                        return Err(terrain_error(error));
+                    }
+                };
+                let mut generation_slices = 0_u32;
+                let mut max_generation_slice_us = 0_u64;
+                loop {
+                    let slice_started = PspClock.now_micros()?;
+                    let complete = match generator.advance_chunk_generation(
+                        &mut pending,
+                        GENERATED_WORLDGEN_SOURCES_PER_FRAME,
+                    ) {
+                        Ok(complete) => complete,
+                        Err(error) => {
+                            let _ = chunks.evict_clean(handle);
+                            return Err(terrain_error(error));
+                        }
+                    };
+                    let slice_us = PspClock
+                        .now_micros()?
+                        .saturating_sub(slice_started);
+                    generation_slices = generation_slices.saturating_add(1);
+                    max_generation_slice_us = max_generation_slice_us.max(slice_us);
+                    if complete {
+                        break;
+                    }
+                    loading.present(
+                        renderer,
+                        "terrain",
+                        pending.processed_source_chunks(),
+                        PendingChunkGeneration::total_source_chunks(),
+                    )?;
+                }
+                if let Err(error) = generator.publish_chunk_generation(&mut chunks, handle, &pending) {
                     let _ = chunks.evict_clean(handle);
                     return Err(terrain_error(error));
                 }
@@ -1056,10 +1108,13 @@ impl InteractiveWorld {
                 log.line(
                     storage,
                     format_args!(
-                        "generation,stage=chunk_ready,seed={seed},x={},z={},sections={}",
+                        "generation,stage=chunk_ready,seed={seed},x={},z={},sections={},slices={},max_slice_us={},elapsed_us={}",
                         position.x,
                         position.z,
-                        chunks.section_count()
+                        chunks.section_count(),
+                        generation_slices,
+                        max_generation_slice_us,
+                        PspClock.now_micros()?.saturating_sub(generation_started)
                     ),
                 );
                 log.flush(storage);
@@ -1133,6 +1188,7 @@ impl InteractiveWorld {
                 stream_precommit_timing: StreamPrecommitTiming::default(),
                 region_cache,
                 generator: Some(generator),
+                pending_stream_generation: None,
                 generated_seed: Some(seed),
                 generated_paths: Some(paths),
                 pending_mesh_build: None,
@@ -1856,6 +1912,7 @@ impl InteractiveWorld {
             stream_precommit_timing: StreamPrecommitTiming::default(),
             region_cache: None,
             generator: None,
+            pending_stream_generation: None,
             generated_seed: None,
             generated_paths: None,
             pending_mesh_build: None,
@@ -2398,6 +2455,193 @@ impl InteractiveWorld {
                     ),
                 );
                 log.flush(storage);
+            }
+            if self.generator.is_some() && self.generated_paths.is_some() {
+                let pending_matches = self.pending_stream_generation.as_ref().is_some_and(
+                    |pending| {
+                        pending.center == center
+                            && pending.position == position
+                            && self.chunks.position(pending.handle).ok() == Some(position)
+                    },
+                );
+                if !pending_matches
+                    && let Some(stale) = self.pending_stream_generation.take()
+                    && self.chunks.position(stale.handle).ok() == Some(stale.position)
+                {
+                    let _ = self.chunks.evict_clean(stale.handle);
+                }
+
+                if self.pending_stream_generation.is_none() {
+                    let paths = self
+                        .generated_paths
+                        .as_ref()
+                        .ok_or_else(|| invalid_error(Operation::Open))?;
+                    let anvil_available = streaming_anvil_chunk_available(
+                        &mut self.region_cache,
+                        paths,
+                        storage,
+                        heap,
+                        position,
+                    );
+                    match anvil_available {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let handle = match self.chunks.request_chunk(position) {
+                                Ok(handle) => handle,
+                                Err(error) => {
+                                    let failure = StreamFailure::ProtectedChunk(error);
+                                    self.streaming_transition.fail(position, current_tick);
+                                    return Ok(StreamProgress {
+                                        transitioning: true,
+                                        event: Some(StreamEvent::Failed(position, failure)),
+                                    });
+                                }
+                            };
+                            let generation = match self
+                                .generator
+                                .as_mut()
+                                .ok_or_else(|| invalid_error(Operation::Open))?
+                                .begin_chunk_generation(position)
+                            {
+                                Ok(generation) => generation,
+                                Err(error) => {
+                                    let _ = self.chunks.evict_clean(handle);
+                                    let failure = StreamFailure::Generation(error);
+                                    self.streaming_transition.fail(position, current_tick);
+                                    return Ok(StreamProgress {
+                                        transitioning: true,
+                                        event: Some(StreamEvent::Failed(position, failure)),
+                                    });
+                                }
+                            };
+                            self.pending_stream_generation = Some(PendingStreamChunkGeneration {
+                                center,
+                                position,
+                                handle,
+                                generation,
+                                started_us: stream_clock.now_micros()?,
+                                slices: 0,
+                                max_slice_us: 0,
+                            });
+                        }
+                        Err(failure) => {
+                            self.streaming_transition.fail(position, current_tick);
+                            return Ok(StreamProgress {
+                                transitioning: true,
+                                event: Some(StreamEvent::Failed(position, failure)),
+                            });
+                        }
+                    }
+                }
+
+                if let Some(pending) = self.pending_stream_generation.as_mut() {
+                    let slice_started = stream_clock.now_micros()?;
+                    let complete = self
+                        .generator
+                        .as_ref()
+                        .ok_or_else(|| invalid_error(Operation::Open))?
+                        .advance_chunk_generation(
+                            &mut pending.generation,
+                            GENERATED_WORLDGEN_SOURCES_PER_FRAME,
+                        );
+                    let slice_us = stream_clock
+                        .now_micros()?
+                        .saturating_sub(slice_started);
+                    pending.slices = pending.slices.saturating_add(1);
+                    pending.max_slice_us = pending.max_slice_us.max(slice_us);
+                    match complete {
+                        Ok(false) => {
+                            return Ok(StreamProgress {
+                                transitioning: true,
+                                event: None,
+                            });
+                        }
+                        Ok(true) => {}
+                        Err(error) => {
+                            let failed = self
+                                .pending_stream_generation
+                                .take()
+                                .ok_or_else(|| invalid_error(Operation::Memory))?;
+                            let _ = self.chunks.evict_clean(failed.handle);
+                            let failure = StreamFailure::Generation(error);
+                            self.streaming_transition.fail(position, current_tick);
+                            return Ok(StreamProgress {
+                                transitioning: true,
+                                event: Some(StreamEvent::Failed(position, failure)),
+                            });
+                        }
+                    }
+
+                    let finished = self
+                        .pending_stream_generation
+                        .take()
+                        .ok_or_else(|| invalid_error(Operation::Memory))?;
+                    let elapsed_us = stream_clock
+                        .now_micros()?
+                        .saturating_sub(finished.started_us);
+                    let mut loaded_source = None;
+                    let load = {
+                        let transition = &mut self.streaming_transition;
+                        let chunks = &mut self.chunks;
+                        let chunk_handles = &mut self.chunk_handles;
+                        let generator = self
+                            .generator
+                            .as_ref()
+                            .ok_or_else(|| invalid_error(Operation::Open))?;
+                        transition.execute_load(center, position, current_tick, || {
+                            let source = complete_streaming_generated_chunk(
+                                chunks,
+                                chunk_handles,
+                                generator,
+                                heap,
+                                finished.handle,
+                                position,
+                                &finished.generation,
+                            )?;
+                            loaded_source = Some(source);
+                            Ok(())
+                        })
+                    };
+                    match load {
+                        Ok(true) => {
+                            log.line(
+                                storage,
+                                format_args!(
+                                    "generation,stage=stream_chunk_ready,x={},z={},slices={},max_slice_us={},elapsed_us={elapsed_us}",
+                                    position.x,
+                                    position.z,
+                                    finished.slices,
+                                    finished.max_slice_us
+                                ),
+                            );
+                            log.flush(storage);
+                            let source = loaded_source
+                                .ok_or_else(|| invalid_error(Operation::Memory))?;
+                            return Ok(StreamProgress {
+                                transitioning: true,
+                                event: Some(StreamEvent::Loaded { position, source }),
+                            });
+                        }
+                        Ok(false) => {
+                            self.pending_stream_generation = Some(finished);
+                            return Ok(StreamProgress {
+                                transitioning: true,
+                                event: None,
+                            });
+                        }
+                        Err(error) => {
+                            self.chunk_handles
+                                .retain(|&handle| handle != finished.handle);
+                            if self.chunks.position(finished.handle).ok() == Some(position) {
+                                let _ = self.chunks.evict_clean(finished.handle);
+                            }
+                            return Ok(StreamProgress {
+                                transitioning: true,
+                                event: Some(StreamEvent::Failed(position, error)),
+                            });
+                        }
+                    }
+                }
             }
             let mut loaded_source = None;
             let load = {
@@ -4747,6 +4991,63 @@ fn preflight_staged_window_mesh_capacity(
         return Err(allocation_error());
     }
     Ok(())
+}
+
+fn streaming_anvil_chunk_available(
+    region_cache: &mut Option<CachedRegion>,
+    paths: &LegacyWorldPaths,
+    storage: &mut PspStorage,
+    heap: &mut HeapAccounting,
+    position: ChunkPos,
+) -> Result<bool, StreamFailure> {
+    let region = position.region_and_local().0;
+    if !paths
+        .region_exists(storage, region)
+        .map_err(|error| StreamFailure::RegionFile(world_directory_error(error, Operation::Read)))?
+    {
+        return Ok(false);
+    }
+    let region_paths = paths
+        .region_paths(region)
+        .map_err(|error| StreamFailure::RegionFile(world_directory_error(error, Operation::Read)))?;
+    ensure_region_cached_at(storage, heap, region_cache, region, &region_paths)
+        .map_err(StreamFailure::RegionFile)?;
+    let region_bytes = &region_cache
+        .as_ref()
+        .ok_or_else(|| StreamFailure::RegionFile(invalid_error(Operation::Read)))?
+        .bytes();
+    region_contains_chunk(region_bytes, position).map_err(StreamFailure::RegionFile)
+}
+
+fn complete_streaming_generated_chunk(
+    chunks: &mut ChunkStore,
+    chunk_handles: &mut Vec<ChunkHandle>,
+    generator: &LegacyOverworldGenerator,
+    heap: &mut HeapAccounting,
+    handle: ChunkHandle,
+    position: ChunkPos,
+    pending: &PendingChunkGeneration,
+) -> Result<StreamChunkSource, StreamFailure> {
+    generator
+        .publish_chunk_generation(chunks, handle, pending)
+        .map_err(StreamFailure::Generation)?;
+    for state in [
+        ChunkLifecycle::Lighting,
+        ChunkLifecycle::MeshPending,
+        ChunkLifecycle::Ready,
+    ] {
+        chunks
+            .advance_lifecycle(handle, state)
+            .map_err(StreamFailure::ProtectedChunk)?;
+    }
+    rebuild_runtime_skylight_sections(chunks, &[handle], heap)
+        .map_err(StreamFailure::Lighting)?;
+    chunk_handles.push(handle);
+    let neighborhood = ready_chunk_neighborhood(chunks, chunk_handles, position)
+        .map_err(StreamFailure::Lighting)?;
+    rebuild_runtime_skylight_sections(chunks, &neighborhood, heap)
+        .map_err(StreamFailure::Lighting)?;
+    Ok(StreamChunkSource::Generated)
 }
 
 fn load_streaming_chunk(
