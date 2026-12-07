@@ -53,6 +53,24 @@ struct ValidatedBlockLightChunk {
     position: ChunkPos,
     block_sections: [Option<usize>; SECTION_COUNT],
     lighting_indices: [Option<usize>; SECTION_COUNT],
+    neighbors: CardinalChunkNeighbors,
+}
+
+#[derive(Clone, Copy)]
+struct CardinalChunkNeighbors {
+    west: Option<usize>,
+    east: Option<usize>,
+    north: Option<usize>,
+    south: Option<usize>,
+}
+
+impl CardinalChunkNeighbors {
+    const EMPTY: Self = Self {
+        west: None,
+        east: None,
+        north: None,
+        south: None,
+    };
 }
 
 /// Read/write access to a stable set of block and light arrays during a rebuild.
@@ -424,13 +442,7 @@ impl LegacyBlockLightRebuild {
                     if light > 1 {
                         for (next_x, next_y, next_z) in neighbors(x, y, z) {
                             let Some((target_chunk, target_x, target_y, target_z)) =
-                                locate_neighbor(
-                                    self.chunks[chunk_index].position,
-                                    next_x,
-                                    next_y,
-                                    next_z,
-                                    &self.chunks,
-                                )
+                                locate_neighbor(chunk_index, next_x, next_y, next_z, &self.chunks)
                             else {
                                 continue;
                             };
@@ -663,8 +675,10 @@ fn validate_chunks<C: LegacyBlockLightChunkAccess + ?Sized>(
             position,
             block_sections,
             lighting_indices,
+            neighbors: CardinalChunkNeighbors::EMPTY,
         });
     }
+    populate_chunk_neighbors(&mut validated);
     Ok((validated, queue_capacity))
 }
 
@@ -697,7 +711,7 @@ fn decode_position(encoded: usize) -> (usize, usize, usize) {
 }
 
 fn locate_neighbor(
-    source: ChunkPos,
+    source_index: usize,
     x: usize,
     y: usize,
     z: usize,
@@ -706,23 +720,61 @@ fn locate_neighbor(
     if y >= SECTION_COUNT * 16 {
         return None;
     }
-    let (chunk_x, local_x) = if x == usize::MAX {
-        (source.x.checked_sub(1)?, 15)
+    let source = loaded.get(source_index)?;
+    let crossed_x = x == usize::MAX || x >= 16;
+    let crossed_z = z == usize::MAX || z >= 16;
+    if crossed_x && crossed_z {
+        return None;
+    }
+    let (chunk_index, local_x) = if x == usize::MAX {
+        (source.neighbors.west?, 15)
     } else if x >= 16 {
-        (source.x.checked_add(1)?, 0)
+        (source.neighbors.east?, 0)
     } else {
-        (source.x, x)
+        (source_index, x)
     };
-    let (chunk_z, local_z) = if z == usize::MAX {
-        (source.z.checked_sub(1)?, 15)
+    let (z_chunk_index, local_z) = if z == usize::MAX {
+        (source.neighbors.north?, 15)
     } else if z >= 16 {
-        (source.z.checked_add(1)?, 0)
+        (source.neighbors.south?, 0)
     } else {
-        (source.z, z)
+        (source_index, z)
     };
-    let position = ChunkPos::new(chunk_x, chunk_z);
-    let chunk_index = loaded.iter().position(|chunk| chunk.position == position)?;
+    let chunk_index = if crossed_z {
+        z_chunk_index
+    } else {
+        chunk_index
+    };
     Some((chunk_index, local_x, y, local_z))
+}
+
+fn populate_chunk_neighbors(chunks: &mut [ValidatedBlockLightChunk]) {
+    for source_index in 0..chunks.len() {
+        let position = chunks[source_index].position;
+        let neighbors = CardinalChunkNeighbors {
+            west: position.x.checked_sub(1).and_then(|x| {
+                chunks
+                    .iter()
+                    .position(|chunk| chunk.position == ChunkPos::new(x, position.z))
+            }),
+            east: position.x.checked_add(1).and_then(|x| {
+                chunks
+                    .iter()
+                    .position(|chunk| chunk.position == ChunkPos::new(x, position.z))
+            }),
+            north: position.z.checked_sub(1).and_then(|z| {
+                chunks
+                    .iter()
+                    .position(|chunk| chunk.position == ChunkPos::new(position.x, z))
+            }),
+            south: position.z.checked_add(1).and_then(|z| {
+                chunks
+                    .iter()
+                    .position(|chunk| chunk.position == ChunkPos::new(position.x, z))
+            }),
+        };
+        chunks[source_index].neighbors = neighbors;
+    }
 }
 
 fn properties_for(
@@ -793,5 +845,75 @@ fn set_queued(bits: &mut [u8], position: usize, queued: bool) {
         *slot |= bit;
     } else {
         *slot &= !bit;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn validated(position: ChunkPos) -> ValidatedBlockLightChunk {
+        ValidatedBlockLightChunk {
+            position,
+            block_sections: [None; SECTION_COUNT],
+            lighting_indices: [None; SECTION_COUNT],
+            neighbors: CardinalChunkNeighbors::EMPTY,
+        }
+    }
+
+    #[test]
+    fn validated_light_window_caches_signed_cardinal_neighbor_indices() {
+        let mut chunks = vec![
+            validated(ChunkPos::new(-1, 4)),
+            validated(ChunkPos::new(0, 4)),
+            validated(ChunkPos::new(-1, 3)),
+            validated(ChunkPos::new(-2, 4)),
+            validated(ChunkPos::new(-1, 5)),
+            validated(ChunkPos::new(0, 3)),
+        ];
+
+        populate_chunk_neighbors(&mut chunks);
+
+        assert_eq!(chunks[0].neighbors.west, Some(3));
+        assert_eq!(chunks[0].neighbors.east, Some(1));
+        assert_eq!(chunks[0].neighbors.north, Some(2));
+        assert_eq!(chunks[0].neighbors.south, Some(4));
+        assert_eq!(chunks[1].neighbors.west, Some(0));
+        assert_eq!(
+            locate_neighbor(0, usize::MAX, 9, 3, &chunks),
+            Some((3, 15, 9, 3))
+        );
+        assert_eq!(
+            locate_neighbor(0, 16, 9, 3, &chunks),
+            Some((1, 0, 9, 3)),
+            "east face crossing must use the cached adjacent chunk"
+        );
+        assert_eq!(
+            locate_neighbor(0, 3, 9, usize::MAX, &chunks),
+            Some((2, 3, 9, 15))
+        );
+        assert_eq!(locate_neighbor(0, 3, 9, 16, &chunks), Some((4, 3, 9, 0)));
+        assert_eq!(locate_neighbor(0, 3, 9, 4, &chunks), Some((0, 3, 9, 4)));
+        assert_eq!(
+            locate_neighbor(0, 16, 9, usize::MAX, &chunks),
+            None,
+            "a diagonal is not one of the six face-neighbor queries"
+        );
+    }
+
+    #[test]
+    fn chunk_neighbor_precomputation_does_not_wrap_world_coordinate_edges() {
+        let mut chunks = vec![
+            validated(ChunkPos::new(i32::MIN, 0)),
+            validated(ChunkPos::new(i32::MAX, 0)),
+        ];
+
+        populate_chunk_neighbors(&mut chunks);
+
+        assert_eq!(chunks[0].neighbors.west, None);
+        assert_eq!(chunks[0].neighbors.east, None);
+        assert_eq!(chunks[1].neighbors.west, None);
+        assert_eq!(chunks[1].neighbors.east, None);
     }
 }
