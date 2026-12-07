@@ -160,6 +160,20 @@ pub enum SectionStorageKind {
     Dense,
 }
 
+/// Immutable block-state access to one resident section after its generational
+/// handles have been resolved. The reader is valid only while its store borrow
+/// remains alive.
+pub struct ResidentSectionBlockReader<'a> {
+    section: &'a Section,
+}
+
+impl ResidentSectionBlockReader<'_> {
+    /// Reads one local `(y * 16 + z) * 16 + x` state from the section.
+    pub fn block_at(&self, index: usize) -> Result<BlockState, ChunkError> {
+        self.section.block(index)
+    }
+}
+
 /// A generation worker's terminal outcome. The queue itself is cooperative and bounded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GenerationOutcome {
@@ -1098,6 +1112,27 @@ impl ChunkStore {
             return Ok(None);
         };
         Ok(Some(self.sections.storage_kind(section_handle)?))
+    }
+
+    /// Resolves a section once for a bounded sequence of resident block reads.
+    /// Returns `None` for an absent section, which is equivalent to all air.
+    /// Unlike repeated world-position queries, using the reader avoids
+    /// recalculating chunk/local coordinates and rechecking chunk handles for
+    /// every cell in the same section.
+    pub fn resident_section_block_reader(
+        &self,
+        handle: ChunkHandle,
+        section_y: u8,
+    ) -> Result<Option<ResidentSectionBlockReader<'_>>, ChunkError> {
+        if usize::from(section_y) >= SECTIONS_PER_CHUNK {
+            return Err(ChunkError::InvalidSectionY);
+        }
+        let chunk = self.chunk(handle)?;
+        let Some(section_handle) = chunk.sections[usize::from(section_y)] else {
+            return Ok(None);
+        };
+        let section = self.sections.section(section_handle)?;
+        Ok(Some(ResidentSectionBlockReader { section }))
     }
 
     pub fn resident_chunk_count(&self) -> usize {

@@ -9,10 +9,9 @@ use crate::{
 };
 use alloc::vec::Vec;
 use rustcraft_core::chunks::{
-    BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, LIGHT_NIBBLE_BYTES,
-    SECTION_BLOCK_COUNT, SECTIONS_PER_CHUNK,
+    ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, LIGHT_NIBBLE_BYTES, SECTION_BLOCK_COUNT,
+    SECTIONS_PER_CHUNK,
 };
-use rustcraft_core::world::BlockPos;
 
 /// Failure while rebuilding light for one ready resident chunk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,7 +46,6 @@ impl From<ChunkError> for ResidentBlockLightError {
 /// Owned, stable work arrays used by a cooperative resident-light rebuild.
 pub struct ResidentBlockLightWorkspace {
     handles: Vec<ChunkHandle>,
-    origins: Vec<BlockPos>,
     revisions: Vec<u64>,
     light_revisions: Vec<u64>,
     block_storage: Vec<[bool; SECTIONS_PER_CHUNK]>,
@@ -213,48 +211,50 @@ impl ResidentBlockLightRebuild {
                     }
                     let handle = self.workspace.handles[self.snapshot_chunk];
                     let section_y = self.snapshot_section_y;
-                    let index = self.snapshot_cell;
-                    let origin = self.workspace.origins[self.snapshot_chunk];
-                    let position = BlockPos::new(
-                        origin.x + (index % 16) as i32,
-                        (section_y * 16 + index / 256) as i32,
-                        origin.z + ((index / 16) % 16) as i32,
-                    );
-                    let query = chunks.resident_block(handle, position).map_err(|error| {
-                        ResidentBlockLightError::Export(ChunkExportError::Chunk(error))
-                    })?;
-                    let BlockQuery::Loaded(state) = query else {
-                        return Err(ResidentBlockLightError::Export(
-                            ChunkExportError::UnexpectedBlockQuery(query),
-                        ));
-                    };
-                    let raw = state.raw();
-                    self.seeds
-                        .as_mut()
-                        .ok_or(ResidentBlockLightError::InvalidSectionSet)?
-                        .validate_and_record(
-                            self.snapshot_chunk,
-                            section_y as u8,
-                            index,
-                            raw & 0x0fff,
-                        )
-                        .map_err(ResidentBlockLightError::Propagation)?;
-                    if raw != 0 {
-                        let legacy_id = raw & 0x0fff;
-                        let section = &mut self.workspace.block_arrays[self.snapshot_chunk]
-                            .sections[section_y];
-                        section.blocks[index] = legacy_id as u8;
-                        set_nibble(&mut section.data, index, (raw >> 12) as u8);
-                        let high_id = (legacy_id >> 8) as u8;
-                        if high_id != 0 {
-                            if section.add.is_none() {
-                                section.add = Some(zeroed(LIGHT_NIBBLE_BYTES)?);
+                    let reader = chunks
+                        .resident_section_block_reader(handle, section_y as u8)
+                        .map_err(|error| {
+                            ResidentBlockLightError::Export(ChunkExportError::Chunk(error))
+                        })?
+                        .ok_or(ResidentBlockLightError::InvalidSectionSet)?;
+                    while self.snapshot_cell < SECTION_BLOCK_COUNT
+                        && processed_operations < operation_budget
+                    {
+                        let index = self.snapshot_cell;
+                        let raw = reader
+                            .block_at(index)
+                            .map_err(|error| {
+                                ResidentBlockLightError::Export(ChunkExportError::Chunk(error))
+                            })?
+                            .raw();
+                        self.seeds
+                            .as_mut()
+                            .ok_or(ResidentBlockLightError::InvalidSectionSet)?
+                            .validate_and_record(
+                                self.snapshot_chunk,
+                                section_y as u8,
+                                index,
+                                raw & 0x0fff,
+                            )
+                            .map_err(ResidentBlockLightError::Propagation)?;
+                        if raw != 0 {
+                            let legacy_id = raw & 0x0fff;
+                            let section = &mut self.workspace.block_arrays[self.snapshot_chunk]
+                                .sections[section_y];
+                            section.blocks[index] = legacy_id as u8;
+                            set_nibble(&mut section.data, index, (raw >> 12) as u8);
+                            let high_id = (legacy_id >> 8) as u8;
+                            if high_id != 0 {
+                                if section.add.is_none() {
+                                    section.add = Some(zeroed(LIGHT_NIBBLE_BYTES)?);
+                                }
+                                set_nibble(section.add.as_mut().unwrap(), index, high_id);
                             }
-                            set_nibble(section.add.as_mut().unwrap(), index, high_id);
                         }
-                    }
 
-                    self.snapshot_cell += 1;
+                        self.snapshot_cell += 1;
+                        processed_operations += 1;
+                    }
                     if self.snapshot_cell == SECTION_BLOCK_COUNT {
                         self.snapshot_cell = 0;
                         self.snapshot_section_y += 1;
@@ -263,7 +263,6 @@ impl ResidentBlockLightRebuild {
                             self.snapshot_chunk += 1;
                         }
                     }
-                    processed_operations += 1;
                 }
                 ResidentSnapshotPhase::Light => {
                     if self.light_chunk == self.workspace.handles.len() {
@@ -413,7 +412,6 @@ impl ResidentBlockLightRebuild {
         }
         let ResidentBlockLightWorkspace {
             handles,
-            origins: _,
             revisions: _,
             light_revisions: _,
             block_storage: _,
@@ -484,11 +482,6 @@ impl ResidentBlockLightWorkspace {
         self.handles
             .capacity()
             .saturating_mul(core::mem::size_of::<ChunkHandle>())
-            .saturating_add(
-                self.origins
-                    .capacity()
-                    .saturating_mul(core::mem::size_of::<BlockPos>()),
-            )
             .saturating_add(
                 self.revisions
                     .capacity()
@@ -577,10 +570,6 @@ fn resident_block_light_workspace(
         .try_reserve_exact(handles.len())
         .map_err(|_| ResidentBlockLightError::AllocationFailed)?;
     saved_handles.extend_from_slice(handles);
-    let mut origins = Vec::new();
-    origins
-        .try_reserve_exact(handles.len())
-        .map_err(|_| ResidentBlockLightError::AllocationFailed)?;
     let mut revisions = Vec::new();
     revisions
         .try_reserve_exact(handles.len())
@@ -613,12 +602,11 @@ fn resident_block_light_workspace(
             ));
         }
         let position = chunks.position(handle)?;
-        let origin = position.block_origin().map_err(|_| {
+        position.block_origin().map_err(|_| {
             ResidentBlockLightError::Export(ChunkExportError::Chunk(
                 ChunkError::ChunkCoordinateOutOfRange,
             ))
         })?;
-        origins.push(origin);
         revisions.push(chunks.revision(handle)?);
         light_revisions.push(chunks.light_revision(handle)?);
 
@@ -660,7 +648,6 @@ fn resident_block_light_workspace(
     }
     Ok(ResidentBlockLightWorkspace {
         handles: saved_handles,
-        origins,
         revisions,
         light_revisions,
         block_storage,

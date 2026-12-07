@@ -1,5 +1,11 @@
 # RustCraft PSP status
 
+## 2026-12-07 resident BlockLight snapshot fusion — exact-build PPSSPP scope passed; PSP pending
+
+The resident BlockLight path now validates block IDs and discovers light emitters while it takes the block snapshot, avoiding the later duplicate full-cell validation pass. The standalone legacy rebuild keeps its existing validation path. Host regression tests compare the output to the current legacy implementation and cover invalid IDs and staged runtime behavior.
+
+The exact EBOOT at `dist/RustCraft-PSP-Light-Resident-Fused-20261207-r1/EBOOT.PBP` is built from `ebf649c9514ed8e235b7112f0c02059cdc94bbcf`, has SHA-256 `f49a31034495c1a76551fdbf5ca3cdb52a691e729e34b79fc61e43ac444eb27f`, and packages with `MEMSIZE=1`. In the scoped PPSSPP Anvil stream, five outgoing chunks saved, source reference regions stayed unchanged, and no guest/host errors were recorded. The run reported 92 light-wait frames / 1,886,085 operations across five jobs, compared with 220 / 4,310,917 in the previous scoped build. The aggregate stream still reports about 9.65 seconds of mesh replacement work; this is accumulated staged work and does not alone identify a single-frame hitch. No smooth-streaming or physical PSP claim is made. See the package `TESTING.md` and `docs/compat/legacy-lighting.md`.
+
 ## 2026-12-07 deferred mesh BlockLight sampling — scoped PPSSPP validation; PSP pending
 
 For ordinary block shapes, base light is now sampled only when a face is visible; special block geometry keeps its existing sampling. A host reference build of a filled 16³ stone section produced identical opaque/cutout/translucent vertices while base-light samples fell from 4,096 to 1,156. The clean PSP EBOOT is `dist/RustCraft-PSP-Mesh-Light-Lazy-20261207-r1/EBOOT.PBP` (source `b47aa84c50cd41e9d43ab417116f77289bd6a2eb`, SHA-256 `d726eb71f929d20493536ed487481dd5fe7efdbe8c797a604ce24a91fe36dc38`, `MEMSIZE=1`). Exact-EBOOT PPSSPP testing loaded the signed Anvil boundary chunk and committed the moved window with 15 rebuilt / 50 reused meshes; original source regions were unchanged. Aggregate mesh timing improved slightly, but sampled frame time did not; 400 light-wait frames remain. This is emulator evidence only. B03/D02 remain IN_PROGRESS, and physical PSP rendering/performance are unverified.
