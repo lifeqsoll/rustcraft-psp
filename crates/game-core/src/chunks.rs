@@ -278,8 +278,8 @@ pub struct ChunkStore {
 /// Fair, allocation-free selection of ready chunks that need block-light work.
 ///
 /// The caller controls the resident handle order and performs the actual
-/// lighting operation. Each returned handle advances the cursor so a busy
-/// chunk cannot starve its neighbors across frames.
+/// lighting operation. The scheduler groups dirty work by its 3×3 rebuild
+/// neighborhood; round-robin scan order breaks equal-coverage ties.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DirtyLightScheduler {
     cursor: usize,
@@ -290,8 +290,10 @@ impl DirtyLightScheduler {
         Self { cursor: 0 }
     }
 
-    /// Returns the next ready chunk with dirty light sections and advances
-    /// the round-robin cursor to the following handle.
+    /// Returns a ready dirty chunk whose 3×3 neighborhood contains the most
+    /// dirty light sections. A rebuild at this center can publish and clear
+    /// all those resident neighbors together. Equal scores preserve
+    /// round-robin order so ties continue to make progress fairly.
     pub fn next_ready_dirty_chunk(
         &mut self,
         chunks: &ChunkStore,
@@ -302,6 +304,7 @@ impl DirtyLightScheduler {
             return None;
         }
         self.cursor %= count;
+        let mut selected: Option<(usize, ChunkHandle, u16, u32)> = None;
         for offset in 0..count {
             let index = (self.cursor + offset) % count;
             let handle = handles[index];
@@ -314,10 +317,32 @@ impl DirtyLightScheduler {
             if dirty_sections == 0 {
                 continue;
             }
-            self.cursor = (index + 1) % count;
-            return Some((handle, dirty_sections));
+            let Ok(candidate) = chunks.position(handle) else {
+                continue;
+            };
+            let mut neighborhood_dirty_sections = 0_u32;
+            for &neighbor in handles {
+                if chunks.lifecycle(neighbor) != Ok(ChunkLifecycle::Ready) {
+                    continue;
+                }
+                let Ok(neighbor_position) = chunks.position(neighbor) else {
+                    continue;
+                };
+                if neighbor_position.x.abs_diff(candidate.x) <= 1
+                    && neighbor_position.z.abs_diff(candidate.z) <= 1
+                    && let Ok(dirty) = chunks.dirty_light_sections(neighbor)
+                {
+                    neighborhood_dirty_sections =
+                        neighborhood_dirty_sections.saturating_add(dirty.count_ones());
+                }
+            }
+            if selected.is_none_or(|(_, _, _, score)| neighborhood_dirty_sections > score) {
+                selected = Some((index, handle, dirty_sections, neighborhood_dirty_sections));
+            }
         }
-        None
+        let (index, handle, dirty_sections, _) = selected?;
+        self.cursor = (index + 1) % count;
+        Some((handle, dirty_sections))
     }
 }
 
