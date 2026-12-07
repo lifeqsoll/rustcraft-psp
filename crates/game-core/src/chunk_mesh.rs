@@ -1917,7 +1917,7 @@ impl<'a> MeshWorld<'a> {
         Ok(self)
     }
 
-    fn cached_chunk_index(self, position: ChunkPos) -> Option<usize> {
+    fn cached_chunk_index(&self, position: ChunkPos) -> Option<usize> {
         let dx = position.x.checked_sub(self.center_chunk.x)?;
         let dz = position.z.checked_sub(self.center_chunk.z)?;
         if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dz) {
@@ -1926,7 +1926,7 @@ impl<'a> MeshWorld<'a> {
         Some(((dz + 1) * 3 + dx + 1) as usize)
     }
 
-    fn block(self, position: BlockPos) -> BlockQuery {
+    fn block(&self, position: BlockPos) -> BlockQuery {
         if !(0..CHUNK_HEIGHT).contains(&position.y) {
             return BlockQuery::OutOfBounds;
         }
@@ -1959,7 +1959,7 @@ impl<'a> MeshWorld<'a> {
             .unwrap_or(BlockQuery::StorageError)
     }
 
-    fn packed_light_at(self, position: BlockPos) -> Result<u32, ChunkError> {
+    fn packed_light_at(&self, position: BlockPos) -> Result<u32, ChunkError> {
         if !(0..CHUNK_HEIGHT).contains(&position.y) {
             return Err(ChunkError::BlockOutOfBounds);
         }
