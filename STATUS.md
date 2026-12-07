@@ -2,7 +2,7 @@
 
 ## Current world-generation checkpoint — 2026-12-07
 
-The current runtime now applies the independent 1.5.2 cave pass and then ravine pass to newly generated chunks after surface replacement; imported Anvil chunks bypass generation and remain unchanged. A host runtime test checks the populated ChunkStore bytes against the Java combined-stage CRC at signed coordinates. The six-case carver oracle still matches all 24 stage CRCs. Structures, population, complete height acceptance and alternate dimensions remain open. This is a partial world-generation increment, not completion of E02/E03 or any release gate.
+At source commit `7b13e9acb93239f0afabbed5a15136f1aa8bd211`, the runtime applies the independent 1.5.2 cave pass and then ravine pass to newly generated chunks after surface replacement; imported Anvil chunks bypass generation. Host runtime data matches the Java combined-stage CRC at signed coordinates, and all 24 six-case stage CRCs still match. The `MEMSIZE=1` build at `dist/RustCraft-PSP-Generated-World-Carvers-20261207-r2/EBOOT.PBP` (SHA-256 `6b4b6d397b5c9d1378299c17d554e6157fb38bdd284c5245febe74399ef14445`) generated seed 3 in PPSSPP 1.20.4: 25 chunks/120 sections loaded, movement was observed, and a later sample showed 59 FPS. Initial world-ready time was 18.228 seconds after input in this emulator run, so chunk generation still needs bounded cooperative scheduling. This is not PSP hardware evidence. Structures, population, complete height acceptance and alternate dimensions remain open; E02/E03 and release gates are incomplete.
 
 ## 2026-12-07 Anvil compression profile — scoped PPSSPP save/reload pass
 
