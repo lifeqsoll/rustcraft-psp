@@ -1,8 +1,13 @@
 use rustcraft_core::blocks::BlockState;
-use rustcraft_core::chunks::{ChunkLifecycle, ChunkStore, ChunkStoreConfig, LIGHT_NIBBLE_BYTES};
+use rustcraft_core::chunks::{
+    ChunkLifecycle, ChunkStore, ChunkStoreConfig, LIGHT_NIBBLE_BYTES, SECTION_BLOCK_COUNT,
+    SECTIONS_PER_CHUNK,
+};
 use rustcraft_core::world::{BlockPos, ChunkPos};
 use rustcraft_save_anvil::{
-    ResidentBlockLightRebuild, legacy_152_block_light_properties,
+    LegacyBlockLightChunk, LegacyBlockLightRebuild, LegacyChunkBlockArrays,
+    LegacySectionBlockArrays, LegacySectionLightArrays, ResidentBlockLightRebuild,
+    export_chunk_block_arrays, legacy_152_block_light_properties,
     rebuild_resident_chunk_block_light,
 };
 
@@ -71,6 +76,129 @@ fn unsupported_registered_block_fails_before_returning_partial_lighting() {
     assert_eq!(
         chunks.section_light(handle, 0, rustcraft_core::chunks::LightChannel::Sky, 0),
         Ok(15)
+    );
+}
+
+#[test]
+fn resident_snapshot_rejects_an_invalid_block_on_its_first_bounded_step() {
+    let (mut chunks, handle) = ready_store_with(0);
+    chunks
+        .set_block(BlockPos::new(0, 0, 0), BlockState::from_raw(4095))
+        .unwrap();
+    let mut rebuild = ResidentBlockLightRebuild::new(&chunks, &[handle]).unwrap();
+
+    assert_eq!(
+        rebuild.step(&chunks, 1),
+        Err(rustcraft_save_anvil::ResidentBlockLightError::Propagation(
+            rustcraft_save_anvil::LegacyBlockLightError::UnregisteredBlockId {
+                section_y: 0,
+                block_id: 4095,
+            }
+        ))
+    );
+    assert_eq!(
+        chunks.section_light(handle, 0, rustcraft_core::chunks::LightChannel::Sky, 0),
+        Ok(15),
+        "invalid block state must fail without publishing or modifying stored light"
+    );
+}
+
+#[test]
+fn resident_snapshot_validation_matches_legacy_output_without_a_second_cell_pass() {
+    let (mut chunks, handle) = ready_store_with(50);
+    for (position, block_id) in [
+        (BlockPos::new(10, 8, 8), 89),
+        (BlockPos::new(10, 8, 9), 1),
+        (BlockPos::new(3, 3, 3), 10),
+    ] {
+        chunks
+            .set_block(position, BlockState::from_raw(block_id))
+            .unwrap();
+    }
+
+    let exported = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let blocks = LegacyChunkBlockArrays {
+        position: exported.position,
+        sections: (0..SECTIONS_PER_CHUNK)
+            .map(|section_y| {
+                exported
+                    .sections
+                    .iter()
+                    .find(|section| usize::from(section.y) == section_y)
+                    .cloned()
+                    .unwrap_or_else(|| LegacySectionBlockArrays {
+                        y: section_y as u8,
+                        blocks: vec![0; SECTION_BLOCK_COUNT],
+                        data: vec![0; LIGHT_NIBBLE_BYTES],
+                        add: None,
+                    })
+            })
+            .collect(),
+    };
+    let mut expected = (0..SECTIONS_PER_CHUNK)
+        .map(|section_y| {
+            let mut block_light = vec![0; LIGHT_NIBBLE_BYTES];
+            let mut sky_light = vec![0; LIGHT_NIBBLE_BYTES];
+            if chunks
+                .section_has_light_storage(handle, section_y as u8)
+                .unwrap()
+            {
+                chunks
+                    .copy_section_lights(handle, section_y as u8, &mut block_light, &mut sky_light)
+                    .unwrap();
+            }
+            LegacySectionLightArrays {
+                y: section_y as u8,
+                block_light,
+                sky_light,
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut reference_chunks = [LegacyBlockLightChunk::new(&blocks, &mut expected)];
+    let mut reference = LegacyBlockLightRebuild::new(reference_chunks.as_slice()).unwrap();
+    let mut legacy_operations = 0;
+    while !reference.is_complete() {
+        legacy_operations += reference
+            .step(reference_chunks.as_mut_slice(), usize::MAX)
+            .unwrap()
+            .processed_operations;
+    }
+
+    let mut resident = ResidentBlockLightRebuild::new(&chunks, &[handle]).unwrap();
+    let mut duplicate_validation_operations = 0;
+    let mut resident_operations = 0;
+    while !resident.is_complete() {
+        let progress = resident.step(&chunks, 4096).unwrap();
+        resident_operations += progress.processed_operations;
+        if progress.phase == rustcraft_save_anvil::LegacyBlockLightPhase::ValidateBlocks {
+            duplicate_validation_operations += progress.processed_operations;
+        }
+    }
+    let actual = resident.finish().unwrap();
+    let snapshot_operations = (0..SECTIONS_PER_CHUNK)
+        .filter(|&section_y| {
+            chunks
+                .section_storage_kind(handle, section_y as u8)
+                .unwrap()
+                .is_some()
+        })
+        .count()
+        * SECTION_BLOCK_COUNT
+        + (0..SECTIONS_PER_CHUNK)
+            .filter(|&section_y| {
+                chunks
+                    .section_has_light_storage(handle, section_y as u8)
+                    .unwrap()
+            })
+            .count();
+
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].sections, expected);
+    assert_eq!(duplicate_validation_operations, 0);
+    assert_eq!(
+        snapshot_operations + legacy_operations,
+        resident_operations + SECTIONS_PER_CHUNK * SECTION_BLOCK_COUNT,
+        "resident snapshot fusion removes one legacy cell-validation pass"
     );
 }
 

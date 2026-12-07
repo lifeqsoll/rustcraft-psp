@@ -67,6 +67,81 @@ pub trait LegacyBlockLightChunkAccess {
     fn lighting_arrays_mut(&mut self, chunk_index: usize) -> &mut [LegacySectionLightArrays];
 }
 
+/// Queue storage prepared while the resident adapter snapshots and validates
+/// block cells. Reusing these buffers avoids allocating a second emitter list
+/// and lets the runtime skip the later full-cell validation pass.
+pub(crate) struct LegacyBlockLightSeedBuffer {
+    chunk_count: usize,
+    queue: VecDeque<u32>,
+    queued: Vec<u8>,
+}
+
+impl LegacyBlockLightSeedBuffer {
+    pub(crate) fn new(
+        chunk_count: usize,
+        block_section_count: usize,
+    ) -> Result<Self, LegacyBlockLightError> {
+        if chunk_count > MAX_LOADED_CHUNKS {
+            return Err(LegacyBlockLightError::TooManyChunks);
+        }
+        let queue_capacity = block_section_count
+            .checked_mul(SECTION_BLOCK_COUNT)
+            .ok_or(LegacyBlockLightError::AllocationFailed)?;
+        let max_positions = chunk_count
+            .checked_mul(CELLS_PER_CHUNK)
+            .ok_or(LegacyBlockLightError::AllocationFailed)?;
+        let mut queue = VecDeque::<u32>::new();
+        queue
+            .try_reserve(queue_capacity)
+            .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
+        let queued_bytes = max_positions.div_ceil(8);
+        let mut queued = Vec::new();
+        queued
+            .try_reserve_exact(queued_bytes)
+            .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
+        queued.resize(queued_bytes, 0);
+        Ok(Self {
+            chunk_count,
+            queue,
+            queued,
+        })
+    }
+
+    pub(crate) fn validate_and_record(
+        &mut self,
+        chunk_index: usize,
+        section_y: u8,
+        block_index: usize,
+        block_id: u16,
+    ) -> Result<(), LegacyBlockLightError> {
+        if chunk_index >= self.chunk_count
+            || usize::from(section_y) >= SECTION_COUNT
+            || block_index >= SECTION_BLOCK_COUNT
+        {
+            return Err(LegacyBlockLightError::InvalidSectionSet);
+        }
+        let properties = properties_for(block_id, section_y)?;
+        if properties.light_emission != 0 {
+            if self.queue.len() == self.queue.capacity() {
+                return Err(LegacyBlockLightError::AllocationFailed);
+            }
+            let encoded = chunk_index * CELLS_PER_CHUNK
+                + usize::from(section_y) * SECTION_BLOCK_COUNT
+                + block_index;
+            self.queue.push_back(encoded as u32);
+            set_queued(&mut self.queued, encoded, true);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.queue
+            .capacity()
+            .saturating_mul(core::mem::size_of::<u32>())
+            .saturating_add(self.queued.capacity())
+    }
+}
+
 impl LegacyBlockLightChunkAccess for [LegacyBlockLightChunk<'_>] {
     fn chunk_count(&self) -> usize {
         self.len()
@@ -133,117 +208,70 @@ impl LegacyBlockLightRebuild {
     pub fn new<C: LegacyBlockLightChunkAccess + ?Sized>(
         chunks: &C,
     ) -> Result<Self, LegacyBlockLightError> {
-        let chunk_count = chunks.chunk_count();
-        if chunk_count > MAX_LOADED_CHUNKS {
-            return Err(LegacyBlockLightError::TooManyChunks);
-        }
+        let (validated, queue_capacity) = validate_chunks(chunks)?;
+        let buffers = empty_queue_buffers(chunks.chunk_count(), queue_capacity)?;
+        Ok(Self::from_parts(
+            validated,
+            buffers.0,
+            buffers.1,
+            LegacyBlockLightPhase::ValidateBlocks,
+            0,
+        ))
+    }
 
-        let mut validated = Vec::<ValidatedBlockLightChunk>::new();
-        validated
-            .try_reserve_exact(chunk_count)
-            .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
-        let mut queue_capacity = 0_usize;
-        for chunk_index in 0..chunk_count {
-            let blocks = chunks.block_arrays(chunk_index);
-            let position = blocks.position;
-            if validated.iter().any(|prior| prior.position == position) {
-                return Err(LegacyBlockLightError::DuplicateChunkPosition(position));
-            }
-            let mut block_sections = [None; SECTION_COUNT];
-            for (index, section) in blocks.sections.iter().enumerate() {
-                let section_y = usize::from(section.y);
-                if section_y >= SECTION_COUNT {
-                    return Err(LegacyBlockLightError::InvalidBlockSectionY(section.y));
-                }
-                if block_sections[section_y].is_some() {
-                    return Err(LegacyBlockLightError::DuplicateBlockSection(section.y));
-                }
-                if section.blocks.len() != SECTION_BLOCK_COUNT
-                    || section.data.len() != NIBBLE_BYTES
-                    || section
-                        .add
-                        .as_ref()
-                        .is_some_and(|array| array.len() != NIBBLE_BYTES)
-                {
-                    return Err(LegacyBlockLightError::InvalidBlockArrayLength(section.y));
-                }
-                block_sections[section_y] = Some(index);
-            }
-
-            let lighting = chunks.lighting_arrays(chunk_index);
-            let mut lighting_indices = [None; SECTION_COUNT];
-            for (index, section) in lighting.iter().enumerate() {
-                let section_y = usize::from(section.y);
-                if section_y >= SECTION_COUNT {
-                    return Err(LegacyBlockLightError::InvalidLightingSectionY(section.y));
-                }
-                if lighting_indices[section_y].is_some() {
-                    return Err(LegacyBlockLightError::DuplicateLightingSection(section.y));
-                }
-                if block_sections[section_y].is_none() {
-                    return Err(LegacyBlockLightError::UnexpectedLightingSection(section.y));
-                }
-                if section.block_light.len() != NIBBLE_BYTES
-                    || section.sky_light.len() != NIBBLE_BYTES
-                {
-                    return Err(LegacyBlockLightError::InvalidLightingArrayLength(section.y));
-                }
-                lighting_indices[section_y] = Some(index);
-            }
-            for (section_y, section) in block_sections.iter().enumerate() {
-                if section.is_some() && lighting_indices[section_y].is_none() {
-                    return Err(LegacyBlockLightError::MissingLightingSection(
-                        section_y as u8,
-                    ));
-                }
-            }
-            queue_capacity = queue_capacity
-                .checked_add(
-                    blocks
-                        .sections
-                        .len()
-                        .checked_mul(SECTION_BLOCK_COUNT)
-                        .ok_or(LegacyBlockLightError::AllocationFailed)?,
-                )
-                .ok_or(LegacyBlockLightError::AllocationFailed)?;
-            validated.push(ValidatedBlockLightChunk {
-                position,
-                block_sections,
-                lighting_indices,
-            });
-        }
-
-        let max_positions = chunk_count
+    /// Builds from emitter seeds validated while a resident snapshot was
+    /// captured. The chunk layout is still structurally validated here.
+    pub(crate) fn new_with_seeds<C: LegacyBlockLightChunkAccess + ?Sized>(
+        chunks: &C,
+        seeds: LegacyBlockLightSeedBuffer,
+    ) -> Result<Self, LegacyBlockLightError> {
+        let (validated, queue_capacity) = validate_chunks(chunks)?;
+        let queued_bytes = chunks
+            .chunk_count()
             .checked_mul(CELLS_PER_CHUNK)
-            .ok_or(LegacyBlockLightError::AllocationFailed)?;
-        let mut queue = VecDeque::<u32>::new();
-        queue
-            .try_reserve(queue_capacity)
-            .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
-        let queued_bytes = max_positions.div_ceil(8);
-        let mut queued = Vec::new();
-        queued
-            .try_reserve_exact(queued_bytes)
-            .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
-        queued.resize(queued_bytes, 0_u8);
+            .ok_or(LegacyBlockLightError::AllocationFailed)?
+            .div_ceil(8);
+        if seeds.chunk_count != chunks.chunk_count()
+            || seeds.queue.capacity() < queue_capacity
+            || seeds.queued.len() < queued_bytes
+        {
+            return Err(LegacyBlockLightError::InvalidSectionSet);
+        }
+        let seeds_remaining = seeds.queue.len();
+        let phase = if chunks.chunk_count() == 0 {
+            LegacyBlockLightPhase::Complete
+        } else {
+            LegacyBlockLightPhase::ClearLight
+        };
+        Ok(Self::from_parts(
+            validated,
+            seeds.queue,
+            seeds.queued,
+            phase,
+            seeds_remaining,
+        ))
+    }
 
-        Ok(Self {
-            chunks: validated,
+    fn from_parts(
+        chunks: Vec<ValidatedBlockLightChunk>,
+        queue: VecDeque<u32>,
+        queued: Vec<u8>,
+        phase: LegacyBlockLightPhase,
+        seeds_remaining: usize,
+    ) -> Self {
+        Self {
+            chunks,
             queue,
             queued,
-            phase: if chunk_count == 0 {
-                LegacyBlockLightPhase::Complete
-            } else {
-                LegacyBlockLightPhase::ValidateBlocks
-            },
+            phase,
             scan_chunk: 0,
             scan_section_y: 0,
             scan_cell: 0,
             clear_chunk: 0,
             clear_section_y: 0,
             clear_byte: 0,
-            seeds_remaining: 0,
-        })
+            seeds_remaining,
+        }
     }
 
     pub const fn phase(&self) -> LegacyBlockLightPhase {
@@ -554,6 +582,110 @@ pub fn rebuild_legacy_block_light_chunks(
         rebuild.step(chunks, usize::MAX)?;
     }
     Ok(())
+}
+
+fn validate_chunks<C: LegacyBlockLightChunkAccess + ?Sized>(
+    chunks: &C,
+) -> Result<(Vec<ValidatedBlockLightChunk>, usize), LegacyBlockLightError> {
+    let chunk_count = chunks.chunk_count();
+    if chunk_count > MAX_LOADED_CHUNKS {
+        return Err(LegacyBlockLightError::TooManyChunks);
+    }
+
+    let mut validated = Vec::<ValidatedBlockLightChunk>::new();
+    validated
+        .try_reserve_exact(chunk_count)
+        .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
+    let mut queue_capacity = 0_usize;
+    for chunk_index in 0..chunk_count {
+        let blocks = chunks.block_arrays(chunk_index);
+        let position = blocks.position;
+        if validated.iter().any(|prior| prior.position == position) {
+            return Err(LegacyBlockLightError::DuplicateChunkPosition(position));
+        }
+        let mut block_sections = [None; SECTION_COUNT];
+        for (index, section) in blocks.sections.iter().enumerate() {
+            let section_y = usize::from(section.y);
+            if section_y >= SECTION_COUNT {
+                return Err(LegacyBlockLightError::InvalidBlockSectionY(section.y));
+            }
+            if block_sections[section_y].is_some() {
+                return Err(LegacyBlockLightError::DuplicateBlockSection(section.y));
+            }
+            if section.blocks.len() != SECTION_BLOCK_COUNT
+                || section.data.len() != NIBBLE_BYTES
+                || section
+                    .add
+                    .as_ref()
+                    .is_some_and(|array| array.len() != NIBBLE_BYTES)
+            {
+                return Err(LegacyBlockLightError::InvalidBlockArrayLength(section.y));
+            }
+            block_sections[section_y] = Some(index);
+        }
+
+        let lighting = chunks.lighting_arrays(chunk_index);
+        let mut lighting_indices = [None; SECTION_COUNT];
+        for (index, section) in lighting.iter().enumerate() {
+            let section_y = usize::from(section.y);
+            if section_y >= SECTION_COUNT {
+                return Err(LegacyBlockLightError::InvalidLightingSectionY(section.y));
+            }
+            if lighting_indices[section_y].is_some() {
+                return Err(LegacyBlockLightError::DuplicateLightingSection(section.y));
+            }
+            if block_sections[section_y].is_none() {
+                return Err(LegacyBlockLightError::UnexpectedLightingSection(section.y));
+            }
+            if section.block_light.len() != NIBBLE_BYTES || section.sky_light.len() != NIBBLE_BYTES
+            {
+                return Err(LegacyBlockLightError::InvalidLightingArrayLength(section.y));
+            }
+            lighting_indices[section_y] = Some(index);
+        }
+        for (section_y, section) in block_sections.iter().enumerate() {
+            if section.is_some() && lighting_indices[section_y].is_none() {
+                return Err(LegacyBlockLightError::MissingLightingSection(
+                    section_y as u8,
+                ));
+            }
+        }
+        queue_capacity = queue_capacity
+            .checked_add(
+                blocks
+                    .sections
+                    .len()
+                    .checked_mul(SECTION_BLOCK_COUNT)
+                    .ok_or(LegacyBlockLightError::AllocationFailed)?,
+            )
+            .ok_or(LegacyBlockLightError::AllocationFailed)?;
+        validated.push(ValidatedBlockLightChunk {
+            position,
+            block_sections,
+            lighting_indices,
+        });
+    }
+    Ok((validated, queue_capacity))
+}
+
+fn empty_queue_buffers(
+    chunk_count: usize,
+    queue_capacity: usize,
+) -> Result<(VecDeque<u32>, Vec<u8>), LegacyBlockLightError> {
+    let max_positions = chunk_count
+        .checked_mul(CELLS_PER_CHUNK)
+        .ok_or(LegacyBlockLightError::AllocationFailed)?;
+    let mut queue = VecDeque::<u32>::new();
+    queue
+        .try_reserve(queue_capacity)
+        .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
+    let queued_bytes = max_positions.div_ceil(8);
+    let mut queued = Vec::new();
+    queued
+        .try_reserve_exact(queued_bytes)
+        .map_err(|_| LegacyBlockLightError::AllocationFailed)?;
+    queued.resize(queued_bytes, 0_u8);
+    Ok((queue, queued))
 }
 
 fn decode_position(encoded: usize) -> (usize, usize, usize) {

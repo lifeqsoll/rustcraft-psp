@@ -1,5 +1,6 @@
 //! Runtime bridge from `ChunkStore` arrays to the verified 1.5.2 block-light pass.
 
+use crate::block_light::LegacyBlockLightSeedBuffer;
 use crate::{
     ChunkExportError, LegacyBlockLightChunkAccess, LegacyBlockLightError, LegacyBlockLightPhase,
     LegacyBlockLightProgress, LegacyBlockLightRebuild, LegacyChunkBlockArrays,
@@ -94,6 +95,7 @@ impl LegacySkylightChunkAccess for ResidentBlockLightWorkspace {
 /// Cooperative rebuild that owns its snapshots until the caller commits them.
 pub struct ResidentBlockLightRebuild {
     workspace: ResidentBlockLightWorkspace,
+    seeds: Option<LegacyBlockLightSeedBuffer>,
     rebuild: Option<LegacyBlockLightRebuild>,
     skylight: Option<LegacySkylightRebuild>,
     skylight_opacity: Option<[u8; 4096]>,
@@ -137,6 +139,13 @@ impl ResidentBlockLightRebuild {
         skylight_opacity: Option<[u8; 4096]>,
     ) -> Result<Self, ResidentBlockLightError> {
         let workspace = resident_block_light_workspace(chunks, handles)?;
+        let block_section_count = workspace
+            .block_arrays
+            .iter()
+            .map(|chunk| chunk.sections.len())
+            .sum();
+        let seeds = LegacyBlockLightSeedBuffer::new(handles.len(), block_section_count)
+            .map_err(ResidentBlockLightError::Propagation)?;
         let snapshot_phase = if handles.is_empty() {
             ResidentSnapshotPhase::Complete
         } else {
@@ -144,6 +153,7 @@ impl ResidentBlockLightRebuild {
         };
         Ok(Self {
             workspace,
+            seeds: Some(seeds),
             rebuild: None,
             skylight: None,
             skylight_opacity,
@@ -179,7 +189,10 @@ impl ResidentBlockLightRebuild {
     ) -> Result<LegacyBlockLightProgress, ResidentBlockLightError> {
         self.workspace.ensure_source_current(chunks)?;
         let mut processed_operations = 0;
-        while processed_operations < operation_budget && self.rebuild.is_none() {
+        while processed_operations < operation_budget
+            && self.rebuild.is_none()
+            && !self.block_rebuild_complete
+        {
             match self.snapshot_phase {
                 ResidentSnapshotPhase::Blocks => {
                     if self.snapshot_chunk == self.workspace.handles.len() {
@@ -216,6 +229,16 @@ impl ResidentBlockLightRebuild {
                         ));
                     };
                     let raw = state.raw();
+                    self.seeds
+                        .as_mut()
+                        .ok_or(ResidentBlockLightError::InvalidSectionSet)?
+                        .validate_and_record(
+                            self.snapshot_chunk,
+                            section_y as u8,
+                            index,
+                            raw & 0x0fff,
+                        )
+                        .map_err(ResidentBlockLightError::Propagation)?;
                     if raw != 0 {
                         let legacy_id = raw & 0x0fff;
                         let section = &mut self.workspace.block_arrays[self.snapshot_chunk]
@@ -278,8 +301,12 @@ impl ResidentBlockLightRebuild {
                     processed_operations += 1;
                 }
                 ResidentSnapshotPhase::Complete => {
+                    let seeds = self
+                        .seeds
+                        .take()
+                        .ok_or(ResidentBlockLightError::InvalidSectionSet)?;
                     self.rebuild = Some(
-                        LegacyBlockLightRebuild::new(&self.workspace)
+                        LegacyBlockLightRebuild::new_with_seeds(&self.workspace, seeds)
                             .map_err(ResidentBlockLightError::Propagation)?,
                     );
                 }
@@ -355,7 +382,7 @@ impl ResidentBlockLightRebuild {
             phase: match self.snapshot_phase {
                 ResidentSnapshotPhase::Blocks => LegacyBlockLightPhase::SnapshotBlocks,
                 ResidentSnapshotPhase::Light => LegacyBlockLightPhase::SnapshotLight,
-                ResidentSnapshotPhase::Complete => LegacyBlockLightPhase::ValidateBlocks,
+                ResidentSnapshotPhase::Complete => LegacyBlockLightPhase::ClearLight,
             },
             processed_operations,
             complete: false,
@@ -371,6 +398,7 @@ impl ResidentBlockLightRebuild {
                     .as_ref()
                     .map_or(0, LegacyBlockLightRebuild::memory_bytes),
             )
+            .saturating_add(self.seeds.as_ref().map_or(0, |seeds| seeds.memory_bytes()))
             .saturating_add(
                 self.skylight
                     .as_ref()
