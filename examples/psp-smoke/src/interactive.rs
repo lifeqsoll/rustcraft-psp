@@ -3,7 +3,7 @@
 use crate::mesh_edit_queue::{MeshLightmapSnapshot, pending_mesh_should_yield_to_edit};
 use crate::render_layer_mode::RenderLayerMode;
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::{fmt, fmt::Write};
+use core::{fmt, fmt::Write, sync::atomic::{AtomicI32, Ordering}};
 
 use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, PlayerActionEdge, SemanticButton,
@@ -91,10 +91,79 @@ const MAX_EDIT_MESH_PRIORITY_SECTIONS: usize = 16;
 // edit consume extra work, and cap that extra frame time to keep input usable.
 const EDIT_MESH_Y_LAYERS_PER_FRAME: u8 = 1;
 const EDIT_MESH_PRIORITY_BUDGET_MICROS: u64 = 4_000;
-const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * 3;
-const CHUNK_MESH_VERTEX_BUDGET: usize = 8192;
+const RENDER_MESH_VERTEX_BUDGET: usize = RENDERER_VERTICES / 3 * 3;
+const CHUNK_MESH_VERTEX_BUDGET: usize = RENDER_MESH_VERTEX_BUDGET * 3;
+const CHUNK_STORE_SECTION_BYTE_BUDGET: usize = 8192;
+const WORLD_MESH_BATCHES_PER_SECTION: usize = 5;
+const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * WORLD_MESH_BATCHES_PER_SECTION;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 3;
 const RENDERER_VERTICES: usize = 8192;
+
+/// Last startup/runtime mesh failure, copied to DIAG when the app unwinds.
+/// The renderer exits immediately after startup errors, so logging only to the
+/// transient PSP debug screen loses the useful chunk/pass context.
+struct MeshFailureRecord {
+    stage: AtomicI32,
+    code: AtomicI32,
+    chunk_x: AtomicI32,
+    chunk_z: AtomicI32,
+    section_y: AtomicI32,
+    pass: AtomicI32,
+    vertices: AtomicI32,
+}
+
+static MESH_FAILURE: MeshFailureRecord = MeshFailureRecord {
+    stage: AtomicI32::new(0),
+    code: AtomicI32::new(0),
+    chunk_x: AtomicI32::new(0),
+    chunk_z: AtomicI32::new(0),
+    section_y: AtomicI32::new(0),
+    pass: AtomicI32::new(-1),
+    vertices: AtomicI32::new(0),
+};
+
+impl MeshFailureRecord {
+    fn clear(&self) {
+        self.stage.store(0, Ordering::Relaxed);
+        self.code.store(0, Ordering::Relaxed);
+        self.chunk_x.store(0, Ordering::Relaxed);
+        self.chunk_z.store(0, Ordering::Relaxed);
+        self.section_y.store(0, Ordering::Relaxed);
+        self.pass.store(-1, Ordering::Relaxed);
+        self.vertices.store(0, Ordering::Relaxed);
+    }
+
+    fn record(
+        &self,
+        stage: i32,
+        code: i32,
+        position: ChunkPos,
+        section_y: u8,
+        pass: i32,
+        vertices: usize,
+    ) {
+        self.code.store(code, Ordering::Relaxed);
+        self.chunk_x.store(position.x, Ordering::Relaxed);
+        self.chunk_z.store(position.z, Ordering::Relaxed);
+        self.section_y.store(i32::from(section_y), Ordering::Relaxed);
+        self.pass.store(pass, Ordering::Relaxed);
+        self.vertices.store(vertices.min(i32::MAX as usize) as i32, Ordering::Relaxed);
+        self.stage.store(stage, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> Option<[i32; 7]> {
+        let stage = self.stage.swap(0, Ordering::Relaxed);
+        (stage != 0).then(|| [
+            stage,
+            self.code.load(Ordering::Relaxed),
+            self.chunk_x.load(Ordering::Relaxed),
+            self.chunk_z.load(Ordering::Relaxed),
+            self.section_y.load(Ordering::Relaxed),
+            self.pass.load(Ordering::Relaxed),
+            self.vertices.load(Ordering::Relaxed),
+        ])
+    }
+}
 const RENDERER_TEXTURE_BYTES: usize = TEXTURE_ATLAS_BYTES;
 const HOTBAR_TEXTURE_WIDTH: u16 = 256;
 const HOTBAR_TEXTURE_HEIGHT: u16 = 64;
@@ -763,7 +832,7 @@ impl InteractiveWorld {
             ChunkStoreConfig::new(
                 RESIDENT_CHUNKS,
                 RESIDENT_CHUNKS * 16,
-                RESIDENT_CHUNKS * 16 * CHUNK_MESH_VERTEX_BUDGET,
+                RESIDENT_CHUNKS * 16 * CHUNK_STORE_SECTION_BYTE_BUDGET,
                 RESIDENT_CHUNKS,
             )
             .with_light_budget(RESIDENT_LIGHT_SECTIONS, RESIDENT_LIGHT_BYTES),
@@ -1678,56 +1747,57 @@ impl InteractiveWorld {
             .count();
         let new_count = section_mesh
             .as_ref()
-            .map(|mesh| {
-                usize::from(!mesh.vertices().is_empty())
-                    + usize::from(!mesh.cutout_vertices().is_empty())
-                    + usize::from(!mesh.translucent_vertices().is_empty())
-            })
+            .map(section_mesh_batch_count)
             .unwrap_or(0);
         if self.meshes.len() - old_count + new_count > SAVED_WORLD_MESHES {
             return Err(allocation_error());
         }
 
         let sort_center = section_mesh_center(position, section.section_y)?;
-        let mut replacements: [Option<WorldMesh>; 3] = core::array::from_fn(|_| None);
+        let mut replacements = Vec::new();
+        replacements
+            .try_reserve_exact(new_count)
+            .map_err(|_| allocation_error())?;
         let upload_result = (|| {
             if let Some(mesh) = section_mesh.as_ref() {
-                for (index, source_vertices, pass) in [
-                    (0, mesh.vertices(), RenderPass::Opaque),
-                    (1, mesh.cutout_vertices(), RenderPass::Cutout),
-                    (2, mesh.translucent_vertices(), RenderPass::Translucent),
+                for (source_vertices, pass) in [
+                    (mesh.vertices(), RenderPass::Opaque),
+                    (mesh.cutout_vertices(), RenderPass::Cutout),
+                    (mesh.translucent_vertices(), RenderPass::Translucent),
                 ] {
-                    if source_vertices.is_empty() {
-                        continue;
+                    for source_batch in source_vertices.chunks(RENDER_MESH_VERTEX_BUDGET) {
+                        if source_batch.is_empty() {
+                            continue;
+                        }
+                        let mut vertices = Vec::new();
+                        vertices
+                            .try_reserve_exact(source_batch.len())
+                            .map_err(|_| allocation_error())?;
+                        vertices.extend(source_batch.iter().map(|vertex| {
+                            RenderVertex::new(
+                                vertex.texture.atlas_uv(vertex.uv),
+                                vertex.color,
+                                vertex.position,
+                            )
+                        }));
+                        let vertex_count = vertices.len();
+                        let handle = renderer
+                            .upload_mesh(MeshData::new(&vertices, Some(texture), pass)?)?;
+                        replacements.push(WorldMesh {
+                            handle,
+                            chunk: section.chunk,
+                            section_y: section.section_y,
+                            vertices: vertex_count,
+                            pass,
+                            sort_center,
+                        });
                     }
-                    let mut vertices = Vec::new();
-                    vertices
-                        .try_reserve_exact(source_vertices.len())
-                        .map_err(|_| allocation_error())?;
-                    vertices.extend(source_vertices.iter().map(|vertex| {
-                        RenderVertex::new(
-                            vertex.texture.atlas_uv(vertex.uv),
-                            vertex.color,
-                            vertex.position,
-                        )
-                    }));
-                    let vertex_count = vertices.len();
-                    let handle =
-                        renderer.upload_mesh(MeshData::new(&vertices, Some(texture), pass)?)?;
-                    replacements[index] = Some(WorldMesh {
-                        handle,
-                        chunk: section.chunk,
-                        section_y: section.section_y,
-                        vertices: vertex_count,
-                        pass,
-                        sort_center,
-                    });
                 }
             }
             Ok(())
         })();
         if let Err(error) = upload_result {
-            for replacement in replacements.into_iter().flatten() {
+            for replacement in replacements {
                 renderer.release_mesh(replacement.handle)?;
             }
             return Err(error);
@@ -1742,7 +1812,7 @@ impl InteractiveWorld {
                 self.meshes.remove(index);
             }
         }
-        for replacement in replacements.into_iter().flatten() {
+        for replacement in replacements {
             self.meshes.push(replacement);
         }
         dirty.clear_priority(section);
@@ -2605,7 +2675,7 @@ fn upload_window_meshes_from_store(
             {
                 continue;
             }
-            let mesh = ChunkMesh::build_in_window_with_lightmap(
+            let mesh = match ChunkMesh::build_in_window_with_lightmap(
                 chunks,
                 chunk,
                 section_y,
@@ -2613,8 +2683,20 @@ fn upload_window_meshes_from_store(
                 window,
                 center,
                 lightmap,
-            )
-            .map_err(mesh_error)?;
+            ) {
+                Ok(mesh) => mesh,
+                Err(error) => {
+                    MESH_FAILURE.record(
+                        1,
+                        chunk_mesh_error_code(error),
+                        position,
+                        section_y,
+                        -1,
+                        0,
+                    );
+                    return Err(mesh_error(error));
+                }
+            };
             for (source_vertices, pass) in [
                 (mesh.vertices(), RenderPass::Opaque),
                 (mesh.cutout_vertices(), RenderPass::Cutout),
@@ -2630,39 +2712,95 @@ fn upload_window_meshes_from_store(
                 if source_vertices.is_empty() {
                     continue;
                 }
-                if meshes.len() == SAVED_WORLD_MESHES {
-                    return Err(allocation_error());
+                for source_batch in source_vertices.chunks(RENDER_MESH_VERTEX_BUDGET) {
+                    if meshes.len() >= SAVED_WORLD_MESHES {
+                        return Err(allocation_error());
+                    }
+                    let mut vertices = Vec::new();
+                    vertices
+                        .try_reserve_exact(source_batch.len())
+                        .map_err(|_| allocation_error())?;
+                    vertices.extend(source_batch.iter().map(|vertex| {
+                        RenderVertex::new(
+                            vertex.texture.atlas_uv(vertex.uv),
+                            vertex.color,
+                            vertex.position,
+                        )
+                    }));
+                    let vertex_count = vertices.len();
+                    let data = match MeshData::new(&vertices, Some(texture), pass) {
+                        Ok(data) => data,
+                        Err(error) => {
+                            MESH_FAILURE.record(
+                                2,
+                                0,
+                                position,
+                                section_y,
+                                render_pass_code(pass),
+                                vertex_count,
+                            );
+                            return Err(error);
+                        }
+                    };
+                    let handle = match renderer.upload_mesh(data) {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            MESH_FAILURE.record(
+                                3,
+                                error.code,
+                                position,
+                                section_y,
+                                render_pass_code(pass),
+                                vertex_count,
+                            );
+                            return Err(error);
+                        }
+                    };
+                    meshes.push(WorldMesh {
+                        handle,
+                        chunk,
+                        section_y,
+                        vertices: vertex_count,
+                        pass,
+                        sort_center: section_mesh_center(position, section_y)?,
+                    });
                 }
-                let mut vertices = Vec::new();
-                vertices
-                    .try_reserve_exact(source_vertices.len())
-                    .map_err(|_| allocation_error())?;
-                vertices.extend(source_vertices.iter().map(|vertex| {
-                    RenderVertex::new(
-                        vertex.texture.atlas_uv(vertex.uv),
-                        vertex.color,
-                        vertex.position,
-                    )
-                }));
-                let vertex_count = vertices.len();
-                let data = MeshData::new(&vertices, Some(texture), pass)?;
-                let handle = renderer.upload_mesh(data)?;
-                meshes.push(WorldMesh {
-                    handle,
-                    chunk,
-                    section_y,
-                    vertices: vertex_count,
-                    pass,
-                    sort_center: section_mesh_center(position, section_y)?,
-                });
             }
             completed_sections += 1;
             if let Some(screen) = loading.as_deref_mut() {
-                screen.present(renderer, "meshes", completed_sections, total_sections)?;
+                if let Err(error) = screen.present(renderer, "meshes", completed_sections, total_sections) {
+                    MESH_FAILURE.record(
+                        4,
+                        error.code,
+                        position,
+                        section_y,
+                        -1,
+                        completed_sections,
+                    );
+                    return Err(error);
+                }
             }
         }
     }
     Ok(())
+}
+
+fn render_pass_code(pass: RenderPass) -> i32 {
+    match pass {
+        RenderPass::Opaque => 0,
+        RenderPass::Cutout => 1,
+        RenderPass::Translucent => 2,
+    }
+}
+
+fn render_mesh_batch_count(vertex_count: usize) -> usize {
+    vertex_count.div_ceil(RENDER_MESH_VERTEX_BUDGET)
+}
+
+fn section_mesh_batch_count(mesh: &ChunkMesh) -> usize {
+    render_mesh_batch_count(mesh.vertices().len())
+        + render_mesh_batch_count(mesh.cutout_vertices().len())
+        + render_mesh_batch_count(mesh.translucent_vertices().len())
 }
 
 fn upload_window_meshes_timed(
@@ -3245,9 +3383,7 @@ fn preflight_window_meshes(
                 lightmap,
             )
             .map_err(mesh_error)?;
-            mesh_count += usize::from(!mesh.vertices().is_empty());
-            mesh_count += usize::from(!mesh.cutout_vertices().is_empty());
-            mesh_count += usize::from(!mesh.translucent_vertices().is_empty());
+            mesh_count += section_mesh_batch_count(&mesh);
             if mesh_count > SAVED_WORLD_MESHES {
                 return Err(allocation_error());
             }
@@ -3634,10 +3770,26 @@ impl RuntimeStats {
 
 /// Runs until the HOME callback or a one-second Start hold requests shutdown.
 pub fn run() -> PlatformResult<()> {
+    MESH_FAILURE.clear();
     let mut storage = PspStorage;
     let mut log = SessionLog::open(&mut storage);
     log.startup_stage(&mut storage, "run_enter");
     let result = run_loop(&mut storage, &mut log);
+    if let Some([stage, code, chunk_x, chunk_z, section_y, pass, vertices]) = MESH_FAILURE.take() {
+        log.line(
+            &mut storage,
+            format_args!(
+                "mesh_failure,stage={},code={},chunk_x={},chunk_z={},section_y={},pass={},vertices={}",
+                mesh_failure_stage_name(stage),
+                code,
+                chunk_x,
+                chunk_z,
+                section_y,
+                pass,
+                vertices
+            ),
+        );
+    }
     match result {
         Ok(()) => log.line(&mut storage, "shutdown,clean=true,reason=user_exit"),
         Err(error) => log.line(
@@ -3663,6 +3815,16 @@ pub fn run() -> PlatformResult<()> {
     }
     result?;
     log_close
+}
+
+fn mesh_failure_stage_name(stage: i32) -> &'static str {
+    match stage {
+        1 => "chunk_build",
+        2 => "mesh_contract",
+        3 => "renderer_upload",
+        4 => "progress_screen",
+        _ => "unknown",
+    }
 }
 
 fn select_creative_world(
@@ -7356,6 +7518,22 @@ fn rgba(red: u8, green: u8, blue: u8, alpha: u8) -> u32 {
 fn chunk_error(_error: ChunkError) -> PlatformError {
     invalid_error(Operation::Memory)
 }
+fn chunk_mesh_error_code(error: ChunkMeshError) -> i32 {
+    match error {
+        ChunkMeshError::ChunkNotReady => 1,
+        ChunkMeshError::Chunk(_) => 2,
+        ChunkMeshError::UnsupportedBlockState(_) => 3,
+        ChunkMeshError::UnsupportedBlockTexture(_) => 4,
+        ChunkMeshError::VertexBudgetTooLarge => 5,
+        ChunkMeshError::VertexBudgetExceeded => 6,
+        ChunkMeshError::AllocationFailed => 7,
+        ChunkMeshError::ArithmeticOverflow => 8,
+        ChunkMeshError::StorageError => 9,
+        ChunkMeshError::InvalidLayerRange => 10,
+        ChunkMeshError::SourceChanged => 11,
+    }
+}
+
 fn mesh_error(_error: ChunkMeshError) -> PlatformError {
     invalid_error(Operation::Render)
 }

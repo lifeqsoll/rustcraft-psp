@@ -27,11 +27,11 @@ const SCREEN_WIDTH: u16 = 480;
 const SCREEN_HEIGHT: u16 = 272;
 const FRAME_STRIDE: u16 = 512;
 const SURFACE_ALIGNMENT: u32 = 16;
-// The renderer can issue up to 1,212 mesh draws in one frame (world sections
-// plus overlays). Reserve 96 GE words per draw, plus setup/finish headroom.
+// The renderer can issue up to 2,012 mesh draws in one frame (batched world
+// sections plus overlays). Reserve 96 GE words per draw, plus setup/finish headroom.
 // The per-draw preflight below prevents the PSP SDK's unchecked command writer
 // from running past this allocation.
-const COMMAND_LIST_WORDS: usize = 131_072;
+const COMMAND_LIST_WORDS: usize = 212_992;
 const DRAW_COMMAND_WORD_BUDGET: usize = 96;
 const COMMAND_LIST_TAIL_WORD_BUDGET: usize = 8;
 const AUDIO_FRAMES: usize = 256;

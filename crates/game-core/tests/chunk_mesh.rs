@@ -2753,6 +2753,49 @@ fn chunk_mesh_rejects_invalid_section_and_vertex_budgets() {
 }
 
 #[test]
+fn dense_section_stays_complete_when_rendered_as_triangle_aligned_batches() {
+    const RENDER_VERTEX_LIMIT: usize = 8192;
+    const BATCH_VERTEX_LIMIT: usize = RENDER_VERTEX_LIMIT / 3 * 3;
+    const SECTION_BUILD_BUDGET: usize = BATCH_VERTEX_LIMIT * 3;
+
+    let mut chunks = store(1, 1, 64 * 1024);
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    for y in (0..16).step_by(2) {
+        for z in (0..16).step_by(2) {
+            for x in (0..16).step_by(2) {
+                chunks
+                    .set_block(BlockPos::new(x, y, z), BlockState::from_raw(1))
+                    .unwrap();
+            }
+        }
+    }
+    make_ready(&mut chunks, handle);
+
+    assert_eq!(
+        ChunkMesh::build(&chunks, handle, 0, RENDER_VERTEX_LIMIT),
+        Err(ChunkMeshError::VertexBudgetExceeded),
+        "the original one-mesh budget rejects this dense but valid section"
+    );
+    let mesh = ChunkMesh::build(&chunks, handle, 0, SECTION_BUILD_BUDGET)
+        .expect("the larger bounded section budget must preserve all visible faces");
+    let vertices = mesh.vertices();
+    assert!(vertices.len() > RENDER_VERTEX_LIMIT);
+    assert!(vertices.len() <= SECTION_BUILD_BUDGET);
+
+    let batches: Vec<_> = vertices.chunks(BATCH_VERTEX_LIMIT).collect();
+    assert!(batches.len() > 1);
+    assert!(
+        batches
+            .iter()
+            .all(|batch| { batch.len() <= RENDER_VERTEX_LIMIT && batch.len().is_multiple_of(3) })
+    );
+    assert_eq!(
+        batches.iter().map(|batch| batch.len()).sum::<usize>(),
+        vertices.len()
+    );
+}
+
+#[test]
 fn incremental_chunk_mesh_matches_full_build_across_render_passes_and_chunk_edges() {
     let mut chunks = store(2, 4, 16_384);
     let center = ChunkPos::new(0, 0);
