@@ -679,21 +679,31 @@ impl ChunkMesh {
                                 BlockShape::EMPTY
                             };
 
-                            let mut visible = [[false; 2]; 2];
-                            for v in 0..2 {
-                                for u in 0..2 {
-                                    let (negative, positive) = face.occupancy_across_plane(
-                                        shape,
-                                        neighbor_shape,
-                                        plane,
-                                        u,
-                                        v,
-                                    );
-                                    visible[v as usize][u as usize] = if face.is_positive() {
-                                        negative && !positive
-                                    } else {
-                                        !negative && positive
-                                    };
+                            let uniform_visibility = if shape.is_full() {
+                                full_cube_boundary_visibility(neighbor_shape)
+                            } else {
+                                None
+                            };
+                            if uniform_visibility == Some(false) {
+                                continue;
+                            }
+                            let mut visible = [[uniform_visibility == Some(true); 2]; 2];
+                            if uniform_visibility.is_none() {
+                                for v in 0..2 {
+                                    for u in 0..2 {
+                                        let (negative, positive) = face.occupancy_across_plane(
+                                            shape,
+                                            neighbor_shape,
+                                            plane,
+                                            u,
+                                            v,
+                                        );
+                                        visible[v as usize][u as usize] = if face.is_positive() {
+                                            negative && !positive
+                                        } else {
+                                            !negative && positive
+                                        };
+                                    }
                                 }
                             }
 
@@ -3933,9 +3943,20 @@ const fn legacy_block_is_solid_for_ambient_occlusion(id: u16) -> bool {
     )
 }
 
+#[inline]
+fn full_cube_boundary_visibility(neighbor_shape: BlockShape) -> Option<bool> {
+    if neighbor_shape.is_empty() {
+        Some(true)
+    } else if neighbor_shape.is_full() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod mesh_face_plane_tests {
-    use super::{BlockFace, BlockShape};
+    use super::{BlockFace, BlockShape, full_cube_boundary_visibility};
 
     #[test]
     fn full_shapes_visit_only_the_outer_half_cell_plane() {
@@ -3955,6 +3976,42 @@ mod mesh_face_plane_tests {
                 (*actual.start(), *actual.end()),
                 (*expected.start(), *expected.end())
             );
+        }
+    }
+
+    #[test]
+    fn full_cube_boundary_shortcuts_match_occupancy_for_all_neighbor_masks() {
+        for (face_index, face) in BlockFace::ALL.into_iter().enumerate() {
+            let plane = if face.is_positive() { 2 } else { 0 };
+            for mask in 0_u8..=u8::MAX {
+                let neighbor = BlockShape(mask);
+                let mut expected = [[false; 2]; 2];
+                for v in 0..2_u8 {
+                    for u in 0..2_u8 {
+                        let (negative, positive) =
+                            face.occupancy_across_plane(BlockShape::FULL, neighbor, plane, u, v);
+                        expected[usize::from(v)][usize::from(u)] = if face.is_positive() {
+                            negative && !positive
+                        } else {
+                            !negative && positive
+                        };
+                    }
+                }
+
+                let expected_shortcut = match mask {
+                    0 => Some(true),
+                    u8::MAX => Some(false),
+                    _ => None,
+                };
+                let actual = full_cube_boundary_visibility(neighbor);
+                assert_eq!(
+                    actual, expected_shortcut,
+                    "face={face_index} neighbor_mask={mask:#04x}"
+                );
+                if let Some(visible) = actual {
+                    assert_eq!(expected, [[visible; 2]; 2]);
+                }
+            }
         }
     }
 }
