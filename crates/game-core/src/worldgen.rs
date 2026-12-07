@@ -7,7 +7,9 @@
 
 pub mod carver;
 pub mod noise;
+pub mod population;
 pub mod terrain;
+pub mod tree;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
