@@ -667,8 +667,17 @@ struct MeshWindowContext<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum StreamChunkSource {
+    Anvil,
+    Generated,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum StreamEvent {
-    Loaded(ChunkPos),
+    Loaded {
+        position: ChunkPos,
+        source: StreamChunkSource,
+    },
     Committed {
         center: ChunkPos,
         upload: MeshUploadMeasurement,
@@ -1835,6 +1844,7 @@ impl InteractiveWorld {
     fn advance_streaming(
         &mut self,
         storage: &mut PspStorage,
+        log: &mut SessionLog,
         heap: &mut HeapAccounting,
         renderer: &mut HardwareRenderer,
         texture: rustcraft_platform_api::TextureHandle,
@@ -1899,6 +1909,18 @@ impl InteractiveWorld {
         };
 
         if let Some(position) = load_position {
+            #[cfg(feature = "diagnostic-long-log")]
+            {
+                log.line(
+                    storage,
+                    format_args!(
+                        "stream,load_begin,center_x={},center_z={},x={},z={}",
+                        center.x, center.z, position.x, position.z
+                    ),
+                );
+                log.flush(storage);
+            }
+            let mut loaded_source = None;
             let load = {
                 let transition = &mut self.streaming_transition;
                 let chunks = &mut self.chunks;
@@ -1907,7 +1929,7 @@ impl InteractiveWorld {
                 let generator = &mut self.generator;
                 let generated_paths = self.generated_paths.as_ref();
                 transition.execute_load(center, position, current_tick, || {
-                    load_streaming_chunk(
+                    let source = load_streaming_chunk(
                         chunks,
                         chunk_handles,
                         region_cache,
@@ -1915,14 +1937,17 @@ impl InteractiveWorld {
                         generated_paths,
                         (storage, heap),
                         position,
-                    )
+                    )?;
+                    loaded_source = Some(source);
+                    Ok(())
                 })
             };
             match load {
                 Ok(true) => {
+                    let source = loaded_source.ok_or_else(|| invalid_error(Operation::Memory))?;
                     return Ok(StreamProgress {
                         transitioning: true,
-                        event: Some(StreamEvent::Loaded(position)),
+                        event: Some(StreamEvent::Loaded { position, source }),
                     });
                 }
                 Ok(false) => return Err(invalid_error(Operation::Read)),
@@ -3400,7 +3425,7 @@ fn load_streaming_chunk(
     generated_paths: Option<&LegacyWorldPaths>,
     io: (&mut PspStorage, &mut HeapAccounting),
     position: ChunkPos,
-) -> Result<(), StreamFailure> {
+) -> Result<StreamChunkSource, StreamFailure> {
     let (storage, heap) = io;
     if let Some(generator) = generator.as_mut() {
         if let Some(paths) = generated_paths {
@@ -3429,7 +3454,7 @@ fn load_streaming_chunk(
                             .map_err(StreamFailure::ProtectedChunk)?;
                     }
                     chunk_handles.push(report.handle);
-                    return Ok(());
+                    return Ok(StreamChunkSource::Anvil);
                 }
             }
         }
@@ -3457,7 +3482,7 @@ fn load_streaming_chunk(
             .map_err(StreamFailure::Lighting)?;
         rebuild_runtime_skylight_sections(chunks, &neighborhood, heap)
             .map_err(StreamFailure::Lighting)?;
-        return Ok(());
+        return Ok(StreamChunkSource::Generated);
     }
 
     let region = position.region_and_local().0;
@@ -3474,7 +3499,7 @@ fn load_streaming_chunk(
                     .map_err(StreamFailure::ProtectedChunk)?;
             }
             chunk_handles.push(report.handle);
-            Ok(())
+            Ok(StreamChunkSource::Anvil)
         }
         Err(error) => {
             if let Ok(handle) = chunks.request_chunk(position) {
@@ -4911,6 +4936,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
 
         let mut streaming = world.advance_streaming(
             storage,
+            log,
             &mut heap,
             &mut renderer,
             texture,
@@ -4922,25 +4948,34 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         }
         if let Some(event) = streaming.event {
             match event {
-                StreamEvent::Loaded(position) => {
-                    if let Some(seed) = world.generated_seed {
-                        log.line(
-                            storage,
-                            format_args!(
-                                "stream,loaded=true,source=generated,seed={seed},x={},z={}",
-                                position.x, position.z
-                            ),
-                        );
-                    } else {
-                        log.line(
-                            storage,
-                            format_args!(
-                                "stream,loaded=true,source=anvil,x={},z={}",
-                                position.x, position.z
-                            ),
-                        );
+                StreamEvent::Loaded { position, source } => match source {
+                    StreamChunkSource::Anvil => log.line(
+                        storage,
+                        format_args!(
+                            "stream,loaded=true,source=anvil,x={},z={}",
+                            position.x, position.z
+                        ),
+                    ),
+                    StreamChunkSource::Generated => {
+                        if let Some(seed) = world.generated_seed {
+                            log.line(
+                                storage,
+                                format_args!(
+                                    "stream,loaded=true,source=generated,seed={seed},x={},z={}",
+                                    position.x, position.z
+                                ),
+                            );
+                        } else {
+                            log.line(
+                                storage,
+                                format_args!(
+                                    "stream,loaded=true,source=generated,x={},z={}",
+                                    position.x, position.z
+                                ),
+                            );
+                        }
                     }
-                }
+                },
                 StreamEvent::Committed { center, upload } => {
                     // The streaming transition installs meshes built from the
                     // latest store contents, so queued edits are already represented.
@@ -5201,10 +5236,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     let player_chunk = player_chunk(player.position())?;
                     if world.streaming_transition.target_center().is_none() {
                         let committed_center = world.streaming_transition.committed_center();
-                        let center = ChunkWindow::next_center_for_preload(
-                            committed_center,
-                            player_chunk,
-                        );
+                        let center =
+                            ChunkWindow::next_center_for_preload(committed_center, player_chunk);
                         world.streaming_transition.begin(center);
                     }
                     streaming.transitioning = true;
