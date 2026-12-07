@@ -1,5 +1,13 @@
 # RustCraft PSP status
 
+## 2026-12-07 cooperative Anvil append — scoped PPSSPP pass; preparation and hardware remain open
+
+Outgoing generated-chunk region payloads now write through a journaled job with a 4 KiB append budget per runtime frame. The chunk stays dirty and in `Saving` until the new record is durable and published. Existing synchronous save entry points use the same transaction path, and a partial-write failure remains recoverable from its journal.
+
+The exact PSP release EBOOT is `dist/RustCraft-PSP-Stream-WriteBudget-20261207-r1/EBOOT.PBP`, built from `0751cce71cb1bc89ea1c206aed5ed515a4b5ebc3`, SHA-256 `e9410fd9a454db3f45e49919987e2e106bea6395ac90778768f830174a9a0270`, embedded PRX SHA-256 `2aed2c8e678e895d888705d812c0ad3a4ea3bf4a83a32e224836a8ebc5303c60`, `MEMSIZE=1`. Full workspace tests, strict workspace Clippy, pinned nightly formatting/diff checks, and the PSP release package passed.
+
+The exact EBOOT passed a scoped PPSSPP test on an isolated copy of the seed-3 Anvil world: incoming chunk `(-3,0)` loaded from Anvil, center `(-1,0)` committed, all five outgoing chunks saved, no guest/host error markers appeared, and original reference region hashes remained unchanged. The append stage totals about 23.4 ms per chunk across frames. Chunk NBT construction remains about 49–51 ms and region record preparation about 52.6–53.8 ms synchronously; the full transition was 10.665 s with 9.645 s accumulated mesh replacement and one sampled frame of 200.2 ms. This is not evidence of smooth overall streaming. PPSSPP only; physical PSP-3000 behavior is unverified. B03, C02, D02 and A05 remain open.
+
 ## 2026-12-07 resident section reader — scoped lighting reduction repeated in PPSSPP; stream hitch remains
 
 The BlockLight snapshot path now resolves a chunk section once per bounded batch instead of recalculating world coordinates and rechecking chunk handles for every block. Cell budgets, block validation and legacy light output are unchanged. Dense and compacted-palette reader cases pass host tests.
