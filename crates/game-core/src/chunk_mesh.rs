@@ -633,7 +633,7 @@ impl ChunkMesh {
                     let ao_enabled = legacy_ambient_occlusion_applies_to_shape(block_id, shape);
 
                     for face in BlockFace::ALL {
-                        for plane in face.planes() {
+                        for plane in face.planes_for_shape(shape) {
                             let neighbor_shape = if face.is_boundary_plane(plane) {
                                 let (dx, dy, dz) = face.offset();
                                 let neighbor = block
@@ -3656,6 +3656,15 @@ impl BlockFace {
         if self.is_positive() { 1..=2 } else { 0..=1 }
     }
 
+    const fn planes_for_shape(self, shape: BlockShape) -> core::ops::RangeInclusive<u8> {
+        if shape.is_full() {
+            let boundary = if self.is_positive() { 2 } else { 0 };
+            boundary..=boundary
+        } else {
+            self.planes()
+        }
+    }
+
     const fn is_boundary_plane(self, plane: u8) -> bool {
         if self.is_positive() {
             plane == 2
@@ -3922,6 +3931,32 @@ const fn legacy_block_is_solid_for_ambient_occlusion(id: u16) -> bool {
             | 155
             | 158
     )
+}
+
+#[cfg(test)]
+mod mesh_face_plane_tests {
+    use super::{BlockFace, BlockShape};
+
+    #[test]
+    fn full_shapes_visit_only_the_outer_half_cell_plane() {
+        for face in BlockFace::ALL {
+            let planes = face.planes_for_shape(BlockShape::FULL);
+            let boundary = if face.is_positive() { 2 } else { 0 };
+            assert_eq!((*planes.start(), *planes.end()), (boundary, boundary));
+        }
+    }
+
+    #[test]
+    fn partial_shapes_keep_the_original_plane_range() {
+        for face in BlockFace::ALL {
+            let actual = face.planes_for_shape(BlockShape::LOWER_SLAB);
+            let expected = face.planes();
+            assert_eq!(
+                (*actual.start(), *actual.end()),
+                (*expected.start(), *expected.end())
+            );
+        }
+    }
 }
 
 #[cfg(test)]
