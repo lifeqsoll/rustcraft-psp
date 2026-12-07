@@ -30,3 +30,8 @@ No gameplay compatibility is currently claimed. A host test, emulator run, or so
 ### 2026-12-07 streaming cache-hit measurement
 
 The exact `ea89713` `MEMSIZE=1` EBOOT was exercised in PPSSPP 1.20.4 against a copied seed-3 Anvil world. Five streamed outgoing saves committed and updated the resident region cache; original reference regions remained byte-identical. Matching-region setup measured 0.349–0.406 ms versus 16.096–16.387 ms in the previous controlled run, while cold-region setup remained about 52.6 ms. Transition advance remained 10.508 s with 9.646 s mesh replacement and 88 light-wait frames. This is a scoped emulator result, not complete streaming acceptance or physical PSP evidence.
+
+
+### 2026-12-07 resident-section chunk-save optimization
+
+A clean `MEMSIZE=1` EBOOT was tested on PPSSPP 1.20.4 using a copied seed-3 Anvil world. Switching the save exporter to a resolved section reader and skipping absent sections reduced the measured combined chunk-build stage from 50.209 ms mean to 17.564 ms mean across five outgoing chunks (65.02%). Five saves/cache updates completed with unchanged source-region hashes. Region-plan preparation remained about 26.9 ms per chunk; full transition remains about 10.35 s with mesh replacement around 9.65 s. Emulator-only evidence; physical PSP remains unverified.
