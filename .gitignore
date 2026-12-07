@@ -4,6 +4,7 @@
 /dist/
 __pycache__/
 /.agent-private/
+/examples/psp-smoke/.agent-private/
 /.reference/
 /.local/
 /.user-assets/
