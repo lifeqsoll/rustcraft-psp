@@ -107,3 +107,85 @@ fn octave_noise_2d_regions_match_152_reference_bits() {
     }
     assert_eq!(count, 6);
 }
+
+#[test]
+fn octave_noise_x_slices_are_bit_identical_to_full_regions() {
+    for (origin_x, origin_y, origin_z, size_x, size_y, size_z, scales) in [
+        (
+            -37,
+            -2,
+            91,
+            5,
+            17,
+            5,
+            [684.412 / 80.0, 684.412 / 160.0, 684.412 / 80.0],
+        ),
+        (-16, 0, -28, 5, 17, 5, [684.412, 684.412, 684.412]),
+        (4097, 10, -8193, 16, 1, 16, [0.0625, 1.0, 0.0625]),
+    ] {
+        let mut random = JavaRandom::new(-987_654_321);
+        let noise = OctaveNoise::new(&mut random, 16).unwrap();
+        let full = noise
+            .generate_region_3d(
+                origin_x, origin_y, origin_z, size_x, size_y, size_z, scales[0], scales[1],
+                scales[2],
+            )
+            .unwrap();
+        let mut sliced = vec![0.0; full.len()];
+        for x in 0..size_x {
+            let slice_len = size_y * size_z;
+            noise
+                .generate_region_3d_x_slice_into(
+                    origin_x,
+                    origin_y,
+                    origin_z,
+                    size_x,
+                    x,
+                    size_y,
+                    size_z,
+                    scales[0],
+                    scales[1],
+                    scales[2],
+                    &mut sliced[x * slice_len..(x + 1) * slice_len],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            sliced
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            full.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
+        );
+
+        let mut columns = vec![0.0; full.len()];
+        for x in 0..size_x {
+            for z in 0..size_z {
+                let column_start = (x * size_z + z) * size_y;
+                noise
+                    .generate_region_3d_xz_column_into(
+                        origin_x,
+                        origin_y,
+                        origin_z,
+                        size_x,
+                        x,
+                        size_y,
+                        size_z,
+                        z,
+                        scales[0],
+                        scales[1],
+                        scales[2],
+                        &mut columns[column_start..column_start + size_y],
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            columns
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            full.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
+        );
+    }
+}

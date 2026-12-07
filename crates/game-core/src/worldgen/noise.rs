@@ -15,6 +15,7 @@ pub enum NoiseGenerationError {
     InvalidOctaveCount,
     AreaTooLarge,
     AllocationFailed,
+    InvalidRegionSlice,
 }
 
 /// Minecraft's permutation-table improved noise, initialized from Java RNG state.
@@ -350,6 +351,124 @@ impl OctaveNoise {
         }
 
         Ok(output)
+    }
+
+    /// Fills one x-major plane of a 3-D region using the same coordinates and
+    /// octave order as [`Self::generate_region_3d`]. The output is z-major,
+    /// then y, and must contain exactly `size_y * size_z` samples.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_region_3d_x_slice_into(
+        &self,
+        origin_x: i32,
+        origin_y: i32,
+        origin_z: i32,
+        size_x: usize,
+        x_index: usize,
+        size_y: usize,
+        size_z: usize,
+        scale_x: f64,
+        scale_y: f64,
+        scale_z: f64,
+        output: &mut [f64],
+    ) -> Result<(), NoiseGenerationError> {
+        let plane_len = size_y
+            .checked_mul(size_z)
+            .filter(|length| *length <= MAX_NOISE_SAMPLES)
+            .ok_or(NoiseGenerationError::AreaTooLarge)?;
+        let sample_count = size_x
+            .checked_mul(plane_len)
+            .filter(|length| *length <= MAX_NOISE_SAMPLES)
+            .ok_or(NoiseGenerationError::AreaTooLarge)?;
+        if x_index >= size_x || output.len() != plane_len || sample_count == 0 {
+            return Err(NoiseGenerationError::InvalidRegionSlice);
+        }
+        output.fill(0.0);
+
+        let mut frequency = 1.0;
+        for octave in &self.octaves {
+            let x = f64::from(origin_x) * frequency * scale_x;
+            let y = f64::from(origin_y) * frequency * scale_y;
+            let z = f64::from(origin_z) * frequency * scale_z;
+            let x_floor = libm::floor(x) as i64;
+            let z_floor = libm::floor(z) as i64;
+            let x_base = x - x_floor as f64 + (x_floor % 16_777_216) as f64;
+            let z_base = z - z_floor as f64 + (z_floor % 16_777_216) as f64;
+            let x_step = scale_x * frequency;
+            let slice_x = x_base + x_index as f64 * x_step;
+            octave.add_region_3d(
+                output,
+                slice_x,
+                y,
+                z_base,
+                1,
+                size_y,
+                size_z,
+                x_step,
+                scale_y * frequency,
+                scale_z * frequency,
+                1.0 / frequency,
+            );
+            frequency /= 2.0;
+        }
+
+        Ok(())
+    }
+
+    /// Fills one x/z column of a 3-D region, retaining its full-region noise
+    /// coordinates. The output contains the column's Y samples in order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_region_3d_xz_column_into(
+        &self,
+        origin_x: i32,
+        origin_y: i32,
+        origin_z: i32,
+        size_x: usize,
+        x_index: usize,
+        size_y: usize,
+        size_z: usize,
+        z_index: usize,
+        scale_x: f64,
+        scale_y: f64,
+        scale_z: f64,
+        output: &mut [f64],
+    ) -> Result<(), NoiseGenerationError> {
+        let sample_count = size_x
+            .checked_mul(size_y)
+            .and_then(|count| count.checked_mul(size_z))
+            .filter(|count| *count <= MAX_NOISE_SAMPLES)
+            .ok_or(NoiseGenerationError::AreaTooLarge)?;
+        if x_index >= size_x || z_index >= size_z || output.len() != size_y || sample_count == 0 {
+            return Err(NoiseGenerationError::InvalidRegionSlice);
+        }
+        output.fill(0.0);
+
+        let mut frequency = 1.0;
+        for octave in &self.octaves {
+            let x = f64::from(origin_x) * frequency * scale_x;
+            let y = f64::from(origin_y) * frequency * scale_y;
+            let z = f64::from(origin_z) * frequency * scale_z;
+            let x_floor = libm::floor(x) as i64;
+            let z_floor = libm::floor(z) as i64;
+            let x_base = x - x_floor as f64 + (x_floor % 16_777_216) as f64;
+            let z_base = z - z_floor as f64 + (z_floor % 16_777_216) as f64;
+            let x_step = scale_x * frequency;
+            let z_step = scale_z * frequency;
+            octave.add_region_3d(
+                output,
+                x_base + x_index as f64 * x_step,
+                y,
+                z_base + z_index as f64 * z_step,
+                1,
+                size_y,
+                1,
+                x_step,
+                scale_y * frequency,
+                z_step,
+                1.0 / frequency,
+            );
+            frequency /= 2.0;
+        }
+        Ok(())
     }
 
     /// Generates the original 1.5.2 two-dimensional Perlin region.

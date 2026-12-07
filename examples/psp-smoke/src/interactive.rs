@@ -1061,12 +1061,6 @@ impl InteractiveWorld {
                 let mut generation_slices = 0_u32;
                 let mut max_generation_slice_us = 0_u64;
                 let mut total_generation_slice_us = 0_u64;
-                loading.present(
-                    renderer,
-                    "terrain",
-                    pending.processed_work_units(),
-                    PendingChunkGeneration::total_work_units(),
-                )?;
                 loop {
                     let slice_started = PspClock.now_micros()?;
                     let complete = match generator.advance_chunk_generation(
@@ -1088,12 +1082,6 @@ impl InteractiveWorld {
                     if complete {
                         break;
                     }
-                    loading.present(
-                        renderer,
-                        "terrain",
-                        pending.processed_work_units(),
-                        PendingChunkGeneration::total_work_units(),
-                    )?;
                 }
                 let publish_started = PspClock.now_micros()?;
                 if let Err(error) = generator.publish_chunk_generation(&mut chunks, handle, &pending) {

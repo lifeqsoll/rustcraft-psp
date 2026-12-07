@@ -19,6 +19,11 @@ const CHUNK_EDGE: usize = 16;
 const BASE_CHUNK_BLOCKS: usize = CHUNK_EDGE * CHUNK_EDGE * LEGACY_BASE_CHUNK_HEIGHT;
 const BASE_INTERPOLATION_WORK: usize = (TERRAIN_WIDTH - 1) * (TERRAIN_WIDTH - 1) * 16;
 const SURFACE_REPLACEMENT_WORK: usize = CHUNK_EDGE * CHUNK_EDGE;
+const DENSITY_GRID_SAMPLES: usize = TERRAIN_WIDTH * TERRAIN_HEIGHT * TERRAIN_WIDTH;
+const DENSITY_COLUMNS: usize = TERRAIN_WIDTH * TERRAIN_WIDTH;
+const DENSITY_NOISE_WORK: usize = DENSITY_COLUMNS * 4;
+const DENSITY_PREPARATION_WORK: usize = DENSITY_NOISE_WORK + DENSITY_COLUMNS;
+const SURFACE_NOISE_WORK: usize = CHUNK_EDGE;
 const SEA_LEVEL: usize = 63;
 const AIR_ID: u8 = 0;
 const STONE_ID: u8 = 1;
@@ -122,7 +127,52 @@ pub enum TerrainGenerationError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DensityGenerationPass {
+    DepthNoise,
+    TerrainNoise,
+    MinLimitNoise,
+    MaxLimitNoise,
+    Compose,
+    Complete,
+}
+
+#[derive(Debug)]
+struct PendingDensityMap {
+    origin_x: i32,
+    origin_z: i32,
+    biome_ids: Vec<u8>,
+    biome_weights: [f32; 25],
+    depth_noise: Vec<f64>,
+    terrain_noise: Vec<f64>,
+    min_limit: Vec<f64>,
+    max_limit: Vec<f64>,
+    density: Vec<f64>,
+    pass: DensityGenerationPass,
+    cursor: usize,
+}
+
+impl PendingDensityMap {
+    fn is_complete(&self) -> bool {
+        self.pass == DensityGenerationPass::Complete
+            || (self.pass == DensityGenerationPass::Compose && self.cursor == DENSITY_COLUMNS)
+    }
+
+    fn processed_work_units(&self) -> usize {
+        match self.pass {
+            DensityGenerationPass::DepthNoise => self.cursor,
+            DensityGenerationPass::TerrainNoise => DENSITY_COLUMNS + self.cursor,
+            DensityGenerationPass::MinLimitNoise => DENSITY_COLUMNS * 2 + self.cursor,
+            DensityGenerationPass::MaxLimitNoise => DENSITY_COLUMNS * 3 + self.cursor,
+            DensityGenerationPass::Compose => DENSITY_NOISE_WORK + self.cursor,
+            DensityGenerationPass::Complete => DENSITY_PREPARATION_WORK,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ChunkGenerationPass {
+    Density,
+    SurfaceNoise,
     BaseTerrain,
     Surface,
     Caves,
@@ -137,7 +187,7 @@ pub struct PendingChunkGeneration {
     position: ChunkPos,
     blocks: Vec<u8>,
     biome_ids: Vec<u8>,
-    density: Vec<f64>,
+    density: PendingDensityMap,
     surface_noise: Vec<f64>,
     surface_random: JavaRandom,
     pass: ChunkGenerationPass,
@@ -149,13 +199,31 @@ impl PendingChunkGeneration {
     pub fn processed_work_units(&self) -> usize {
         let per_pass = Self::source_chunks_per_pass();
         match self.pass {
-            ChunkGenerationPass::BaseTerrain => self.source_cursor,
-            ChunkGenerationPass::Surface => BASE_INTERPOLATION_WORK + self.source_cursor,
+            ChunkGenerationPass::Density => self.density.processed_work_units(),
+            ChunkGenerationPass::SurfaceNoise => DENSITY_PREPARATION_WORK + self.source_cursor,
+            ChunkGenerationPass::BaseTerrain => {
+                DENSITY_PREPARATION_WORK + SURFACE_NOISE_WORK + self.source_cursor
+            }
+            ChunkGenerationPass::Surface => {
+                DENSITY_PREPARATION_WORK
+                    + SURFACE_NOISE_WORK
+                    + BASE_INTERPOLATION_WORK
+                    + self.source_cursor
+            }
             ChunkGenerationPass::Caves => {
-                BASE_INTERPOLATION_WORK + SURFACE_REPLACEMENT_WORK + self.source_cursor
+                DENSITY_PREPARATION_WORK
+                    + SURFACE_NOISE_WORK
+                    + BASE_INTERPOLATION_WORK
+                    + SURFACE_REPLACEMENT_WORK
+                    + self.source_cursor
             }
             ChunkGenerationPass::Ravines => {
-                BASE_INTERPOLATION_WORK + SURFACE_REPLACEMENT_WORK + per_pass + self.source_cursor
+                DENSITY_PREPARATION_WORK
+                    + SURFACE_NOISE_WORK
+                    + BASE_INTERPOLATION_WORK
+                    + SURFACE_REPLACEMENT_WORK
+                    + per_pass
+                    + self.source_cursor
             }
             ChunkGenerationPass::Complete => Self::total_work_units(),
         }
@@ -164,7 +232,11 @@ impl PendingChunkGeneration {
     /// Total bounded work units across all generation stages.
     pub const fn total_work_units() -> usize {
         let side = (CARVER_RANGE as usize) * 2 + 1;
-        BASE_INTERPOLATION_WORK + SURFACE_REPLACEMENT_WORK + side * side * 2
+        DENSITY_PREPARATION_WORK
+            + SURFACE_NOISE_WORK
+            + BASE_INTERPOLATION_WORK
+            + SURFACE_REPLACEMENT_WORK
+            + side * side * 2
     }
 
     /// Returns whether all historical source windows have been applied.
@@ -228,7 +300,6 @@ pub struct LegacyOverworldGenerator {
     max_limit_noise: OctaveNoise,
     terrain_noise: OctaveNoise,
     surface_noise: OctaveNoise,
-    scale_noise: OctaveNoise,
     depth_noise: OctaveNoise,
     carver: LegacyOverworldCarver,
 }
@@ -242,7 +313,7 @@ impl LegacyOverworldGenerator {
         let terrain_noise = OctaveNoise::new(&mut random, 8)?;
         // Surface noise is constructed between the terrain and density stacks.
         let surface_noise = OctaveNoise::new(&mut random, 4)?;
-        let scale_noise = OctaveNoise::new(&mut random, 10)?;
+        let _scale_noise = OctaveNoise::new(&mut random, 10)?;
         let depth_noise = OctaveNoise::new(&mut random, 16)?;
         let _forest_noise = OctaveNoise::new(&mut random, 8)?;
         let carver = LegacyOverworldCarver::new()?;
@@ -254,7 +325,6 @@ impl LegacyOverworldGenerator {
             max_limit_noise,
             terrain_noise,
             surface_noise,
-            scale_noise,
             depth_noise,
             carver,
         })
@@ -266,29 +336,173 @@ impl LegacyOverworldGenerator {
         chunk_x: i32,
         chunk_z: i32,
     ) -> Result<TerrainDensityMap, TerrainGenerationError> {
-        let biome_x = chunk_x.wrapping_mul(4).wrapping_sub(2);
-        let biome_z = chunk_z.wrapping_mul(4).wrapping_sub(2);
+        let mut pending = self.begin_density_map(chunk_x, chunk_z)?;
+        while !pending.is_complete() {
+            self.advance_density_map(&mut pending, usize::MAX)?;
+        }
+        Ok(TerrainDensityMap {
+            biome_ids: pending.biome_ids,
+            biome_weights: pending.biome_weights,
+            density: pending.density,
+        })
+    }
+
+    fn begin_density_map(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<PendingDensityMap, TerrainGenerationError> {
         let biome_ids = self.biome_source.biome_ids(
             BiomeQuery::Noise,
-            biome_x,
-            biome_z,
+            chunk_x.wrapping_mul(4).wrapping_sub(2),
+            chunk_z.wrapping_mul(4).wrapping_sub(2),
             TERRAIN_WIDTH + BIOME_BORDER,
             TERRAIN_WIDTH + BIOME_BORDER,
         )?;
-        let density = self.generate_density(
-            &biome_ids,
-            chunk_x.wrapping_mul(4),
-            chunk_z.wrapping_mul(4),
-            TERRAIN_WIDTH,
-            TERRAIN_HEIGHT,
-            TERRAIN_WIDTH,
-        )?;
-        let biome_weights = build_biome_weights();
-        Ok(TerrainDensityMap {
+        Ok(PendingDensityMap {
+            origin_x: chunk_x.wrapping_mul(4),
+            origin_z: chunk_z.wrapping_mul(4),
             biome_ids,
-            biome_weights,
-            density,
+            biome_weights: build_biome_weights(),
+            depth_noise: zeroed_noise_area(TERRAIN_WIDTH, 1, TERRAIN_WIDTH)?,
+            terrain_noise: zeroed_noise_area(TERRAIN_WIDTH, TERRAIN_HEIGHT, TERRAIN_WIDTH)?,
+            min_limit: zeroed_noise_area(TERRAIN_WIDTH, TERRAIN_HEIGHT, TERRAIN_WIDTH)?,
+            max_limit: zeroed_noise_area(TERRAIN_WIDTH, TERRAIN_HEIGHT, TERRAIN_WIDTH)?,
+            density: zeroed_noise_area(TERRAIN_WIDTH, TERRAIN_HEIGHT, TERRAIN_WIDTH)?,
+            pass: DensityGenerationPass::DepthNoise,
+            cursor: 0,
         })
+    }
+
+    /// Advances density-noise inputs by X/Z columns, then composes density columns.
+    /// Returns the number of bounded work units consumed.
+    fn advance_density_map(
+        &self,
+        pending: &mut PendingDensityMap,
+        work_budget: usize,
+    ) -> Result<usize, TerrainGenerationError> {
+        let mut remaining = work_budget;
+        let mut processed = 0;
+        while remaining > 0 {
+            let stage_work = match pending.pass {
+                DensityGenerationPass::DepthNoise
+                | DensityGenerationPass::TerrainNoise
+                | DensityGenerationPass::MinLimitNoise
+                | DensityGenerationPass::MaxLimitNoise => DENSITY_COLUMNS,
+                DensityGenerationPass::Compose => DENSITY_COLUMNS,
+                DensityGenerationPass::Complete => break,
+            };
+            if pending.cursor == stage_work {
+                pending.pass = match pending.pass {
+                    DensityGenerationPass::DepthNoise => DensityGenerationPass::TerrainNoise,
+                    DensityGenerationPass::TerrainNoise => DensityGenerationPass::MinLimitNoise,
+                    DensityGenerationPass::MinLimitNoise => DensityGenerationPass::MaxLimitNoise,
+                    DensityGenerationPass::MaxLimitNoise => DensityGenerationPass::Compose,
+                    DensityGenerationPass::Compose => DensityGenerationPass::Complete,
+                    DensityGenerationPass::Complete => break,
+                };
+                pending.cursor = 0;
+                continue;
+            }
+
+            let x_index = pending.cursor / TERRAIN_WIDTH;
+            let z_index = pending.cursor % TERRAIN_WIDTH;
+            let noise_result = match pending.pass {
+                DensityGenerationPass::DepthNoise => {
+                    let start = pending.cursor;
+                    self.depth_noise.generate_region_3d_xz_column_into(
+                        pending.origin_x,
+                        10,
+                        pending.origin_z,
+                        TERRAIN_WIDTH,
+                        x_index,
+                        1,
+                        TERRAIN_WIDTH,
+                        z_index,
+                        200.0,
+                        1.0,
+                        200.0,
+                        &mut pending.depth_noise[start..start + 1],
+                    )
+                }
+                DensityGenerationPass::TerrainNoise => {
+                    let start = pending.cursor * TERRAIN_HEIGHT;
+                    self.terrain_noise.generate_region_3d_xz_column_into(
+                        pending.origin_x,
+                        0,
+                        pending.origin_z,
+                        TERRAIN_WIDTH,
+                        x_index,
+                        TERRAIN_HEIGHT,
+                        TERRAIN_WIDTH,
+                        z_index,
+                        684.412 / 80.0,
+                        684.412 / 160.0,
+                        684.412 / 80.0,
+                        &mut pending.terrain_noise[start..start + TERRAIN_HEIGHT],
+                    )
+                }
+                DensityGenerationPass::MinLimitNoise => {
+                    let start = pending.cursor * TERRAIN_HEIGHT;
+                    self.min_limit_noise.generate_region_3d_xz_column_into(
+                        pending.origin_x,
+                        0,
+                        pending.origin_z,
+                        TERRAIN_WIDTH,
+                        x_index,
+                        TERRAIN_HEIGHT,
+                        TERRAIN_WIDTH,
+                        z_index,
+                        684.412,
+                        684.412,
+                        684.412,
+                        &mut pending.min_limit[start..start + TERRAIN_HEIGHT],
+                    )
+                }
+                DensityGenerationPass::MaxLimitNoise => {
+                    let start = pending.cursor * TERRAIN_HEIGHT;
+                    self.max_limit_noise.generate_region_3d_xz_column_into(
+                        pending.origin_x,
+                        0,
+                        pending.origin_z,
+                        TERRAIN_WIDTH,
+                        x_index,
+                        TERRAIN_HEIGHT,
+                        TERRAIN_WIDTH,
+                        z_index,
+                        684.412,
+                        684.412,
+                        684.412,
+                        &mut pending.max_limit[start..start + TERRAIN_HEIGHT],
+                    )
+                }
+                DensityGenerationPass::Compose => {
+                    let local_x = pending.cursor / TERRAIN_WIDTH;
+                    let local_z = pending.cursor % TERRAIN_WIDTH;
+                    write_density_column(
+                        &pending.biome_ids,
+                        &pending.biome_weights,
+                        &pending.depth_noise,
+                        &pending.terrain_noise,
+                        &pending.min_limit,
+                        &pending.max_limit,
+                        &mut pending.density,
+                        local_x,
+                        local_z,
+                    )?;
+                    pending.cursor += 1;
+                    remaining -= 1;
+                    processed += 1;
+                    continue;
+                }
+                DensityGenerationPass::Complete => break,
+            };
+            noise_result?;
+            pending.cursor += 1;
+            remaining -= 1;
+            processed += 1;
+        }
+        Ok(processed)
     }
 
     /// Interpolates the original 5×17×5 density lattice into a 16×16×128
@@ -398,8 +612,9 @@ impl LegacyOverworldGenerator {
         Ok((blocks, block_biomes))
     }
 
-    /// Starts the terrain work job. Density sampling is prepared once; base
-    /// interpolation, surface replacement, and both carvers advance in slices.
+    /// Starts terrain generation without synchronously building large noise
+    /// regions. Density, surface noise, terrain, surface, and carvers advance
+    /// through bounded work units.
     pub fn begin_chunk_generation(
         &mut self,
         position: ChunkPos,
@@ -407,21 +622,9 @@ impl LegacyOverworldGenerator {
         position
             .block_origin()
             .map_err(|_| TerrainGenerationError::Chunk(ChunkError::ChunkCoordinateOutOfRange))?;
-        let density_map = self.density_map_for_chunk(position.x, position.z)?;
+        let density = self.begin_density_map(position.x, position.z)?;
         let biome_ids = self.biome_ids_for_chunk(position.x, position.z)?;
-        let block_origin_x = position.x.wrapping_mul(CHUNK_EDGE as i32);
-        let block_origin_z = position.z.wrapping_mul(CHUNK_EDGE as i32);
-        let surface_noise = self.surface_noise.generate_region_3d(
-            block_origin_x,
-            block_origin_z,
-            0,
-            CHUNK_EDGE,
-            CHUNK_EDGE,
-            1,
-            0.0625,
-            0.0625,
-            0.0625,
-        )?;
+        let surface_noise = zeroed_noise_area(CHUNK_EDGE, 1, CHUNK_EDGE)?;
         let mut blocks = Vec::new();
         blocks
             .try_reserve_exact(BASE_CHUNK_BLOCKS)
@@ -431,19 +634,19 @@ impl LegacyOverworldGenerator {
             position,
             blocks,
             biome_ids,
-            density: density_map.density,
+            density,
             surface_noise,
             surface_random: JavaRandom::new(
                 i64::from(position.x)
                     .wrapping_mul(341_873_128_712)
                     .wrapping_add(i64::from(position.z).wrapping_mul(132_897_987_541)),
             ),
-            pass: ChunkGenerationPass::BaseTerrain,
+            pass: ChunkGenerationPass::Density,
             source_cursor: 0,
         })
     }
 
-    /// Applies at most `work_budget` interpolation, surface-column, cave-source,
+    /// Applies at most `work_budget` noise slices, terrain, surface, cave-source,
     /// or ravine-source units in original Java order. Zero is a no-op. Returns
     /// true only after the full chunk is ready for publication.
     pub fn advance_chunk_generation(
@@ -455,8 +658,48 @@ impl LegacyOverworldGenerator {
         let sources_per_pass = PendingChunkGeneration::source_chunks_per_pass();
         let mut remaining = work_budget;
 
+        if work_budget == 0 {
+            return Ok(pending.is_complete());
+        }
+
         while remaining > 0 {
             match pending.pass {
+                ChunkGenerationPass::Density => {
+                    if pending.density.is_complete() {
+                        pending.pass = ChunkGenerationPass::SurfaceNoise;
+                        pending.source_cursor = 0;
+                        continue;
+                    }
+                    let processed = self.advance_density_map(&mut pending.density, remaining)?;
+                    if processed == 0 {
+                        return Err(TerrainGenerationError::GenerationIncomplete);
+                    }
+                    remaining -= processed;
+                }
+                ChunkGenerationPass::SurfaceNoise => {
+                    if pending.source_cursor == SURFACE_NOISE_WORK {
+                        pending.pass = ChunkGenerationPass::BaseTerrain;
+                        pending.source_cursor = 0;
+                        continue;
+                    }
+                    let x_index = pending.source_cursor;
+                    let plane_start = x_index * CHUNK_EDGE;
+                    self.surface_noise.generate_region_3d_x_slice_into(
+                        pending.position.x.wrapping_mul(CHUNK_EDGE as i32),
+                        pending.position.z.wrapping_mul(CHUNK_EDGE as i32),
+                        0,
+                        CHUNK_EDGE,
+                        x_index,
+                        CHUNK_EDGE,
+                        1,
+                        0.0625,
+                        0.0625,
+                        0.0625,
+                        &mut pending.surface_noise[plane_start..plane_start + CHUNK_EDGE],
+                    )?;
+                    pending.source_cursor += 1;
+                    remaining -= 1;
+                }
                 ChunkGenerationPass::BaseTerrain => {
                     if pending.source_cursor == BASE_INTERPOLATION_WORK {
                         pending.pass = ChunkGenerationPass::Surface;
@@ -468,7 +711,7 @@ impl LegacyOverworldGenerator {
                     let lattice_z = (work_index / 16) % (TERRAIN_WIDTH - 1);
                     let lattice_y = work_index % 16;
                     write_base_density_cell(
-                        &pending.density,
+                        &pending.density.density,
                         &mut pending.blocks,
                         lattice_x,
                         lattice_z,
@@ -537,31 +780,7 @@ impl LegacyOverworldGenerator {
                 ChunkGenerationPass::Complete => break,
             }
         }
-        if work_budget > 0 {
-            let next_pass = match pending.pass {
-                ChunkGenerationPass::BaseTerrain
-                    if pending.source_cursor == BASE_INTERPOLATION_WORK =>
-                {
-                    Some(ChunkGenerationPass::Surface)
-                }
-                ChunkGenerationPass::Surface
-                    if pending.source_cursor == SURFACE_REPLACEMENT_WORK =>
-                {
-                    Some(ChunkGenerationPass::Caves)
-                }
-                ChunkGenerationPass::Caves if pending.source_cursor == sources_per_pass => {
-                    Some(ChunkGenerationPass::Ravines)
-                }
-                ChunkGenerationPass::Ravines if pending.source_cursor == sources_per_pass => {
-                    Some(ChunkGenerationPass::Complete)
-                }
-                _ => None,
-            };
-            if let Some(next_pass) = next_pass {
-                pending.pass = next_pass;
-                pending.source_cursor = 0;
-            }
-        }
+        advance_completed_chunk_pass(pending, sources_per_pass);
         Ok(pending.is_complete())
     }
 
@@ -633,144 +852,137 @@ impl LegacyOverworldGenerator {
         while !self.advance_chunk_generation(&mut pending, usize::MAX)? {}
         self.publish_chunk_generation(chunks, handle, &pending)
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn generate_density(
-        &mut self,
-        biome_ids: &[u8],
-        origin_x: i32,
-        origin_z: i32,
-        size_x: usize,
-        size_y: usize,
-        size_z: usize,
-    ) -> Result<Vec<f64>, TerrainGenerationError> {
-        let biome_width = size_x
-            .checked_add(BIOME_BORDER)
-            .ok_or(TerrainGenerationError::InvalidBiomeArea)?;
-        let biome_height = size_z
-            .checked_add(BIOME_BORDER)
-            .ok_or(TerrainGenerationError::InvalidBiomeArea)?;
-        if biome_width.checked_mul(biome_height) != Some(biome_ids.len()) {
-            return Err(TerrainGenerationError::InvalidBiomeArea);
-        }
-
-        let mut density = zeroed_noise_area(size_x, size_y, size_z)?;
-        let _scale_noise = self
-            .scale_noise
-            .generate_region_2d(origin_x, origin_z, size_x, size_z, 1.121, 1.121)?;
-        let depth_noise = self
-            .depth_noise
-            .generate_region_2d(origin_x, origin_z, size_x, size_z, 200.0, 200.0)?;
-        let noise_scale_xz = 684.412 / 80.0;
-        let noise_scale_y = 684.412 / 160.0;
-        let terrain_noise = self.terrain_noise.generate_region_3d(
-            origin_x,
-            0,
-            origin_z,
-            size_x,
-            size_y,
-            size_z,
-            noise_scale_xz,
-            noise_scale_y,
-            noise_scale_xz,
-        )?;
-        let min_limit = self.min_limit_noise.generate_region_3d(
-            origin_x, 0, origin_z, size_x, size_y, size_z, 684.412, 684.412, 684.412,
-        )?;
-        let max_limit = self.max_limit_noise.generate_region_3d(
-            origin_x, 0, origin_z, size_x, size_y, size_z, 684.412, 684.412, 684.412,
-        )?;
-        let weights = build_biome_weights();
-        let mut density_index = 0;
-        let mut column_index = 0;
-
-        for local_x in 0..size_x {
-            for local_z in 0..size_z {
-                let center_index = (local_z + 2) * biome_width + local_x + 2;
-                let (center_height, _) = biome_terrain_properties(biome_ids[center_index]).ok_or(
-                    TerrainGenerationError::InvalidBiomeId(biome_ids[center_index]),
-                )?;
-                let mut variation_sum = 0.0_f32;
-                let mut height_sum = 0.0_f32;
-                let mut weight_sum = 0.0_f32;
-
-                for neighbor_x in -2_i32..=2 {
-                    for neighbor_z in -2_i32..=2 {
-                        let biome_index = ((local_z as i32 + neighbor_z + 2) as usize)
-                            * biome_width
-                            + (local_x as i32 + neighbor_x + 2) as usize;
-                        let id = biome_ids[biome_index];
-                        let (base_height, height_variation) = biome_terrain_properties(id)
-                            .ok_or(TerrainGenerationError::InvalidBiomeId(id))?;
-                        let weight_index =
-                            (neighbor_z + 2) as usize * 5 + (neighbor_x + 2) as usize;
-                        let mut neighbor_weight = weights[weight_index] / (base_height + 2.0);
-                        if base_height > center_height {
-                            neighbor_weight /= 2.0;
-                        }
-                        variation_sum += height_variation * neighbor_weight;
-                        height_sum += base_height * neighbor_weight;
-                        weight_sum += neighbor_weight;
-                    }
-                }
-
-                let average_variation = (variation_sum / weight_sum) * 0.9 + 0.1;
-                let average_height = ((height_sum / weight_sum) * 4.0 - 1.0) / 8.0;
-                let mut depth = depth_noise[column_index] / 8000.0;
-                if depth < 0.0 {
-                    depth = -depth * 0.3;
-                }
-                depth = depth * 3.0 - 2.0;
-                if depth < 0.0 {
-                    depth /= 2.0;
-                    if depth < -1.0 {
-                        depth = -1.0;
-                    }
-                    depth /= 1.4;
-                    depth /= 2.0;
-                } else {
-                    if depth > 1.0 {
-                        depth = 1.0;
-                    }
-                    depth /= 8.0;
-                }
-
-                let adjusted_height =
-                    (f64::from(average_height) + depth * 0.2) * size_y as f64 / 16.0;
-                let density_offset = size_y as f64 / 2.0 + adjusted_height * 4.0;
-                for local_y in 0..size_y {
-                    let mut vertical = (local_y as f64 - density_offset) * 12.0;
-                    vertical *= 128.0;
-                    vertical /= 128.0;
-                    vertical /= f64::from(average_variation);
-                    if vertical < 0.0 {
-                        vertical *= 4.0;
-                    }
-
-                    let min_noise = min_limit[density_index] / 512.0;
-                    let max_noise = max_limit[density_index] / 512.0;
-                    let blend = (terrain_noise[density_index] / 10.0 + 1.0) / 2.0;
-                    let selected_noise = if blend < 0.0 {
-                        min_noise
-                    } else if blend > 1.0 {
-                        max_noise
-                    } else {
-                        min_noise + (max_noise - min_noise) * blend
-                    };
-                    let mut value = selected_noise - vertical;
-                    if local_y > size_y - 4 {
-                        let fade = ((local_y - (size_y - 4)) as f32 / 3.0) as f64;
-                        value = value * (1.0 - fade) + -10.0 * fade;
-                    }
-                    density[density_index] = value;
-                    density_index += 1;
-                }
-                column_index += 1;
+fn advance_completed_chunk_pass(pending: &mut PendingChunkGeneration, sources_per_pass: usize) {
+    loop {
+        let next_pass = match pending.pass {
+            ChunkGenerationPass::Density if pending.density.is_complete() => {
+                Some(ChunkGenerationPass::SurfaceNoise)
             }
+            ChunkGenerationPass::SurfaceNoise if pending.source_cursor == SURFACE_NOISE_WORK => {
+                Some(ChunkGenerationPass::BaseTerrain)
+            }
+            ChunkGenerationPass::BaseTerrain
+                if pending.source_cursor == BASE_INTERPOLATION_WORK =>
+            {
+                Some(ChunkGenerationPass::Surface)
+            }
+            ChunkGenerationPass::Surface if pending.source_cursor == SURFACE_REPLACEMENT_WORK => {
+                Some(ChunkGenerationPass::Caves)
+            }
+            ChunkGenerationPass::Caves if pending.source_cursor == sources_per_pass => {
+                Some(ChunkGenerationPass::Ravines)
+            }
+            ChunkGenerationPass::Ravines if pending.source_cursor == sources_per_pass => {
+                Some(ChunkGenerationPass::Complete)
+            }
+            _ => None,
+        };
+        let Some(next_pass) = next_pass else {
+            return;
+        };
+        pending.pass = next_pass;
+        pending.source_cursor = 0;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_density_column(
+    biome_ids: &[u8],
+    weights: &[f32; 25],
+    depth_noise: &[f64],
+    terrain_noise: &[f64],
+    min_limit: &[f64],
+    max_limit: &[f64],
+    density: &mut [f64],
+    local_x: usize,
+    local_z: usize,
+) -> Result<(), TerrainGenerationError> {
+    debug_assert_eq!(density.len(), DENSITY_GRID_SAMPLES);
+    let biome_width = TERRAIN_WIDTH + BIOME_BORDER;
+    if biome_width * (TERRAIN_WIDTH + BIOME_BORDER) != biome_ids.len() {
+        return Err(TerrainGenerationError::InvalidBiomeArea);
+    }
+    let center_index = (local_z + 2) * biome_width + local_x + 2;
+    let (center_height, _) = biome_terrain_properties(biome_ids[center_index]).ok_or(
+        TerrainGenerationError::InvalidBiomeId(biome_ids[center_index]),
+    )?;
+    let mut variation_sum = 0.0_f32;
+    let mut height_sum = 0.0_f32;
+    let mut weight_sum = 0.0_f32;
+
+    for neighbor_x in -2_i32..=2 {
+        for neighbor_z in -2_i32..=2 {
+            let biome_index = ((local_z as i32 + neighbor_z + 2) as usize) * biome_width
+                + (local_x as i32 + neighbor_x + 2) as usize;
+            let id = biome_ids[biome_index];
+            let (base_height, height_variation) =
+                biome_terrain_properties(id).ok_or(TerrainGenerationError::InvalidBiomeId(id))?;
+            let weight_index = (neighbor_z + 2) as usize * 5 + (neighbor_x + 2) as usize;
+            let mut neighbor_weight = weights[weight_index] / (base_height + 2.0);
+            if base_height > center_height {
+                neighbor_weight /= 2.0;
+            }
+            variation_sum += height_variation * neighbor_weight;
+            height_sum += base_height * neighbor_weight;
+            weight_sum += neighbor_weight;
+        }
+    }
+
+    let average_variation = (variation_sum / weight_sum) * 0.9 + 0.1;
+    let average_height = ((height_sum / weight_sum) * 4.0 - 1.0) / 8.0;
+    let column_index = local_x * TERRAIN_WIDTH + local_z;
+    let mut depth = depth_noise[column_index] / 8000.0;
+    if depth < 0.0 {
+        depth = -depth * 0.3;
+    }
+    depth = depth * 3.0 - 2.0;
+    if depth < 0.0 {
+        depth /= 2.0;
+        if depth < -1.0 {
+            depth = -1.0;
+        }
+        depth /= 1.4;
+        depth /= 2.0;
+    } else {
+        if depth > 1.0 {
+            depth = 1.0;
+        }
+        depth /= 8.0;
+    }
+
+    let adjusted_height = (f64::from(average_height) + depth * 0.2) * TERRAIN_HEIGHT as f64 / 16.0;
+    let density_offset = TERRAIN_HEIGHT as f64 / 2.0 + adjusted_height * 4.0;
+    let density_start = column_index * TERRAIN_HEIGHT;
+    for local_y in 0..TERRAIN_HEIGHT {
+        let mut vertical = (local_y as f64 - density_offset) * 12.0;
+        vertical *= 128.0;
+        vertical /= 128.0;
+        vertical /= f64::from(average_variation);
+        if vertical < 0.0 {
+            vertical *= 4.0;
         }
 
-        Ok(density)
+        let density_index = density_start + local_y;
+        let min_noise = min_limit[density_index] / 512.0;
+        let max_noise = max_limit[density_index] / 512.0;
+        let blend = (terrain_noise[density_index] / 10.0 + 1.0) / 2.0;
+        let selected_noise = if blend < 0.0 {
+            min_noise
+        } else if blend > 1.0 {
+            max_noise
+        } else {
+            min_noise + (max_noise - min_noise) * blend
+        };
+        let mut value = selected_noise - vertical;
+        if local_y > TERRAIN_HEIGHT - 4 {
+            let fade = ((local_y - (TERRAIN_HEIGHT - 4)) as f32 / 3.0) as f64;
+            value = value * (1.0 - fade) + -10.0 * fade;
+        }
+        density[density_index] = value;
     }
+    Ok(())
 }
 
 fn density_sample(density: &[f64], x: usize, z: usize, y: usize) -> f64 {
@@ -926,4 +1138,48 @@ fn zeroed_noise_area(
         .map_err(|_| NoiseGenerationError::AllocationFailed)?;
     output.resize(count, 0.0);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BASE_INTERPOLATION_WORK, ChunkGenerationPass, DENSITY_PREPARATION_WORK,
+        LegacyOverworldGenerator, SURFACE_NOISE_WORK, SURFACE_REPLACEMENT_WORK,
+    };
+    use crate::world::ChunkPos;
+    use crate::worldgen::LegacyWorldType;
+
+    #[test]
+    fn sliced_pre_carver_chunk_matches_synchronous_surface_path() {
+        let position = ChunkPos::new(-4, -7);
+        let mut expected_generator =
+            LegacyOverworldGenerator::new(-987_654_321, LegacyWorldType::Default).unwrap();
+        let (expected_blocks, expected_biomes) = expected_generator
+            .surface_blocks_and_biomes_for_chunk(position.x, position.z)
+            .unwrap();
+
+        let mut generator =
+            LegacyOverworldGenerator::new(-987_654_321, LegacyWorldType::Default).unwrap();
+        let mut pending = generator.begin_chunk_generation(position).unwrap();
+        let pre_carver_work = DENSITY_PREPARATION_WORK
+            + SURFACE_NOISE_WORK
+            + BASE_INTERPOLATION_WORK
+            + SURFACE_REPLACEMENT_WORK;
+        assert!(
+            !generator
+                .advance_chunk_generation(&mut pending, pre_carver_work)
+                .unwrap()
+        );
+        assert_eq!(pending.pass, ChunkGenerationPass::Caves);
+        assert_eq!(
+            pending
+                .blocks
+                .iter()
+                .zip(&expected_blocks)
+                .position(|(actual, expected)| actual != expected),
+            None,
+            "first block mismatch before carvers"
+        );
+        assert_eq!(pending.biome_ids, expected_biomes);
+    }
 }
