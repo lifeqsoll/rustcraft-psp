@@ -290,6 +290,33 @@ impl DirtyLightScheduler {
         Self { cursor: 0 }
     }
 
+    /// Reports whether a pending ready light rebuild could write the target
+    /// chunk. Runtime rebuilds publish all ready chunks in a 3×3 neighborhood.
+    pub fn has_ready_dirty_rebuild_covering(
+        chunks: &ChunkStore,
+        handles: &[ChunkHandle],
+        target: ChunkHandle,
+    ) -> bool {
+        if chunks.lifecycle(target) != Ok(ChunkLifecycle::Ready) {
+            return false;
+        }
+        let Ok(target_position) = chunks.position(target) else {
+            return false;
+        };
+        handles.iter().copied().any(|candidate| {
+            if chunks.lifecycle(candidate) != Ok(ChunkLifecycle::Ready)
+                || chunks.dirty_light_sections(candidate) == Ok(0)
+            {
+                return false;
+            }
+            let Ok(position) = chunks.position(candidate) else {
+                return false;
+            };
+            position.x.abs_diff(target_position.x) <= 1
+                && position.z.abs_diff(target_position.z) <= 1
+        })
+    }
+
     /// Returns a ready dirty chunk whose 3×3 neighborhood contains the most
     /// dirty light sections. A rebuild at this center can publish and clear
     /// all those resident neighbors together. Equal scores preserve

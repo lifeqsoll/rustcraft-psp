@@ -1153,7 +1153,13 @@ impl InteractiveWorld {
         } else {
             None
         };
-        self.finish_pending_light_before_save()?;
+        if let Some(handle) = only {
+            if self.pending_light_before_stream_save(handle)? {
+                return Err(invalid_error(Operation::Write));
+            }
+        } else {
+            self.finish_pending_light_before_save()?;
+        }
         if let (Some(timing), Some(started)) = (timing.as_deref_mut(), lighting_started) {
             timing.lighting_us = timing
                 .lighting_us
@@ -1394,38 +1400,55 @@ impl InteractiveWorld {
         Ok(())
     }
 
-    fn pending_light_before_stream_save(&mut self) -> PlatformResult<bool> {
-        let mut pending = self.pending_light_rebuild.is_some();
-        if self.has_pending_skylight() {
-            let skylight_job_in_flight = self
-                .pending_light_rebuild
-                .as_ref()
-                .is_some_and(|job| job.skylight_center.is_some());
-            if self.pending_skylight_center().is_none() && !skylight_job_in_flight {
+    fn pending_light_before_stream_save(&mut self, outgoing: ChunkHandle) -> PlatformResult<bool> {
+        let outgoing_position = self.chunks.position(outgoing).map_err(chunk_error)?;
+        let active_job = self.pending_light_rebuild.as_ref();
+        let mut pending = active_job
+            .is_some_and(|job| job.neighborhood[..job.count].contains(&outgoing));
+        for center in self.pending_skylight_centers.iter().flatten().copied() {
+            if center.x.abs_diff(outgoing_position.x) > 1
+                || center.z.abs_diff(outgoing_position.z) > 1
+            {
+                continue;
+            }
+            let in_flight = active_job.is_some_and(|job| job.skylight_center == Some(center));
+            let center_ready = self.chunk_handles.iter().any(|&handle| {
+                self.chunks.position(handle) == Ok(center)
+                    && self.chunks.lifecycle(handle) == Ok(ChunkLifecycle::Ready)
+            });
+            if !center_ready && !in_flight {
                 return Err(invalid_error(Operation::Write));
             }
             pending = true;
         }
 
-        let light_bytes = self.chunks.light_bytes();
-        let light_sections = self.chunks.light_section_count();
-        let center = self.streaming_transition.committed_center();
-        let handle_count = self.chunk_handles.len().min(RESIDENT_CHUNKS);
-        for index in 0..handle_count {
-            let handle = self.chunk_handles[index];
-            let position = self.chunks.position(handle).map_err(chunk_error)?;
-            if !self.window.contains(center, position) {
-                continue;
+        if DirtyLightScheduler::has_ready_dirty_rebuild_covering(
+            &self.chunks,
+            &self.chunk_handles,
+            outgoing,
+        ) {
+            let light_bytes = self.chunks.light_bytes();
+            let light_sections = self.chunks.light_section_count();
+            let handle_count = self.chunk_handles.len().min(RESIDENT_CHUNKS);
+            for index in 0..handle_count {
+                let handle = self.chunk_handles[index];
+                let position = self.chunks.position(handle).map_err(chunk_error)?;
+                if position.x.abs_diff(outgoing_position.x) > 1
+                    || position.z.abs_diff(outgoing_position.z) > 1
+                    || self.chunks.lifecycle(handle) != Ok(ChunkLifecycle::Ready)
+                {
+                    continue;
+                }
+                let dirty = self.chunks.dirty_light_sections(handle).map_err(chunk_error)?;
+                if dirty == 0 {
+                    continue;
+                }
+                let revision = self.chunks.revision(handle).map_err(chunk_error)?;
+                if self.light_failure_is_current(position, revision, light_bytes, light_sections) {
+                    return Err(invalid_error(Operation::Write));
+                }
+                pending = true;
             }
-            let dirty = self.chunks.dirty_light_sections(handle).map_err(chunk_error)?;
-            if dirty == 0 {
-                continue;
-            }
-            let revision = self.chunks.revision(handle).map_err(chunk_error)?;
-            if self.light_failure_is_current(position, revision, light_bytes, light_sections) {
-                return Err(invalid_error(Operation::Write));
-            }
-            pending = true;
         }
         Ok(pending)
     }
@@ -2150,7 +2173,7 @@ impl InteractiveWorld {
                 return Err(invalid_error(Operation::Memory));
             };
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
-                if self.generator.is_some() && self.pending_light_before_stream_save()? {
+                if self.generator.is_some() && self.pending_light_before_stream_save(handle)? {
                     let elapsed = stream_clock
                         .now_micros()?
                         .saturating_sub(precommit_started);

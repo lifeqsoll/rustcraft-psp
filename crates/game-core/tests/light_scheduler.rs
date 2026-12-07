@@ -100,3 +100,51 @@ fn scheduler_covers_full_five_by_five_dirty_window_in_four_rebuild_groups() {
             .all(|&handle| chunks.dirty_light_sections(handle) == Ok(0))
     );
 }
+
+#[test]
+fn dirty_neighbor_rebuild_detection_only_includes_three_by_three_groups() {
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(3, 48, 3 * 16 * 8192, 3)).unwrap();
+    let target = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let neighbor = chunks.request_chunk(ChunkPos::new(1, 0)).unwrap();
+    let outside = chunks.request_chunk(ChunkPos::new(2, 0)).unwrap();
+    for handle in [target, neighbor, outside] {
+        ready(&mut chunks, handle);
+        chunks.clear_dirty_light_sections(handle, u16::MAX).unwrap();
+    }
+
+    // A block edit in the adjacent chunk marks its edge neighborhood dirty.
+    chunks
+        .set_block(BlockPos::new(16, 0, 0), BlockState::from_raw(1))
+        .unwrap();
+    chunks.clear_dirty_light_sections(target, u16::MAX).unwrap();
+    chunks
+        .clear_dirty_light_sections(outside, u16::MAX)
+        .unwrap();
+
+    assert!(DirtyLightScheduler::has_ready_dirty_rebuild_covering(
+        &chunks,
+        &[target, neighbor, outside],
+        target
+    ));
+
+    chunks.clear_dirty_light_sections(target, u16::MAX).unwrap();
+    chunks
+        .clear_dirty_light_sections(neighbor, u16::MAX)
+        .unwrap();
+    chunks
+        .clear_dirty_light_sections(outside, u16::MAX)
+        .unwrap();
+    // The distant dirty candidate is outside the target's 3×3 rebuild set.
+    chunks
+        .set_block(BlockPos::new(32, 0, 0), BlockState::from_raw(1))
+        .unwrap();
+    chunks.clear_dirty_light_sections(target, u16::MAX).unwrap();
+    chunks
+        .clear_dirty_light_sections(neighbor, u16::MAX)
+        .unwrap();
+    assert!(!DirtyLightScheduler::has_ready_dirty_rebuild_covering(
+        &chunks,
+        &[target, neighbor, outside],
+        target
+    ));
+}
