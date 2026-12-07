@@ -40,3 +40,8 @@ A clean `MEMSIZE=1` EBOOT was tested on PPSSPP 1.20.4 using a copied seed-3 Anvi
 ### 2026-12-07 streamed Anvil plan-stage timing
 
 The committed diagnostic writer reports independent validation, region-parse, NBT-encode, zlib-compress, and sector-plan durations. In PPSSPP 1.20.4, five outgoing chunk writes from the copied seed-3 Anvil world completed and preserved all original region hashes. Per-stage measurements accounted for 99.96–99.97% of region-plan time; zlib compression averaged 23.599 ms of 26.940 ms, identifying the next profiling target. Exact EBOOT SHA-256: `8c6636c75b3456cd3c522aadf6c4512fbf41d062ecacbf47ddbf0e7d7eac5677` (`MEMSIZE=1`). Emulator-only evidence; physical PSP and complete B03 acceptance remain open.
+
+
+### 2026-12-07 Anvil compression profile
+
+On a copied seed-3 region, the level-1 zlib writer reduced the five-chunk compression stage by 43.3%. Compressed bytes grew 63.7%, while all five records remained one sector and the two modified region files stayed equal in allocated length. A second PPSSPP boot loaded all five records; their decompressed NBT bytes matched level-6 output exactly. Exact EBOOT SHA-256: `7252d55c0ba48ab18880df5f85edc9019c6e4e7eda016fe319c0df6af891b41b`, `MEMSIZE=1`. Scoped emulator evidence; broad terrain storage behavior and PSP-3000 timing remain open.

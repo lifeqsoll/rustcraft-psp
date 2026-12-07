@@ -1,5 +1,14 @@
 # RustCraft PSP status
 
+## 2026-12-07 Anvil compression profile — scoped PPSSPP save/reload pass
+
+The level-1 miniz profile is used only for Anvil chunk zlib writes; general compression stays at level 6. Exact `MEMSIZE=1` EBOOT: `dist/RustCraft-PSP-Stream-FastDeflate-20261207-r1/EBOOT.PBP`, source `7192cf982a908cd51b83923940e5240288580a71`, SHA-256 `7252d55c0ba48ab18880df5f85edc9019c6e4e7eda016fe319c0df6af891b41b`, embedded PRX SHA-256 `e29de0af5eceb6dadafcac12cccbaf2834f455afe62ae38e12ecbf58bc669544`.
+
+Across five outgoing chunks in the copied seed-3 Anvil scenario, mean zlib time fell 43.3% (23.599 to 13.376 ms) and full region-plan time fell 37.9%. The compressed payload grew 63.7% (4,445 to 7,276 bytes), which is reported explicitly. All five records still occupied one 4-KiB sector, and both modified region files remained the same length as the level-6 run. The decompressed NBT bytes were identical between profiles; a separate PPSSPP boot loaded all five saved chunks from Anvil. Source reference regions remained unchanged.
+
+This is a five-chunk emulator result only; other terrain distributions and PSP-3000 performance remain unverified. The full transition still takes about 10.30 s, with 9.65 s in mesh replacement. The next target is the measured mesh-build path.
+
+
 ## 2026-12-07 streamed Anvil plan-stage profile — scoped PPSSPP pass
 
 The diagnostic build now separates validation, region parsing, NBT encoding, zlib compression, and sector planning. The exact `MEMSIZE=1` EBOOT at `dist/RustCraft-PSP-Stream-Plan-20261207-r1/EBOOT.PBP` was built from `84021c370c4cf9c4e2c47836fe88a219a8c04e9b`; EBOOT SHA-256 `8c6636c75b3456cd3c522aadf6c4512fbf41d062ecacbf47ddbf0e7d7eac5677`, embedded PRX SHA-256 `b1983e12770e69b308dc971637adfef46f1213f8fbf90f0e460d234b4c439bea`.
