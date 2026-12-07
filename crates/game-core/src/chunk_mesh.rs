@@ -91,18 +91,23 @@ impl ChunkMeshYRange {
 #[cfg(feature = "mesh-profile")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MeshBuildProfile {
+    pub timer_call_overhead_us: Option<u64>,
     pub block_lookup_calls: u64,
     pub block_lookup_samples: u64,
     pub block_lookup_sampled_us: u64,
+    pub block_lookup_raw_sampled_us: u64,
     pub shape_classification_calls: u64,
     pub shape_classification_samples: u64,
     pub shape_classification_sampled_us: u64,
+    pub shape_classification_raw_sampled_us: u64,
     pub ao_sample_calls: u64,
     pub ao_sample_samples: u64,
     pub ao_sampled_us: u64,
+    pub ao_raw_sampled_us: u64,
     pub vertex_emission_calls: u64,
     pub vertex_emission_samples: u64,
     pub vertex_emission_sampled_us: u64,
+    pub vertex_emission_raw_sampled_us: u64,
     pub emitted_vertices: u64,
 }
 
@@ -110,6 +115,9 @@ pub struct MeshBuildProfile {
 impl MeshBuildProfile {
     /// Merges the sampled totals from another bounded mesh slice.
     pub fn merge(&mut self, other: Self) {
+        if self.timer_call_overhead_us.is_none() {
+            self.timer_call_overhead_us = other.timer_call_overhead_us;
+        }
         self.block_lookup_calls = self
             .block_lookup_calls
             .saturating_add(other.block_lookup_calls);
@@ -119,6 +127,9 @@ impl MeshBuildProfile {
         self.block_lookup_sampled_us = self
             .block_lookup_sampled_us
             .saturating_add(other.block_lookup_sampled_us);
+        self.block_lookup_raw_sampled_us = self
+            .block_lookup_raw_sampled_us
+            .saturating_add(other.block_lookup_raw_sampled_us);
         self.shape_classification_calls = self
             .shape_classification_calls
             .saturating_add(other.shape_classification_calls);
@@ -128,11 +139,17 @@ impl MeshBuildProfile {
         self.shape_classification_sampled_us = self
             .shape_classification_sampled_us
             .saturating_add(other.shape_classification_sampled_us);
+        self.shape_classification_raw_sampled_us = self
+            .shape_classification_raw_sampled_us
+            .saturating_add(other.shape_classification_raw_sampled_us);
         self.ao_sample_calls = self.ao_sample_calls.saturating_add(other.ao_sample_calls);
         self.ao_sample_samples = self
             .ao_sample_samples
             .saturating_add(other.ao_sample_samples);
         self.ao_sampled_us = self.ao_sampled_us.saturating_add(other.ao_sampled_us);
+        self.ao_raw_sampled_us = self
+            .ao_raw_sampled_us
+            .saturating_add(other.ao_raw_sampled_us);
         self.vertex_emission_calls = self
             .vertex_emission_calls
             .saturating_add(other.vertex_emission_calls);
@@ -142,6 +159,9 @@ impl MeshBuildProfile {
         self.vertex_emission_sampled_us = self
             .vertex_emission_sampled_us
             .saturating_add(other.vertex_emission_sampled_us);
+        self.vertex_emission_raw_sampled_us = self
+            .vertex_emission_raw_sampled_us
+            .saturating_add(other.vertex_emission_raw_sampled_us);
         self.emitted_vertices = self.emitted_vertices.saturating_add(other.emitted_vertices);
     }
 
@@ -221,33 +241,56 @@ impl MeshBuildProfileContext<'_> {
         let Some((stage, started)) = sample else {
             return;
         };
-        let elapsed = (self.clock)().saturating_sub(started);
-        let (samples, total) = match stage {
+        let raw_elapsed = (self.clock)().saturating_sub(started);
+        let timer_pair_overhead = self
+            .profile
+            .timer_call_overhead_us
+            .unwrap_or(0)
+            .saturating_mul(2);
+        let adjusted_elapsed = raw_elapsed.saturating_sub(timer_pair_overhead);
+        let (samples, total, raw_total) = match stage {
             MeshProfileStage::BlockLookup => (
                 &mut self.profile.block_lookup_samples,
                 &mut self.profile.block_lookup_sampled_us,
+                &mut self.profile.block_lookup_raw_sampled_us,
             ),
             MeshProfileStage::ShapeClassification => (
                 &mut self.profile.shape_classification_samples,
                 &mut self.profile.shape_classification_sampled_us,
+                &mut self.profile.shape_classification_raw_sampled_us,
             ),
             MeshProfileStage::AmbientOcclusion => (
                 &mut self.profile.ao_sample_samples,
                 &mut self.profile.ao_sampled_us,
+                &mut self.profile.ao_raw_sampled_us,
             ),
             MeshProfileStage::VertexEmission => (
                 &mut self.profile.vertex_emission_samples,
                 &mut self.profile.vertex_emission_sampled_us,
+                &mut self.profile.vertex_emission_raw_sampled_us,
             ),
         };
         *samples = samples.saturating_add(1);
-        *total = total.saturating_add(elapsed);
+        *total = total.saturating_add(adjusted_elapsed);
+        *raw_total = raw_total.saturating_add(raw_elapsed);
     }
 }
 
 #[cfg(feature = "mesh-profile")]
 impl<'a> MeshBuildProfiler<'a> {
     pub fn new(clock: &'a mut dyn FnMut() -> u64, profile: &'a mut MeshBuildProfile) -> Self {
+        if profile.timer_call_overhead_us.is_none() {
+            const CALIBRATION_CALLS: u64 = 128;
+            let started = clock();
+            let mut sink = 0_u64;
+            for _ in 0..CALIBRATION_CALLS {
+                sink = sink.wrapping_add(clock());
+            }
+            let finished = clock();
+            core::hint::black_box(sink);
+            profile.timer_call_overhead_us =
+                Some(finished.saturating_sub(started) / (CALIBRATION_CALLS + 1));
+        }
         Self {
             context: MeshBuildProfileContext { clock, profile },
         }
@@ -4611,6 +4654,7 @@ mod mesh_read_cache_tests {
         assert!(profile.shape_classification_calls > 0);
         assert!(profile.ao_sample_calls > 0);
         assert!(profile.vertex_emission_calls > 0);
+        assert_eq!(profile.timer_call_overhead_us, Some(1));
         assert_eq!(
             profile.emitted_vertices,
             (profiled.vertices().len()
@@ -4624,8 +4668,12 @@ mod mesh_read_cache_tests {
                 "stage totals: {:?}",
                 profile.sampled_stage_totals()
             );
-            assert_eq!(elapsed, samples);
+            assert_eq!(elapsed, 0);
         }
+        assert_eq!(
+            profile.block_lookup_raw_sampled_us,
+            profile.block_lookup_samples
+        );
         let mut merged = MeshBuildProfile::default();
         merged.merge(profile);
         merged.merge(profile);

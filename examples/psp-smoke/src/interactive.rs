@@ -3743,6 +3743,10 @@ fn build_next_stream_mesh_slice(
             }
         };
         #[cfg(feature = "mesh-profile")]
+        {
+            slice_profile.timer_call_overhead_us = pending.timing.profile.timer_call_overhead_us;
+        }
+        #[cfg(feature = "mesh-profile")]
         let mut profiler = MeshBuildProfiler::new(&mut profile_clock, &mut slice_profile);
         let build_result = {
             #[cfg(feature = "mesh-profile")]
@@ -6337,19 +6341,24 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     log.line(
                         storage,
                         format_args!(
-                            "mesh_profile,interval=32,block_calls={},block_samples={},block_sampled_us={},shape_calls={},shape_samples={},shape_sampled_us={},ao_calls={},ao_samples={},ao_sampled_us={},emission_calls={},emission_samples={},emission_sampled_us={},emitted_vertices={}",
+                            "mesh_profile,interval=32,clock_call_overhead_us={},block_calls={},block_samples={},block_sampled_us={},block_raw_sampled_us={},shape_calls={},shape_samples={},shape_sampled_us={},shape_raw_sampled_us={},ao_calls={},ao_samples={},ao_sampled_us={},ao_raw_sampled_us={},emission_calls={},emission_samples={},emission_sampled_us={},emission_raw_sampled_us={},emitted_vertices={}",
+                            upload.profile.timer_call_overhead_us.unwrap_or(0),
                             upload.profile.block_lookup_calls,
                             upload.profile.block_lookup_samples,
                             upload.profile.block_lookup_sampled_us,
+                            upload.profile.block_lookup_raw_sampled_us,
                             upload.profile.shape_classification_calls,
                             upload.profile.shape_classification_samples,
                             upload.profile.shape_classification_sampled_us,
+                            upload.profile.shape_classification_raw_sampled_us,
                             upload.profile.ao_sample_calls,
                             upload.profile.ao_sample_samples,
                             upload.profile.ao_sampled_us,
+                            upload.profile.ao_raw_sampled_us,
                             upload.profile.vertex_emission_calls,
                             upload.profile.vertex_emission_samples,
                             upload.profile.vertex_emission_sampled_us,
+                            upload.profile.vertex_emission_raw_sampled_us,
                             upload.profile.emitted_vertices,
                         ),
                     );
