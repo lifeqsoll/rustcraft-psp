@@ -35,3 +35,8 @@ The exact `ea89713` `MEMSIZE=1` EBOOT was exercised in PPSSPP 1.20.4 against a c
 ### 2026-12-07 resident-section chunk-save optimization
 
 A clean `MEMSIZE=1` EBOOT was tested on PPSSPP 1.20.4 using a copied seed-3 Anvil world. Switching the save exporter to a resolved section reader and skipping absent sections reduced the measured combined chunk-build stage from 50.209 ms mean to 17.564 ms mean across five outgoing chunks (65.02%). Five saves/cache updates completed with unchanged source-region hashes. Region-plan preparation remained about 26.9 ms per chunk; full transition remains about 10.35 s with mesh replacement around 9.65 s. Emulator-only evidence; physical PSP remains unverified.
+
+
+### 2026-12-07 streamed Anvil plan-stage timing
+
+The committed diagnostic writer reports independent validation, region-parse, NBT-encode, zlib-compress, and sector-plan durations. In PPSSPP 1.20.4, five outgoing chunk writes from the copied seed-3 Anvil world completed and preserved all original region hashes. Per-stage measurements accounted for 99.96–99.97% of region-plan time; zlib compression averaged 23.599 ms of 26.940 ms, identifying the next profiling target. Exact EBOOT SHA-256: `8c6636c75b3456cd3c522aadf6c4512fbf41d062ecacbf47ddbf0e7d7eac5677` (`MEMSIZE=1`). Emulator-only evidence; physical PSP and complete B03 acceptance remain open.

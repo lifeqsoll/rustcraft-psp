@@ -1,5 +1,14 @@
 # RustCraft PSP status
 
+## 2026-12-07 streamed Anvil plan-stage profile — scoped PPSSPP pass
+
+The diagnostic build now separates validation, region parsing, NBT encoding, zlib compression, and sector planning. The exact `MEMSIZE=1` EBOOT at `dist/RustCraft-PSP-Stream-Plan-20261207-r1/EBOOT.PBP` was built from `84021c370c4cf9c4e2c47836fe88a219a8c04e9b`; EBOOT SHA-256 `8c6636c75b3456cd3c522aadf6c4512fbf41d062ecacbf47ddbf0e7d7eac5677`, embedded PRX SHA-256 `b1983e12770e69b308dc971637adfef46f1213f8fbf90f0e460d234b4c439bea`.
+
+PPSSPP 1.20.4 entered the copied seed-3 Anvil world, streamed across the signed region edge, committed the window transition, saved five outgoing chunks, updated all five resident-region cache entries, exited cleanly, and left the original region files byte-identical. Internal timing covered 99.96–99.97% of each `region_plan_us`: mean plan 26.940 ms, including 23.599 ms zlib compression (87.6%), 3.126 ms NBT encoding, 0.104 ms region parsing, 0.004 ms validation, and 0.099 ms sector planning. The transition still took about 10.35 s, mostly 9.65 s mesh replacement; this does not establish smooth streaming. Physical PSP is unverified.
+
+Next: compare miniz_oxide 0.9.1 compression levels 6 and 1 on identical Anvil payloads, retaining exact zlib/NBT compatibility and measuring record-size growth as well as runtime.
+
+
 ## 2026-12-07 streamed region-cache reuse — scoped PPSSPP pass; hitch remains
 
 After a journaled chunk record commits, RustCraft now applies the same append and header update to its resident Anvil region snapshot. Later outgoing chunks in that region use the updated snapshot instead of reloading it. The code updates cache bytes only after a completed transaction; incomplete and failed transactions leave the snapshot unchanged. Host tests verify byte-exact equality with storage, including two sequential commits.
