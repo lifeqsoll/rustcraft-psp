@@ -19,17 +19,21 @@ water/lava lake and dungeon attempts, the selected biome decorator, and finally
 the 16×16 snow/ice update pass. The decorator itself starts its ore sequence,
 then sand/clay/gravel patches and biome-selected trees before later plants.
 
-The Rust core now has oracle-checked population seed derivation and an isolated
-oak/birch tree-feature kernel. Both are tested against outputs from the local,
-hash-verified 1.5.2 server JAR. The tree kernel stages cross-chunk block writes
-and rejects unavailable neighbor data instead of treating it as air.
+The Rust core now has oracle-checked population seed derivation, detached
+oak/birch tree and single ore-vein feature kernels, and the complete eight
+feature calls in the decorator's `placeVeins` stage. They are tested against
+outputs from the local, hash-verified 1.5.2 server JAR. The feature kernels
+stage cross-chunk block writes and reject unavailable neighbor data instead of
+treating it as air. Oracle tests compare block output and the shared Java RNG
+state after each individual vein and after the complete decorator stage.
 
-Neither addition is connected to runtime chunk generation yet. They do not
-change the blocks in a playable world or the current PSP EBOOT. Tree placement
-must wait for the prior RNG-consuming population stages and source-chunk write
-ordering; directly inserting trees after ravines would produce incorrect seed
-compatibility. Structures, lakes, dungeons, ores, vegetation, snow/ice, saved
-population state, and population-aware streaming remain incomplete.
+None of these kernels is connected to runtime chunk generation yet. They do not
+change the blocks in a playable world or the current PSP EBOOT. Tree and ore
+placement must wait for the prior RNG-consuming population stages and
+source-chunk write ordering; directly inserting features after ravines would
+produce incorrect seed compatibility. Structures, lakes, dungeons, sand/clay/
+gravel patches, vegetation, snow/ice, saved population state, and
+population-aware streaming remain incomplete.
 
 ## Evidence
 

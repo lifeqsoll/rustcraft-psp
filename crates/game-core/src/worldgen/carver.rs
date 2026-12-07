@@ -871,6 +871,12 @@ impl LegacyOverworldCarver {
         self.sine_table[usize::from(index)]
     }
 
+    /// Returns the 1.5.2 MathHelper table values used by terrain features.
+    #[inline]
+    pub(crate) fn sin_cos(&self, angle: f32) -> (f32, f32) {
+        (self.sin(angle), self.cos(angle))
+    }
+
     #[inline]
     fn cos(&self, angle: f32) -> f32 {
         let index = (angle * 10_430.378_f32 + 16_384.0_f32) as i32 as u16;
