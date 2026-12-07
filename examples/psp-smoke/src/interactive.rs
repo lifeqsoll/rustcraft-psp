@@ -95,6 +95,7 @@ const RENDER_MESH_VERTEX_BUDGET: usize = RENDERER_VERTICES / 3 * 3;
 const CHUNK_MESH_VERTEX_BUDGET: usize = RENDER_MESH_VERTEX_BUDGET * 3;
 const CHUNK_STORE_SECTION_BYTE_BUDGET: usize = 8192;
 const WORLD_MESH_BATCHES_PER_SECTION: usize = 5;
+const STREAM_MESH_SLICE_TRANSIENT_BUDGET: u64 = 1024 * 1024;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * WORLD_MESH_BATCHES_PER_SECTION;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 3;
 const RENDERER_VERTICES: usize = 8192;
@@ -449,6 +450,27 @@ struct PendingMeshBuild {
     lightmap: MeshLightmapSnapshot,
 }
 
+struct PendingStreamMeshBuild {
+    center: ChunkPos,
+    rebuild_chunks: [ChunkPos; RESIDENT_CHUNKS],
+    rebuild_count: usize,
+    chunk_index: usize,
+    section_y: u8,
+    mesh: Option<ChunkMesh>,
+    lightmap: MeshLightmapSnapshot,
+    staged_meshes: Vec<WorldMesh>,
+    timing: MeshBuildTiming,
+    work_us: u64,
+    preflight_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamMeshBuildStep {
+    Progress,
+    Restarted,
+    Complete,
+}
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MeshRefreshProgress {
@@ -557,6 +579,7 @@ struct InteractiveWorld {
     generated_seed: Option<i64>,
     generated_paths: Option<LegacyWorldPaths>,
     pending_mesh_build: Option<PendingMeshBuild>,
+    pending_stream_mesh_build: Option<PendingStreamMeshBuild>,
     pending_light_rebuild: Option<PendingLightRebuild>,
     light_scheduler: DirtyLightScheduler,
     pending_skylight_centers: [Option<ChunkPos>; RESIDENT_CHUNKS],
@@ -853,6 +876,7 @@ impl InteractiveWorld {
                 generated_seed: None,
                 generated_paths: None,
                 pending_mesh_build: None,
+                pending_stream_mesh_build: None,
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
@@ -1062,6 +1086,7 @@ impl InteractiveWorld {
                 generated_seed: Some(seed),
                 generated_paths: Some(paths),
                 pending_mesh_build: None,
+                pending_stream_mesh_build: None,
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
@@ -1436,6 +1461,7 @@ impl InteractiveWorld {
             generated_seed: None,
             generated_paths: None,
             pending_mesh_build: None,
+            pending_stream_mesh_build: None,
             pending_light_rebuild: None,
             light_scheduler: DirtyLightScheduler::new(),
             pending_skylight_centers: [None; RESIDENT_CHUNKS],
@@ -1915,7 +1941,6 @@ impl InteractiveWorld {
             });
         }
         let mut stream_clock = PspClock;
-        let stream_started = stream_clock.now_micros()?;
         let mut current = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
         for (output, &handle) in current.iter_mut().zip(&self.chunk_handles) {
             *output = self.chunks.position(handle).map_err(chunk_error)?;
@@ -2141,112 +2166,308 @@ impl InteractiveWorld {
             )
             .map_err(|_| invalid_error(Operation::Memory))?;
         let rebuild_chunks = &rebuild_chunk_storage[..rebuild_count];
-        let preflight_started = stream_clock.now_micros()?;
+        let blocked_position = evictions[..evict_count]
+            .first()
+            .copied()
+            .unwrap_or(old_center);
+        self.advance_stream_mesh_build(
+            renderer,
+            heap,
+            texture,
+            center,
+            rebuild_chunks,
+            &evictions[..evict_count],
+            blocked_position,
+            current_tick,
+        )
+    }
+
+    fn discard_pending_stream_meshes(
+        &mut self,
+        renderer: &mut HardwareRenderer,
+    ) -> PlatformResult<()> {
+        if let Some(pending) = self.pending_stream_mesh_build.take() {
+            for mesh in pending.staged_meshes {
+                renderer.release_mesh(mesh.handle)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fail_pending_stream_mesh_build(
+        &mut self,
+        renderer: &mut HardwareRenderer,
+        blocked_position: ChunkPos,
+        current_tick: u64,
+        failure: StreamFailure,
+    ) -> PlatformResult<StreamProgress> {
+        self.discard_pending_stream_meshes(renderer)?;
+        self.streaming_transition.fail(blocked_position, current_tick);
+        Ok(StreamProgress {
+            transitioning: true,
+            event: Some(StreamEvent::Failed(blocked_position, failure)),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_stream_mesh_build(
+        &mut self,
+        renderer: &mut HardwareRenderer,
+        heap: &mut HeapAccounting,
+        texture: rustcraft_platform_api::TextureHandle,
+        center: ChunkPos,
+        rebuild_chunks: &[ChunkPos],
+        evictions: &[ChunkPos],
+        blocked_position: ChunkPos,
+        current_tick: u64,
+    ) -> PlatformResult<StreamProgress> {
+        let mut clock = PspClock;
+        let preflight_started = clock.now_micros()?;
         let preflight = {
             let transition = &mut self.streaming_transition;
             let chunks = &self.chunks;
             let chunk_handles = &self.chunk_handles;
+            let meshes = &self.meshes;
             transition.preflight_meshes(center, || {
-                preflight_window_mesh_capacity(
+                preflight_staged_window_mesh_capacity(
                     chunks,
                     chunk_handles,
-                    &self.meshes,
+                    meshes,
                     self.window,
                     center,
                     rebuild_chunks,
                 )
             })
         };
-        let preflight_us = stream_clock
+        let preflight_us = clock
             .now_micros()?
             .saturating_sub(preflight_started);
         match preflight {
             Ok(true) => {}
             Ok(false) => return Err(invalid_error(Operation::Memory)),
-            Err(error) => return Err(error),
+            Err(error) => {
+                return self.fail_pending_stream_mesh_build(
+                    renderer,
+                    blocked_position,
+                    current_tick,
+                    StreamFailure::MeshUpload(error),
+                );
+            }
         }
-        let blocked_position = evictions[..evict_count]
-            .first()
-            .copied()
-            .unwrap_or(old_center);
-        let mut upload_measurement = MeshUploadMeasurement::default();
+
+        let matches_pending = self.pending_stream_mesh_build.as_ref().is_some_and(|pending| {
+            pending.center == center
+                && pending.rebuild_count == rebuild_chunks.len()
+                && pending.rebuild_chunks[..pending.rebuild_count] == *rebuild_chunks
+        });
+        if !matches_pending {
+            self.discard_pending_stream_meshes(renderer)?;
+            let mut positions = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
+            if rebuild_chunks.len() > positions.len() {
+                return Err(invalid_error(Operation::Memory));
+            }
+            positions[..rebuild_chunks.len()].copy_from_slice(rebuild_chunks);
+            let mut staged_meshes = Vec::new();
+            if staged_meshes
+                .try_reserve_exact(SAVED_WORLD_MESHES)
+                .is_err()
+            {
+                return self.fail_pending_stream_mesh_build(
+                    renderer,
+                    blocked_position,
+                    current_tick,
+                    StreamFailure::MeshUpload(allocation_error()),
+                );
+            }
+            self.pending_stream_mesh_build = Some(PendingStreamMeshBuild {
+                center,
+                rebuild_chunks: positions,
+                rebuild_count: rebuild_chunks.len(),
+                chunk_index: 0,
+                section_y: 0,
+                mesh: None,
+                lightmap: MeshLightmapSnapshot::capture(&self.lightmap),
+                staged_meshes,
+                timing: MeshBuildTiming::default(),
+                work_us: 0,
+                preflight_us: 0,
+            });
+        }
+        let pending = self
+            .pending_stream_mesh_build
+            .as_mut()
+            .ok_or_else(|| invalid_error(Operation::Render))?;
+        pending.preflight_us = pending.preflight_us.saturating_add(preflight_us);
+
+        let step = build_next_stream_mesh_slice(
+            &self.chunks,
+            &self.chunk_handles,
+            self.window,
+            pending,
+            texture,
+            renderer,
+            heap,
+        );
+        match step {
+            Ok(StreamMeshBuildStep::Progress | StreamMeshBuildStep::Restarted) => {
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: None,
+                });
+            }
+            Ok(StreamMeshBuildStep::Complete) => {}
+            Err(error) => {
+                return self.fail_pending_stream_mesh_build(
+                    renderer,
+                    blocked_position,
+                    current_tick,
+                    StreamFailure::MeshUpload(error),
+                );
+            }
+        }
+
+        let pending = self
+            .pending_stream_mesh_build
+            .take()
+            .ok_or_else(|| invalid_error(Operation::Render))?;
+        let mut next_meshes = Vec::new();
+        if next_meshes
+            .try_reserve_exact(SAVED_WORLD_MESHES)
+            .is_err()
+        {
+            self.pending_stream_mesh_build = Some(pending);
+            return self.fail_pending_stream_mesh_build(
+                renderer,
+                blocked_position,
+                current_tick,
+                StreamFailure::MeshUpload(allocation_error()),
+            );
+        }
+        let mut obsolete_handles = Vec::new();
+        if obsolete_handles
+            .try_reserve_exact(self.meshes.len())
+            .is_err()
+        {
+            self.pending_stream_mesh_build = Some(pending);
+            return self.fail_pending_stream_mesh_build(
+                renderer,
+                blocked_position,
+                current_tick,
+                StreamFailure::MeshUpload(allocation_error()),
+            );
+        }
+        let mut reused_mesh_count = 0_usize;
+        for mesh in &self.meshes {
+            let position = self.chunks.position(mesh.chunk).map_err(chunk_error)?;
+            if self.window.contains(center, position) && !rebuild_chunks.contains(&position) {
+                next_meshes.push(*mesh);
+                reused_mesh_count += 1;
+            } else {
+                obsolete_handles.push(mesh.handle);
+            }
+        }
+        next_meshes.extend(pending.staged_meshes.iter().copied());
+
+        let mut rollback_meshes = None;
+        let mut next_meshes = Some(next_meshes);
+        let mut eviction_us = 0_u64;
         let replacement = {
             let transition = &mut self.streaming_transition;
             let chunks = &mut self.chunks;
-            let chunk_handles = &self.chunk_handles;
             let meshes = &mut self.meshes;
-            let renderer = &mut *renderer;
-            let mesh_window = MeshWindowContext {
-                window: self.window,
-                center,
-                lightmap: &self.lightmap,
-            };
-            let restore_mesh_window = MeshWindowContext {
-                center: old_center,
-                ..mesh_window
-            };
             transition.execute_mesh_commit(center, blocked_position, current_tick, |stage| {
                 match stage {
-                    MeshReplacementStage::Replace => upload_window_meshes_timed(
-                        chunks,
-                        chunk_handles,
-                        meshes,
-                        renderer,
-                        texture,
-                        mesh_window,
-                        rebuild_chunks,
-                        preflight_us,
-                        &mut upload_measurement,
-                    ),
+                    MeshReplacementStage::Replace => {
+                        let Some(replacement) = next_meshes.take() else {
+                            return Err(invalid_error(Operation::Memory));
+                        };
+                        rollback_meshes = Some(core::mem::replace(meshes, replacement));
+                        Ok(())
+                    }
                     MeshReplacementStage::Commit => {
-                        let eviction_started = stream_clock.now_micros()?;
-                        let result = chunks
-                            .evict_clean_many(&evictions[..evict_count])
-                            .map_err(chunk_error);
-                        upload_measurement.eviction_us = stream_clock
-                            .now_micros()?
-                            .saturating_sub(eviction_started);
+                        let started = clock.now_micros()?;
+                        let result = chunks.evict_clean_many(evictions).map_err(chunk_error);
+                        eviction_us = clock.now_micros()?.saturating_sub(started);
                         result
                     }
                     MeshReplacementStage::Restore => {
-                        clear_world_meshes(meshes, renderer)?;
-                        upload_window_meshes_from_store(
-                            chunks,
-                            chunk_handles,
-                            meshes,
-                            renderer,
-                            texture,
-                            restore_mesh_window,
-                            None,
-                            None,
-                            None,
-                        )
+                        if let Some(previous) = rollback_meshes.take() {
+                            *meshes = previous;
+                        }
+                        for mesh in &pending.staged_meshes {
+                            renderer.release_mesh(mesh.handle)?;
+                        }
+                        Ok(())
                     }
                 }
             })
         };
+
         match replacement {
             Ok(true) => {
-                let evicted_positions = &evictions[..evict_count];
+                let release_started = clock.now_micros()?;
+                for handle in obsolete_handles {
+                    renderer.release_mesh(handle)?;
+                }
+                let release_us = clock.now_micros()?.saturating_sub(release_started);
+                let evicted_positions = evictions;
                 self.chunk_handles.retain(|&handle| {
                     self.chunks
                         .position(handle)
                         .is_ok_and(|position| !evicted_positions.contains(&position))
                 });
+                let mut upload = MeshUploadMeasurement::default();
+                upload.precommit_us = self.stream_precommit_timing.elapsed_us;
+                upload.chunk_save_us = self.stream_precommit_timing.save_us;
+                upload.preflight_us = pending.preflight_us;
+                upload.elapsed_us = pending.work_us;
+                upload.release_us = release_us;
+                upload.geometry_build_us = pending.timing.geometry_build_us;
+                upload.vertex_convert_us = pending.timing.vertex_convert_us;
+                upload.renderer_upload_us = pending.timing.renderer_upload_us;
+                upload.eviction_us = eviction_us;
+                upload.mesh_count = self.meshes.len();
+                upload.vertex_count = self.meshes.iter().map(|mesh| mesh.vertices).sum();
+                upload.rebuilt_chunk_count = pending.rebuild_count;
+                upload.reused_mesh_count = reused_mesh_count;
+                upload.advance_us = self
+                    .stream_precommit_timing
+                    .elapsed_us
+                    .saturating_add(pending.work_us)
+                    .saturating_add(pending.preflight_us)
+                    .saturating_add(eviction_us)
+                    .saturating_add(release_us);
+                self.stream_precommit_timing = StreamPrecommitTiming::default();
+                Ok(StreamProgress {
+                    transitioning: false,
+                    event: Some(StreamEvent::Committed { center, upload }),
+                })
             }
-            Ok(false) => return Err(invalid_error(Operation::Memory)),
-            Err(MeshReplacementError::Replace(upload)) => {
-                return Ok(StreamProgress {
+            Ok(false) => {
+                for mesh in &pending.staged_meshes {
+                    renderer.release_mesh(mesh.handle)?;
+                }
+                self.streaming_transition.fail(blocked_position, current_tick);
+                Ok(StreamProgress {
                     transitioning: true,
                     event: Some(StreamEvent::Failed(
                         blocked_position,
-                        StreamFailure::MeshUpload(upload),
+                        StreamFailure::ChunkEviction(invalid_error(Operation::Memory)),
                     )),
-                });
+                })
+            }
+            Err(MeshReplacementError::Replace(upload)) => {
+                self.fail_pending_stream_mesh_build(
+                    renderer,
+                    blocked_position,
+                    current_tick,
+                    StreamFailure::MeshUpload(upload),
+                )
             }
             Err(MeshReplacementError::ReplaceAndRestore { replace, restore }) => {
-                clear_world_meshes(&mut self.meshes, renderer)?;
-                return Ok(StreamProgress {
+                self.pending_stream_mesh_build = None;
+                self.streaming_transition.fail(blocked_position, current_tick);
+                Ok(StreamProgress {
                     transitioning: true,
                     event: Some(StreamEvent::Failed(
                         blocked_position,
@@ -2255,20 +2476,21 @@ impl InteractiveWorld {
                             restore,
                         },
                     )),
-                });
+                })
             }
             Err(MeshReplacementError::Commit(eviction)) => {
-                return Ok(StreamProgress {
+                self.pending_stream_mesh_build = None;
+                Ok(StreamProgress {
                     transitioning: true,
                     event: Some(StreamEvent::Failed(
                         blocked_position,
                         StreamFailure::ChunkEviction(eviction),
                     )),
-                });
+                })
             }
             Err(MeshReplacementError::CommitAndRestore { commit, restore }) => {
-                clear_world_meshes(&mut self.meshes, renderer)?;
-                return Ok(StreamProgress {
+                self.pending_stream_mesh_build = None;
+                Ok(StreamProgress {
                     transitioning: true,
                     event: Some(StreamEvent::Failed(
                         blocked_position,
@@ -2277,22 +2499,9 @@ impl InteractiveWorld {
                             restore,
                         },
                     )),
-                });
+                })
             }
         }
-        upload_measurement.advance_us = stream_clock
-            .now_micros()?
-            .saturating_sub(stream_started);
-        upload_measurement.precommit_us = self.stream_precommit_timing.elapsed_us;
-        upload_measurement.chunk_save_us = self.stream_precommit_timing.save_us;
-        self.stream_precommit_timing = StreamPrecommitTiming::default();
-        Ok(StreamProgress {
-            transitioning: false,
-            event: Some(StreamEvent::Committed {
-                center,
-                upload: upload_measurement,
-            }),
-        })
     }
 
     fn queue_skylight_rebuild(&mut self, center: ChunkPos) -> PlatformResult<()> {
@@ -2809,6 +3018,7 @@ impl InteractiveWorld {
     }
 
     fn clear_meshes(&mut self, renderer: &mut HardwareRenderer) -> PlatformResult<()> {
+        self.discard_pending_stream_meshes(renderer)?;
         clear_world_meshes(&mut self.meshes, renderer)
     }
 
@@ -2826,6 +3036,267 @@ fn clear_world_meshes(
     }
     meshes.clear();
     Ok(())
+}
+
+fn upload_chunk_mesh_batches(
+    mesh: &ChunkMesh,
+    chunk: ChunkHandle,
+    position: ChunkPos,
+    texture: rustcraft_platform_api::TextureHandle,
+    meshes: &mut Vec<WorldMesh>,
+    renderer: &mut HardwareRenderer,
+    heap: &mut HeapAccounting,
+    timing: Option<&mut MeshBuildTiming>,
+) -> PlatformResult<()> {
+    let mut timing = timing;
+    let mut timing_clock = PspClock;
+    let sort_center = section_mesh_center(position, mesh.section_y())?;
+    for (source_vertices, pass) in [
+        (mesh.vertices(), RenderPass::Opaque),
+        (mesh.cutout_vertices(), RenderPass::Cutout),
+        (
+            mesh.translucent_vertices(),
+            if cfg!(feature = "glass-preview-opaque") {
+                RenderPass::Opaque
+            } else {
+                RenderPass::Translucent
+            },
+        ),
+    ] {
+        if source_vertices.is_empty() {
+            continue;
+        }
+        for source_batch in source_vertices.chunks(RENDER_MESH_VERTEX_BUDGET) {
+            if meshes.len() >= SAVED_WORLD_MESHES {
+                return Err(allocation_error());
+            }
+            let batch_bytes = source_batch
+                .len()
+                .checked_mul(core::mem::size_of::<RenderVertex>())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(|| invalid_error(Operation::Heap))?;
+            let reserved_bytes = batch_bytes
+                .checked_mul(2)
+                .ok_or_else(|| invalid_error(Operation::Heap))?;
+            heap.reserve(reserved_bytes)?;
+            let upload = (|| {
+                let convert_started = if timing.is_some() {
+                    Some(timing_clock.now_micros()?)
+                } else {
+                    None
+                };
+                let mut vertices = Vec::new();
+                vertices
+                    .try_reserve_exact(source_batch.len())
+                    .map_err(|_| allocation_error())?;
+                vertices.extend(source_batch.iter().map(|vertex| {
+                    RenderVertex::new(
+                        vertex.texture.atlas_uv(vertex.uv),
+                        vertex.color,
+                        vertex.position,
+                    )
+                }));
+                let vertex_count = vertices.len();
+                let data = match MeshData::new(&vertices, Some(texture), pass) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        MESH_FAILURE.record(
+                            2,
+                            0,
+                            position,
+                            mesh.section_y(),
+                            render_pass_code(pass),
+                            vertex_count,
+                        );
+                        return Err(error);
+                    }
+                };
+                let vertex_convert_us = if let Some(started) = convert_started {
+                    timing_clock.now_micros()?.saturating_sub(started)
+                } else {
+                    0
+                };
+                let upload_started = if timing.is_some() {
+                    Some(timing_clock.now_micros()?)
+                } else {
+                    None
+                };
+                let handle = match renderer.upload_mesh(data) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        MESH_FAILURE.record(
+                            3,
+                            error.code,
+                            position,
+                            mesh.section_y(),
+                            render_pass_code(pass),
+                            vertex_count,
+                        );
+                        return Err(error);
+                    }
+                };
+                let renderer_upload_us = if let Some(started) = upload_started {
+                    timing_clock.now_micros()?.saturating_sub(started)
+                } else {
+                    0
+                };
+                Ok((handle, vertex_count, vertex_convert_us, renderer_upload_us))
+            })();
+            let (handle, vertex_count, vertex_convert_us, renderer_upload_us) = match upload {
+                Ok(uploaded) => {
+                    heap.release(batch_bytes)?;
+                    uploaded
+                }
+                Err(error) => {
+                    heap.release(reserved_bytes)?;
+                    return Err(error);
+                }
+            };
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.vertex_convert_us =
+                    timing.vertex_convert_us.saturating_add(vertex_convert_us);
+                timing.renderer_upload_us =
+                    timing.renderer_upload_us.saturating_add(renderer_upload_us);
+            }
+            meshes.push(WorldMesh {
+                handle,
+                chunk,
+                section_y: mesh.section_y(),
+                vertices: vertex_count,
+                pass,
+                sort_center,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_next_stream_mesh_slice(
+    chunks: &ChunkStore,
+    chunk_handles: &[ChunkHandle],
+    window: ChunkWindow,
+    pending: &mut PendingStreamMeshBuild,
+    texture: rustcraft_platform_api::TextureHandle,
+    renderer: &mut HardwareRenderer,
+    heap: &mut HeapAccounting,
+) -> PlatformResult<StreamMeshBuildStep> {
+    let mut clock = PspClock;
+    let started = clock.now_micros()?;
+    while pending.chunk_index < pending.rebuild_count {
+        let position = pending.rebuild_chunks[pending.chunk_index];
+        let Some(&handle) = chunk_handles
+            .iter()
+            .find(|&&candidate| chunks.position(candidate).ok() == Some(position))
+        else {
+            return Err(invalid_error(Operation::Memory));
+        };
+        if pending.section_y >= 16 {
+            pending.chunk_index += 1;
+            pending.section_y = 0;
+            continue;
+        }
+        if chunks
+            .section_storage_kind(handle, pending.section_y)
+            .map_err(chunk_error)?
+            .is_none()
+        {
+            pending.section_y += 1;
+            continue;
+        }
+
+        let slice_limit = heap
+            .current_bytes()
+            .checked_add(STREAM_MESH_SLICE_TRANSIENT_BUDGET)
+            .ok_or_else(|| invalid_error(Operation::Heap))?;
+        if slice_limit > heap.limit_bytes() {
+            return Err(invalid_error(Operation::Heap));
+        }
+
+        let start_y = pending
+            .mesh
+            .as_ref()
+            .map(ChunkMesh::next_local_y)
+            .unwrap_or(0);
+        let end_y = start_y.saturating_add(1).min(16);
+        let geometry_started = clock.now_micros()?;
+        let part = match ChunkMesh::build_in_window_y_range_with_lightmap(
+            chunks,
+            handle,
+            pending.section_y,
+            CHUNK_MESH_VERTEX_BUDGET,
+            ChunkMeshYRange::new(start_y, end_y),
+            (window, pending.center),
+            pending.lightmap.pixels(),
+        ) {
+            Ok(mesh) => mesh,
+            Err(error) => {
+                MESH_FAILURE.record(
+                    1,
+                    chunk_mesh_error_code(error),
+                    position,
+                    pending.section_y,
+                    -1,
+                    0,
+                );
+                return Err(mesh_error(error));
+            }
+        };
+        pending.timing.geometry_build_us = pending
+            .timing
+            .geometry_build_us
+            .saturating_add(clock.now_micros()?.saturating_sub(geometry_started));
+
+        if let Some(mesh) = pending.mesh.as_mut() {
+            if let Err(error) = mesh.append_slice(part, CHUNK_MESH_VERTEX_BUDGET) {
+                if error != ChunkMeshError::SourceChanged {
+                    return Err(mesh_error(error));
+                }
+                pending.mesh = None;
+                for staged in pending.staged_meshes.drain(..) {
+                    renderer.release_mesh(staged.handle)?;
+                }
+                pending.chunk_index = 0;
+                pending.section_y = 0;
+                pending.work_us = pending
+                    .work_us
+                    .saturating_add(clock.now_micros()?.saturating_sub(started));
+                return Ok(StreamMeshBuildStep::Restarted);
+            }
+        } else {
+            pending.mesh = Some(part);
+        }
+
+        let mesh = pending
+            .mesh
+            .as_ref()
+            .ok_or_else(|| invalid_error(Operation::Render))?;
+        let complete_section = mesh.is_complete();
+        if complete_section {
+            let mesh = pending
+                .mesh
+                .take()
+                .ok_or_else(|| invalid_error(Operation::Render))?;
+            upload_chunk_mesh_batches(
+                &mesh,
+                handle,
+                position,
+                texture,
+                &mut pending.staged_meshes,
+                renderer,
+                heap,
+                Some(&mut pending.timing),
+            )?;
+            pending.section_y += 1;
+        }
+        pending.work_us = pending
+            .work_us
+            .saturating_add(clock.now_micros()?.saturating_sub(started));
+        return Ok(StreamMeshBuildStep::Progress);
+    }
+    pending.work_us = pending
+        .work_us
+        .saturating_add(clock.now_micros()?.saturating_sub(started));
+    Ok(StreamMeshBuildStep::Complete)
 }
 
 fn upload_window_meshes_from_store(
@@ -3341,6 +3812,11 @@ fn sync_heap_usage(
         .as_ref()
         .and_then(|pending| pending.mesh.as_ref())
         .map_or(0, |mesh| mesh.memory_bytes() as u64);
+    let pending_stream_mesh_bytes = world
+        .pending_stream_mesh_build
+        .as_ref()
+        .and_then(|pending| pending.mesh.as_ref())
+        .map_or(0, |mesh| mesh.memory_bytes() as u64);
     let pending_light_bytes = world
         .pending_light_rebuild
         .as_ref()
@@ -3350,6 +3826,7 @@ fn sync_heap_usage(
         .and_then(|bytes| bytes.checked_add(world.chunks.light_bytes() as u64))
         .and_then(|bytes| bytes.checked_add(region_bytes))
         .and_then(|bytes| bytes.checked_add(pending_mesh_bytes))
+        .and_then(|bytes| bytes.checked_add(pending_stream_mesh_bytes))
         .and_then(|bytes| bytes.checked_add(pending_light_bytes))
         .ok_or_else(|| invalid_error(Operation::Heap))?;
     let accounted = heap.current_bytes();
@@ -3655,6 +4132,51 @@ fn preflight_window_mesh_capacity(
                 return Err(allocation_error());
             }
         }
+    }
+    Ok(())
+}
+
+fn preflight_staged_window_mesh_capacity(
+    chunks: &ChunkStore,
+    chunk_handles: &[ChunkHandle],
+    existing_meshes: &[WorldMesh],
+    window: ChunkWindow,
+    center: ChunkPos,
+    rebuild_chunks: &[ChunkPos],
+) -> PlatformResult<()> {
+    preflight_window_mesh_capacity(
+        chunks,
+        chunk_handles,
+        existing_meshes,
+        window,
+        center,
+        rebuild_chunks,
+    )?;
+
+    let mut staged_upper_bound = 0_usize;
+    for &handle in chunk_handles {
+        let position = chunks.position(handle).map_err(chunk_error)?;
+        if !window.contains(center, position) || !rebuild_chunks.contains(&position) {
+            continue;
+        }
+        for section_y in 0..16 {
+            if chunks
+                .section_storage_kind(handle, section_y)
+                .map_err(chunk_error)?
+                .is_some()
+            {
+                staged_upper_bound = staged_upper_bound
+                    .checked_add(WORLD_MESH_BATCHES_PER_SECTION)
+                    .ok_or_else(allocation_error)?;
+            }
+        }
+    }
+    let peak_mesh_count = existing_meshes
+        .len()
+        .checked_add(staged_upper_bound)
+        .ok_or_else(allocation_error)?;
+    if peak_mesh_count > SAVED_WORLD_MESHES {
+        return Err(allocation_error());
     }
     Ok(())
 }
