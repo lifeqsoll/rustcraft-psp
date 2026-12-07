@@ -190,6 +190,11 @@ impl RegionWritePlan {
         &self.append_sectors
     }
 
+    /// Heap bytes retained by the append buffer, excluding allocator metadata.
+    pub fn memory_bytes(&self) -> usize {
+        self.append_sectors.capacity()
+    }
+
     pub const fn location_entry(&self) -> [u8; 4] {
         self.location_entry
     }

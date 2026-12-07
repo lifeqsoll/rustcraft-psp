@@ -1,5 +1,6 @@
 //! Journaled, streaming commits for legacy region chunk records.
 
+use alloc::string::String;
 use rustcraft_platform_api::{
     DirectoryEntry, OpenOptions, PlatformError, SeekFrom, Storage, read_exact, write_all,
 };
@@ -25,6 +26,7 @@ pub enum TransactionError {
     RegionTooLarge,
     RegionTooShort,
     SnapshotBufferTooSmall,
+    AllocationFailed,
 }
 
 impl From<PlatformError> for TransactionError {
@@ -50,6 +52,256 @@ struct JournalRecord {
     new_timestamp: [u8; 4],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RegionWriteStage {
+    Prepare,
+    Append,
+    FlushAppend,
+    PublishHeader,
+    FlushHeader,
+    RemoveJournal,
+    FlushRemoval,
+    Complete,
+    Failed(TransactionError),
+}
+
+/// A journaled region write that can be advanced in bounded append slices.
+///
+/// The journal is published before any region payload is appended. The old
+/// location and timestamp remain authoritative until all append sectors have
+/// been flushed; only then are the two header entries published and flushed.
+/// Callers must serialize writes to a region while this job is active.
+pub struct RegionWriteJob<F> {
+    region_path: String,
+    journal_path: String,
+    journal_temp_path: String,
+    file: Option<F>,
+    snapshot_len: usize,
+    header_offset: usize,
+    timestamp_offset: usize,
+    old_location: [u8; 4],
+    old_timestamp: [u8; 4],
+    journal: [u8; JOURNAL_BYTES],
+    plan: RegionWritePlan,
+    appended: usize,
+    stage: RegionWriteStage,
+}
+
+impl<F: Copy> RegionWriteJob<F> {
+    /// Validate and own one region write plan. This does not perform I/O.
+    pub fn new(
+        region_path: &str,
+        journal_path: &str,
+        journal_temp_path: &str,
+        region_snapshot: &[u8],
+        plan: RegionWritePlan,
+        limits: RegionLimits,
+    ) -> Result<Self, TransactionError> {
+        validate_paths(region_path, journal_path, journal_temp_path)?;
+        let region = crate::RegionFile::parse(region_snapshot, limits)?;
+        let sector_bytes = usize::try_from(region.sector_count())
+            .ok()
+            .and_then(|count| count.checked_mul(REGION_SECTOR_BYTES))
+            .ok_or(TransactionError::InvalidPlan)?;
+        if plan.sector_offset() != region.sector_count()
+            || sector_bytes != region_snapshot.len()
+            || plan.header_index() >= REGION_INDEX_ENTRIES
+            || plan.append_sectors().is_empty()
+            || plan.append_sectors().len() != usize::from(plan.sector_count()) * REGION_SECTOR_BYTES
+            || plan.location_entry()[3] != plan.sector_count()
+            || decode_sector_offset(plan.location_entry()) != plan.sector_offset()
+        {
+            return Err(TransactionError::InvalidPlan);
+        }
+
+        let new_len = region_snapshot
+            .len()
+            .checked_add(plan.append_sectors().len())
+            .ok_or(TransactionError::RegionTooLarge)?;
+        if new_len > limits.max_file_bytes {
+            return Err(TransactionError::RegionTooLarge);
+        }
+        let header_offset = plan
+            .header_index()
+            .checked_mul(4)
+            .ok_or(TransactionError::InvalidPlan)?;
+        let timestamp_offset = REGION_SECTOR_BYTES
+            .checked_add(header_offset)
+            .ok_or(TransactionError::InvalidPlan)?;
+        let old_location: [u8; 4] = region_snapshot
+            .get(header_offset..header_offset + 4)
+            .ok_or(TransactionError::InvalidPlan)?
+            .try_into()
+            .map_err(|_| TransactionError::InvalidPlan)?;
+        let old_timestamp: [u8; 4] = region_snapshot
+            .get(timestamp_offset..timestamp_offset + 4)
+            .ok_or(TransactionError::InvalidPlan)?
+            .try_into()
+            .map_err(|_| TransactionError::InvalidPlan)?;
+        let journal = encode_journal(JournalRecord {
+            header_index: plan.header_index(),
+            old_len: region_snapshot.len(),
+            new_len,
+            old_location,
+            old_timestamp,
+            new_location: plan.location_entry(),
+            new_timestamp: plan.timestamp_entry(),
+        })?;
+
+        Ok(Self {
+            region_path: copy_path(region_path)?,
+            journal_path: copy_path(journal_path)?,
+            journal_temp_path: copy_path(journal_temp_path)?,
+            file: None,
+            snapshot_len: region_snapshot.len(),
+            header_offset,
+            timestamp_offset,
+            old_location,
+            old_timestamp,
+            journal,
+            plan,
+            appended: 0,
+            stage: RegionWriteStage::Prepare,
+        })
+    }
+
+    /// Advance journaled persistence. At most `append_budget` payload bytes
+    /// are passed to the region file per call; short writes are retried within
+    /// that same byte budget. Journal and header records are fixed-size work.
+    pub fn step<S: Storage<File = F>>(
+        &mut self,
+        storage: &mut S,
+        append_budget: usize,
+    ) -> Result<bool, TransactionError> {
+        match self.step_inner(storage, append_budget) {
+            Ok(complete) => Ok(complete),
+            Err(error) => {
+                if let Some(file) = self.file.take() {
+                    let _ = storage.close(file);
+                }
+                self.stage = RegionWriteStage::Failed(error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Bytes retained by this job, excluding allocator metadata.
+    pub fn memory_bytes(&self) -> usize {
+        self.plan
+            .memory_bytes()
+            .saturating_add(self.region_path.capacity())
+            .saturating_add(self.journal_path.capacity())
+            .saturating_add(self.journal_temp_path.capacity())
+    }
+
+    fn step_inner<S: Storage<File = F>>(
+        &mut self,
+        storage: &mut S,
+        append_budget: usize,
+    ) -> Result<bool, TransactionError> {
+        loop {
+            match self.stage {
+                RegionWriteStage::Prepare => {
+                    let file = storage.open(&self.region_path, OpenOptions::READ_WRITE)?;
+                    self.file = Some(file);
+                    let actual_len = file_len(storage, file)?;
+                    if actual_len != self.snapshot_len as u64 {
+                        return Err(TransactionError::ConcurrentModification);
+                    }
+                    let mut current_location = [0; 4];
+                    let mut current_timestamp = [0; 4];
+                    read_at(storage, file, self.header_offset, &mut current_location)?;
+                    read_at(storage, file, self.timestamp_offset, &mut current_timestamp)?;
+                    if current_location != self.old_location
+                        || current_timestamp != self.old_timestamp
+                    {
+                        return Err(TransactionError::ConcurrentModification);
+                    }
+                    if path_exists(storage, &self.journal_path)? {
+                        return Err(TransactionError::ActiveJournal);
+                    }
+                    publish_journal(
+                        storage,
+                        &self.journal_temp_path,
+                        &self.journal_path,
+                        &self.journal,
+                    )?;
+                    storage.flush(file)?;
+                    self.stage = RegionWriteStage::Append;
+                }
+                RegionWriteStage::Append => {
+                    if self.appended == self.plan.append_sectors().len() {
+                        self.stage = RegionWriteStage::FlushAppend;
+                        continue;
+                    }
+                    if append_budget == 0 {
+                        return Ok(false);
+                    }
+                    let remaining = self.plan.append_sectors().len() - self.appended;
+                    let count = remaining.min(append_budget);
+                    let offset = self
+                        .snapshot_len
+                        .checked_add(self.appended)
+                        .ok_or(TransactionError::RegionTooLarge)?;
+                    let offset =
+                        i64::try_from(offset).map_err(|_| TransactionError::RegionTooLarge)?;
+                    let file = self.file.ok_or(TransactionError::InvalidPlan)?;
+                    storage.seek(file, offset, SeekFrom::Start)?;
+                    write_all(
+                        storage,
+                        file,
+                        &self.plan.append_sectors()[self.appended..self.appended + count],
+                    )?;
+                    self.appended += count;
+                    if self.appended == self.plan.append_sectors().len() {
+                        self.stage = RegionWriteStage::FlushAppend;
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                RegionWriteStage::FlushAppend => {
+                    storage.flush(self.file.ok_or(TransactionError::InvalidPlan)?)?;
+                    self.stage = RegionWriteStage::PublishHeader;
+                }
+                RegionWriteStage::PublishHeader => {
+                    let file = self.file.ok_or(TransactionError::InvalidPlan)?;
+                    write_at(
+                        storage,
+                        file,
+                        self.header_offset,
+                        &self.plan.location_entry(),
+                    )?;
+                    write_at(
+                        storage,
+                        file,
+                        self.timestamp_offset,
+                        &self.plan.timestamp_entry(),
+                    )?;
+                    self.stage = RegionWriteStage::FlushHeader;
+                }
+                RegionWriteStage::FlushHeader => {
+                    storage.flush(self.file.ok_or(TransactionError::InvalidPlan)?)?;
+                    self.stage = RegionWriteStage::RemoveJournal;
+                }
+                RegionWriteStage::RemoveJournal => {
+                    storage.remove_file(&self.journal_path)?;
+                    self.stage = RegionWriteStage::FlushRemoval;
+                }
+                RegionWriteStage::FlushRemoval => {
+                    let file = self.file.ok_or(TransactionError::InvalidPlan)?;
+                    storage.flush(file)?;
+                    self.file = None;
+                    storage.close(file)?;
+                    self.stage = RegionWriteStage::Complete;
+                    return Ok(true);
+                }
+                RegionWriteStage::Complete => return Ok(true),
+                RegionWriteStage::Failed(error) => return Err(error),
+            }
+        }
+    }
+}
+
 /// Append and publish a chunk record, leaving an undo journal until the region
 /// and journal updates have been flushed successfully.
 ///
@@ -68,109 +320,39 @@ pub fn commit_region_write<S: Storage>(
     plan: &RegionWritePlan,
     limits: RegionLimits,
 ) -> Result<(), TransactionError> {
-    validate_paths(region_path, journal_path, journal_temp_path)?;
-    let region = crate::RegionFile::parse(region_snapshot, limits)?;
-    let sector_bytes = usize::try_from(region.sector_count())
-        .ok()
-        .and_then(|count| count.checked_mul(REGION_SECTOR_BYTES))
-        .ok_or(TransactionError::InvalidPlan)?;
-    if plan.sector_offset() != region.sector_count()
-        || sector_bytes != region_snapshot.len()
-        || plan.header_index() >= REGION_INDEX_ENTRIES
-        || plan.append_sectors().is_empty()
-        || plan.append_sectors().len() != usize::from(plan.sector_count()) * REGION_SECTOR_BYTES
-        || plan.location_entry()[3] != plan.sector_count()
-        || decode_sector_offset(plan.location_entry()) != plan.sector_offset()
-    {
-        return Err(TransactionError::InvalidPlan);
-    }
+    commit_region_write_owned(
+        storage,
+        region_path,
+        journal_path,
+        journal_temp_path,
+        region_snapshot,
+        plan.clone(),
+        limits,
+    )
+}
 
-    let new_len = region_snapshot
-        .len()
-        .checked_add(plan.append_sectors().len())
-        .ok_or(TransactionError::RegionTooLarge)?;
-    if new_len > limits.max_file_bytes {
-        return Err(TransactionError::RegionTooLarge);
-    }
-    let header_offset = plan
-        .header_index()
-        .checked_mul(4)
-        .ok_or(TransactionError::InvalidPlan)?;
-    let timestamp_offset = REGION_SECTOR_BYTES
-        .checked_add(header_offset)
-        .ok_or(TransactionError::InvalidPlan)?;
-    let old_location: [u8; 4] = region_snapshot
-        .get(header_offset..header_offset + 4)
-        .ok_or(TransactionError::InvalidPlan)?
-        .try_into()
-        .map_err(|_| TransactionError::InvalidPlan)?;
-    let old_timestamp: [u8; 4] = region_snapshot
-        .get(timestamp_offset..timestamp_offset + 4)
-        .ok_or(TransactionError::InvalidPlan)?
-        .try_into()
-        .map_err(|_| TransactionError::InvalidPlan)?;
-    let journal = JournalRecord {
-        header_index: plan.header_index(),
-        old_len: region_snapshot.len(),
-        new_len,
-        old_location,
-        old_timestamp,
-        new_location: plan.location_entry(),
-        new_timestamp: plan.timestamp_entry(),
-    };
-    let encoded_journal = encode_journal(journal)?;
-
-    let region_file = storage.open(region_path, OpenOptions::READ_WRITE)?;
-    let result = (|| {
-        let actual_len = file_len(storage, region_file)?;
-        if actual_len != region_snapshot.len() as u64 {
-            return Err(TransactionError::ConcurrentModification);
-        }
-        let mut current_location = [0; 4];
-        let mut current_timestamp = [0; 4];
-        read_at(storage, region_file, header_offset, &mut current_location)?;
-        read_at(
-            storage,
-            region_file,
-            timestamp_offset,
-            &mut current_timestamp,
-        )?;
-        if current_location != old_location || current_timestamp != old_timestamp {
-            return Err(TransactionError::ConcurrentModification);
-        }
-        if path_exists(storage, journal_path)? {
-            return Err(TransactionError::ActiveJournal);
-        }
-
-        publish_journal(storage, journal_temp_path, journal_path, &encoded_journal)?;
-        storage.flush(region_file)?;
-
-        write_at(
-            storage,
-            region_file,
-            region_snapshot.len(),
-            plan.append_sectors(),
-        )?;
-        storage.flush(region_file)?;
-        write_at(storage, region_file, header_offset, &plan.location_entry())?;
-        write_at(
-            storage,
-            region_file,
-            timestamp_offset,
-            &plan.timestamp_entry(),
-        )?;
-        storage.flush(region_file)?;
-
-        storage.remove_file(journal_path)?;
-        storage.flush(region_file)?;
-        Ok(())
-    })();
-    let close = storage.close(region_file);
-    match (result, close) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(TransactionError::Storage(error)),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+/// Synchronously complete a transaction using the same state machine as the
+/// cooperative writer. The plan is consumed so its append buffer is not
+/// duplicated on constrained platforms.
+pub fn commit_region_write_owned<S: Storage>(
+    storage: &mut S,
+    region_path: &str,
+    journal_path: &str,
+    journal_temp_path: &str,
+    region_snapshot: &[u8],
+    plan: RegionWritePlan,
+    limits: RegionLimits,
+) -> Result<(), TransactionError> {
+    let mut job = RegionWriteJob::<S::File>::new(
+        region_path,
+        journal_path,
+        journal_temp_path,
+        region_snapshot,
+        plan,
+        limits,
+    )?;
+    while !job.step(storage, usize::MAX)? {}
+    Ok(())
 }
 
 /// Roll back a region with a published transaction journal.
@@ -499,6 +681,15 @@ fn parent_path(path: &str) -> &str {
         Some(index) => &path[..index],
         None => ".",
     }
+}
+
+fn copy_path(path: &str) -> Result<String, TransactionError> {
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(path.len())
+        .map_err(|_| TransactionError::AllocationFailed)?;
+    owned.push_str(path);
+    Ok(owned)
 }
 
 fn path_exists<S: Storage>(storage: &mut S, path: &str) -> Result<bool, TransactionError> {

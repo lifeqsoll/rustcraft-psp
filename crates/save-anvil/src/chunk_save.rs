@@ -8,7 +8,7 @@ use rustcraft_platform_api::Storage;
 use crate::read_region_snapshot_recovering;
 use crate::{
     ChunkEditWriteError, ChunkExportError, LegacySectionLightArrays, RegionWriteLimits,
-    TransactionError, commit_region_write, export_chunk_block_arrays,
+    TransactionError, commit_region_write_owned, export_chunk_block_arrays,
     prepare_legacy_chunk_edit_write,
 };
 
@@ -87,13 +87,13 @@ pub fn commit_chunk_block_edit<S: Storage>(
 
     chunks.advance_lifecycle(handle, ChunkLifecycle::EvictPending)?;
     chunks.advance_lifecycle(handle, ChunkLifecycle::Saving)?;
-    match commit_region_write(
+    match commit_region_write_owned(
         storage,
         region_path,
         journal_path,
         journal_temp_path,
         region_snapshot,
-        &plan,
+        plan,
         limits.region,
     ) {
         Ok(()) => chunks

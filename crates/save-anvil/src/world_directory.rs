@@ -15,7 +15,7 @@ use crate::{
     NbtError, NbtLimits, RegionError, RegionFile, RegionLimits, RegionWriteError,
     RegionWriteLimits, Tag, TransactionError, WorldMetadataBuildError, build_legacy_level_dat,
     build_legacy_player_dat, build_legacy_player_save_dat, build_legacy_player_state_dat,
-    commit_region_write, compact_region, decode, decompress, legacy_session_lock_bytes,
+    commit_region_write_owned, compact_region, decode, decompress, legacy_session_lock_bytes,
     parse_legacy_player_motion_state, parse_legacy_player_save_state, prepare_chunk_write,
     read_region_snapshot_recovering, recover_region_compaction,
 };
@@ -490,13 +490,13 @@ impl LegacyWorldPaths {
             limits,
         )
         .map_err(WorldDirectoryError::RegionWrite)?;
-        commit_region_write(
+        commit_region_write_owned(
             storage,
             &paths.file,
             &paths.journal,
             &paths.journal_temp,
             snapshot,
-            &plan,
+            plan,
             limits.region,
         )
         .map_err(WorldDirectoryError::Transaction)?;

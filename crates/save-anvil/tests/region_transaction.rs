@@ -17,8 +17,8 @@ use rustcraft_platform_api::{
 use rustcraft_save_anvil::{
     ChunkSaveError, CompactionError, CompressionKind, CompressionLimits, LegacyChunkNbtMetadata,
     LegacyGeneratedChunkData, LegacySectionLightArrays, LegacyWorldData, LegacyWorldPaths,
-    NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteLimits, Tag,
-    TransactionError, build_legacy_chunk_nbt, build_legacy_generated_chunk_nbt,
+    NamedTag, NbtLimits, NbtString, RegionFile, RegionLimits, RegionWriteJob, RegionWriteLimits,
+    Tag, TransactionError, build_legacy_chunk_nbt, build_legacy_generated_chunk_nbt,
     commit_chunk_block_edit_from_storage, commit_region_write, compact_region, decode, decompress,
     export_chunk_block_arrays, import_region_chunk, legacy_152_block_light_properties,
     prepare_chunk_write, read_region_snapshot_recovering, recover_region_compaction,
@@ -67,6 +67,9 @@ struct MemoryStorage {
     directories: Vec<OpenDirectory>,
     failure: Failure,
     max_io: usize,
+    max_write_request: usize,
+    region_append_start: usize,
+    region_append_bytes_this_step: usize,
     writes: usize,
     flushes: usize,
     renames: usize,
@@ -75,6 +78,7 @@ struct MemoryStorage {
 
 impl MemoryStorage {
     fn with_region(bytes: Vec<u8>) -> Self {
+        let region_append_start = bytes.len();
         Self {
             files: vec![MemoryFile {
                 path: REGION_PATH.into(),
@@ -84,6 +88,9 @@ impl MemoryStorage {
             directories: Vec::new(),
             failure: Failure::None,
             max_io: usize::MAX,
+            max_write_request: 0,
+            region_append_start,
+            region_append_bytes_this_step: 0,
             writes: 0,
             flushes: 0,
             renames: 0,
@@ -149,6 +156,7 @@ impl Storage for MemoryStorage {
 
     fn write(&mut self, file: Self::File, input: &[u8]) -> Result<usize, PlatformError> {
         self.writes += 1;
+        self.max_write_request = self.max_write_request.max(input.len());
         if self.failure == Failure::Write(self.writes) {
             return Err(Self::io_error(Operation::Write));
         }
@@ -159,6 +167,10 @@ impl Storage for MemoryStorage {
         let index = handle.index;
         let start = handle.cursor;
         let count = input.len().min(self.max_io);
+        if self.files[index].path == REGION_PATH && start >= self.region_append_start {
+            self.region_append_bytes_this_step =
+                self.region_append_bytes_this_step.saturating_add(count);
+        }
         let end = start
             .checked_add(count)
             .ok_or_else(|| Self::io_error(Operation::Write))?;
@@ -422,6 +434,92 @@ fn commits_append_before_header_and_preserves_neighbor_records() {
     let untouched = region.chunk(neighbor.x(), neighbor.z()).unwrap().unwrap();
     assert_eq!(untouched.timestamp, 200);
     assert_eq!(untouched.compressed_data, JAVA_ZLIB);
+    assert!(storage.get(JOURNAL_PATH).is_none());
+}
+
+#[test]
+fn incremental_region_write_bounds_each_append_step_and_keeps_the_journal_until_done() {
+    let snapshot = initial_region();
+    let plan = prepare(&snapshot);
+    let append_len = plan.append_sectors().len();
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    storage.max_io = usize::MAX;
+    let mut job = RegionWriteJob::<usize>::new(
+        REGION_PATH,
+        JOURNAL_PATH,
+        JOURNAL_TEMP_PATH,
+        &snapshot,
+        plan,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+    assert!(job.memory_bytes() >= append_len + REGION_PATH.len() + JOURNAL_PATH.len());
+
+    let mut steps = 0;
+    let complete = loop {
+        steps += 1;
+        storage.region_append_bytes_this_step = 0;
+        let complete = job.step(&mut storage, 512).unwrap();
+        assert!(storage.region_append_bytes_this_step <= 512);
+        if !complete {
+            assert!(storage.get(JOURNAL_PATH).is_some());
+            assert_eq!(
+                &storage.get(REGION_PATH).unwrap()[..SECTOR_BYTES * 2],
+                &snapshot[..SECTOR_BYTES * 2],
+            );
+        }
+        if complete {
+            break complete;
+        }
+    };
+
+    assert!(complete);
+    assert!(steps >= append_len.div_ceil(512));
+    assert!(storage.max_write_request <= 512);
+    assert!(storage.get(JOURNAL_PATH).is_none());
+    assert_new_chunk_is_present(storage.get(REGION_PATH).unwrap());
+}
+
+#[test]
+fn incremental_region_write_failure_recovers_partial_append_to_old_chunk() {
+    let snapshot = initial_region();
+    let plan = prepare(&snapshot);
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    storage.max_io = 128;
+    storage.failure = Failure::Write(3); // fail after one partial payload write
+    let mut job = RegionWriteJob::<usize>::new(
+        REGION_PATH,
+        JOURNAL_PATH,
+        JOURNAL_TEMP_PATH,
+        &snapshot,
+        plan,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        job.step(&mut storage, 512),
+        Err(TransactionError::Storage(PlatformError {
+            operation: Operation::Write,
+            code: -77,
+            ..
+        }))
+    ));
+    assert!(storage.get(JOURNAL_PATH).is_some());
+    assert_eq!(
+        &storage.get(REGION_PATH).unwrap()[..SECTOR_BYTES * 2],
+        &snapshot[..SECTOR_BYTES * 2],
+    );
+
+    storage.failure = Failure::None;
+    recover_region_write(
+        &mut storage,
+        REGION_PATH,
+        JOURNAL_PATH,
+        RegionLimits::DEFAULT,
+    )
+    .unwrap();
+    assert_old_chunk_is_intact(storage.get(REGION_PATH).unwrap());
     assert!(storage.get(JOURNAL_PATH).is_none());
 }
 

@@ -68,11 +68,12 @@ use rustcraft_save_anvil::{
     LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths,
     LegacySectionBlockArrays, LegacySectionLightArrays, LegacySkylightChunk, LegacyWorldData,
     LegacyWorldPaths, LegacyWorldTime, NbtLimits, NbtString, RegionFile, RegionLimits,
-    RegionWriteLimits, ResidentBlockLightError, ResidentBlockLightRebuild, WorldDirectoryError,
-    build_legacy_chunk_nbt, export_chunk_block_arrays, export_chunk_light_arrays,
-    import_region_chunk, legacy_152_block_light_properties, read_region_snapshot_recovering,
-    rebuild_legacy_height_map, rebuild_legacy_skylight, rebuild_legacy_skylight_chunks,
-    region_cache_hit, replace_region_cache,
+    RegionWriteJob, RegionWriteLimits, ResidentBlockLightError, ResidentBlockLightRebuild,
+    WorldDirectoryError, build_legacy_chunk_nbt, export_chunk_block_arrays,
+    export_chunk_light_arrays, import_region_chunk, legacy_152_block_light_properties,
+    prepare_chunk_write, read_region_snapshot_recovering, rebuild_legacy_height_map,
+    rebuild_legacy_skylight, rebuild_legacy_skylight_chunks, region_cache_hit,
+    replace_region_cache,
 };
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
@@ -96,6 +97,7 @@ const CHUNK_MESH_VERTEX_BUDGET: usize = RENDER_MESH_VERTEX_BUDGET * 3;
 const CHUNK_STORE_SECTION_BYTE_BUDGET: usize = 8192;
 const WORLD_MESH_BATCHES_PER_SECTION: usize = 5;
 const STREAM_MESH_SLICE_TRANSIENT_BUDGET: u64 = 1024 * 1024;
+const STREAM_REGION_APPEND_BYTES_PER_FRAME: usize = 4096;
 const SAVED_WORLD_MESHES: usize = CHUNK_WINDOW_CHUNKS * 16 * WORLD_MESH_BATCHES_PER_SECTION;
 const RENDERER_MESHES: usize = SAVED_WORLD_MESHES + 9 + 3;
 const RENDERER_VERTICES: usize = 8192;
@@ -464,6 +466,21 @@ struct PendingStreamMeshBuild {
     preflight_us: u64,
 }
 
+struct PendingStreamChunkSave {
+    handle: ChunkHandle,
+    position: ChunkPos,
+    job: RegionWriteJob<i32>,
+    timing: StreamChunkSaveTiming,
+    elapsed_us: u64,
+    accounted_bytes: u64,
+}
+
+struct CompletedStreamChunkSave {
+    position: ChunkPos,
+    timing: StreamChunkSaveTiming,
+    elapsed_us: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StreamMeshBuildStep {
     Progress,
@@ -580,6 +597,7 @@ struct InteractiveWorld {
     generated_paths: Option<LegacyWorldPaths>,
     pending_mesh_build: Option<PendingMeshBuild>,
     pending_stream_mesh_build: Option<PendingStreamMeshBuild>,
+    pending_stream_save: Option<PendingStreamChunkSave>,
     pending_light_rebuild: Option<PendingLightRebuild>,
     light_scheduler: DirtyLightScheduler,
     pending_skylight_centers: [Option<ChunkPos>; RESIDENT_CHUNKS],
@@ -888,6 +906,7 @@ impl InteractiveWorld {
                 generated_paths: None,
                 pending_mesh_build: None,
                 pending_stream_mesh_build: None,
+                pending_stream_save: None,
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
@@ -1098,6 +1117,7 @@ impl InteractiveWorld {
                 generated_paths: Some(paths),
                 pending_mesh_build: None,
                 pending_stream_mesh_build: None,
+                pending_stream_save: None,
                 pending_light_rebuild: None,
                 light_scheduler: DirtyLightScheduler::new(),
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
@@ -1121,7 +1141,16 @@ impl InteractiveWorld {
         heap: &mut HeapAccounting,
         only: Option<ChunkHandle>,
         timing: Option<&mut StreamChunkSaveTiming>,
+        defer_stream_commit: bool,
     ) -> PlatformResult<()> {
+        if defer_stream_commit && (only.is_none() || self.pending_stream_save.is_some()) {
+            return Err(invalid_error(Operation::Write));
+        }
+        if !defer_stream_commit && self.pending_stream_save.is_some() {
+            let Some(_) = self.step_pending_stream_save(storage, heap, usize::MAX)? else {
+                return Err(invalid_error(Operation::Write));
+            };
+        }
         let Some(paths) = self.generated_paths.clone() else {
             return Ok(());
         };
@@ -1296,17 +1325,67 @@ impl InteractiveWorld {
                     .region_preparation_us
                     .saturating_add(save_clock.now_micros()?.saturating_sub(started));
             }
+            let snapshot = self
+                .region_cache
+                .as_ref()
+                .ok_or_else(|| invalid_error(Operation::Write))?
+                .bytes();
+            if defer_stream_commit {
+                let plan = prepare_chunk_write(
+                    snapshot,
+                    region_position,
+                    position,
+                    &document,
+                    timestamp,
+                    RegionWriteLimits::DEFAULT,
+                )
+                .map_err(|error| {
+                    world_directory_error(WorldDirectoryError::RegionWrite(error), Operation::Write)
+                })?;
+                let job = RegionWriteJob::<i32>::new(
+                    region_paths.file(),
+                    region_paths.journal(),
+                    region_paths.journal_temp(),
+                    snapshot,
+                    plan,
+                    RegionLimits::DEFAULT,
+                )
+                .map_err(|error| {
+                    world_directory_error(WorldDirectoryError::Transaction(error), Operation::Write)
+                })?;
+                let accounted_bytes = u64::try_from(job.memory_bytes())
+                    .map_err(|_| invalid_error(Operation::Heap))?;
+                heap.reserve(accounted_bytes)?;
+                if let Err(error) = self
+                    .chunks
+                    .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
+                {
+                    heap.release(accounted_bytes)?;
+                    return Err(chunk_error(error));
+                }
+                if let Err(error) = self
+                    .chunks
+                    .advance_lifecycle(handle, ChunkLifecycle::Saving)
+                {
+                    heap.release(accounted_bytes)?;
+                    return Err(chunk_error(error));
+                }
+                self.pending_stream_save = Some(PendingStreamChunkSave {
+                    handle,
+                    position,
+                    job,
+                    timing: timing.as_deref().copied().unwrap_or_default(),
+                    elapsed_us: 0,
+                    accounted_bytes,
+                });
+                return Ok(());
+            }
             self.chunks
                 .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
                 .map_err(chunk_error)?;
             self.chunks
                 .advance_lifecycle(handle, ChunkLifecycle::Saving)
                 .map_err(chunk_error)?;
-            let snapshot = self
-                .region_cache
-                .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Write))?
-                .bytes();
             let region_commit_started = if timing.is_some() {
                 Some(save_clock.now_micros()?)
             } else {
@@ -1347,6 +1426,70 @@ impl InteractiveWorld {
             }
         }
         Ok(())
+    }
+
+    fn step_pending_stream_save(
+        &mut self,
+        storage: &mut PspStorage,
+        heap: &mut HeapAccounting,
+        append_budget: usize,
+    ) -> PlatformResult<Option<CompletedStreamChunkSave>> {
+        let Some(pending) = self.pending_stream_save.as_mut() else {
+            return Ok(None);
+        };
+        let mut clock = PspClock;
+        let started = clock.now_micros()?;
+        let result = pending.job.step(storage, append_budget);
+        let elapsed = clock.now_micros()?.saturating_sub(started);
+        let complete = match result {
+            Ok(complete) => complete,
+            Err(error) => {
+                let pending = self
+                    .pending_stream_save
+                    .take()
+                    .ok_or_else(|| invalid_error(Operation::Memory))?;
+                let lifecycle = self.chunks.finish_save_failure(pending.handle);
+                heap.release(pending.accounted_bytes)?;
+                if let Some(previous) = self.region_cache.take() {
+                    let bytes = u64::try_from(previous.bytes().len())
+                        .map_err(|_| invalid_error(Operation::Heap))?;
+                    drop(previous);
+                    heap.release(bytes)?;
+                }
+                lifecycle.map_err(chunk_error)?;
+                return Err(world_directory_error(
+                    WorldDirectoryError::Transaction(error),
+                    Operation::Write,
+                ));
+            }
+        };
+        if let Some(pending) = self.pending_stream_save.as_mut() {
+            pending.elapsed_us = pending.elapsed_us.saturating_add(elapsed);
+            pending.timing.region_commit_us =
+                pending.timing.region_commit_us.saturating_add(elapsed);
+        }
+        if !complete {
+            return Ok(None);
+        }
+
+        let pending = self
+            .pending_stream_save
+            .take()
+            .ok_or_else(|| invalid_error(Operation::Memory))?;
+        let lifecycle = self.chunks.mark_saved_after_commit(pending.handle);
+        heap.release(pending.accounted_bytes)?;
+        if let Some(previous) = self.region_cache.take() {
+            let bytes = u64::try_from(previous.bytes().len())
+                .map_err(|_| invalid_error(Operation::Heap))?;
+            drop(previous);
+            heap.release(bytes)?;
+        }
+        lifecycle.map_err(chunk_error)?;
+        Ok(Some(CompletedStreamChunkSave {
+            position: pending.position,
+            timing: pending.timing,
+            elapsed_us: pending.elapsed_us,
+        }))
     }
 
     fn finish_pending_light_before_save(&mut self) -> PlatformResult<()> {
@@ -1579,6 +1722,7 @@ impl InteractiveWorld {
             generated_paths: None,
             pending_mesh_build: None,
             pending_stream_mesh_build: None,
+            pending_stream_save: None,
             pending_light_rebuild: None,
             light_scheduler: DirtyLightScheduler::new(),
             pending_skylight_centers: [None; RESIDENT_CHUNKS],
@@ -2173,7 +2317,17 @@ impl InteractiveWorld {
                 return Err(invalid_error(Operation::Memory));
             };
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
-                if self.generator.is_some() && self.pending_light_before_stream_save(handle)? {
+                let save_already_pending = self
+                    .pending_stream_save
+                    .as_ref()
+                    .is_some_and(|pending| pending.handle == handle);
+                if self.pending_stream_save.is_some() && !save_already_pending {
+                    return Err(invalid_error(Operation::Write));
+                }
+                if !save_already_pending
+                    && self.generator.is_some()
+                    && self.pending_light_before_stream_save(handle)?
+                {
                     let elapsed = stream_clock
                         .now_micros()?
                         .saturating_sub(precommit_started);
@@ -2192,21 +2346,29 @@ impl InteractiveWorld {
                 }
                 let save_started = stream_clock.now_micros()?;
                 let mut save_timing = StreamChunkSaveTiming::default();
-                let result = if self.generator.is_some() {
+                let result = if save_already_pending {
+                    Ok(())
+                } else if self.generator.is_some() {
                     self.save_generated_chunks(
                         storage,
                         heap,
                         Some(handle),
                         Some(&mut save_timing),
+                        true,
                     )
                         .map_err(StreamFailure::ChunkSave)
                 } else {
                     Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk))
                 };
-                let save_elapsed_us = stream_clock
+                let preparation_elapsed_us = stream_clock
                     .now_micros()?
                     .saturating_sub(save_started);
-                chunk_save_us = chunk_save_us.saturating_add(save_elapsed_us);
+                chunk_save_us = chunk_save_us.saturating_add(preparation_elapsed_us);
+                if let Some(pending) = self.pending_stream_save.as_mut() {
+                    pending.elapsed_us = pending
+                        .elapsed_us
+                        .saturating_add(preparation_elapsed_us);
+                }
                 if let Err(failure) = result {
                     let Err(failure) = self.finish_stream_precommit(
                         center,
@@ -2221,19 +2383,67 @@ impl InteractiveWorld {
                         event: Some(StreamEvent::Failed(position, failure)),
                     });
                 }
+                let step_started = stream_clock.now_micros()?;
+                let completed = match self.step_pending_stream_save(
+                    storage,
+                    heap,
+                    STREAM_REGION_APPEND_BYTES_PER_FRAME,
+                ) {
+                    Ok(completed) => completed,
+                    Err(error) => {
+                        let failure = StreamFailure::ChunkSave(error);
+                        let Err(failure) = self.finish_stream_precommit(
+                            center,
+                            position,
+                            current_tick,
+                            Err(failure),
+                        )? else {
+                            return Err(invalid_error(Operation::Memory));
+                        };
+                        return Ok(StreamProgress {
+                            transitioning: true,
+                            event: Some(StreamEvent::Failed(position, failure)),
+                        });
+                    }
+                };
+                let step_elapsed_us = stream_clock
+                    .now_micros()?
+                    .saturating_sub(step_started);
+                chunk_save_us = chunk_save_us.saturating_add(step_elapsed_us);
+                let Some(completed) = completed else {
+                    if self.pending_stream_save.is_none() {
+                        return Err(invalid_error(Operation::Memory));
+                    }
+                    let elapsed = stream_clock
+                        .now_micros()?
+                        .saturating_sub(precommit_started);
+                    self.stream_precommit_timing.elapsed_us = self
+                        .stream_precommit_timing
+                        .elapsed_us
+                        .saturating_add(elapsed);
+                    self.stream_precommit_timing.save_us = self
+                        .stream_precommit_timing
+                        .save_us
+                        .saturating_add(chunk_save_us);
+                    return Ok(StreamProgress {
+                        transitioning: true,
+                        event: None,
+                    });
+                };
                 saved_outgoing_chunk = true;
                 #[cfg(feature = "diagnostic-long-log")]
                 {
                     log.line(
                         storage,
                         format_args!(
-                            "stream,precommit_saved=true,x={},z={},save_us={save_elapsed_us},lighting_us={},chunk_build_us={},region_preparation_us={},region_commit_us={}",
-                            position.x,
-                            position.z,
-                            save_timing.lighting_us,
-                            save_timing.chunk_build_us,
-                            save_timing.region_preparation_us,
-                            save_timing.region_commit_us
+                            "stream,precommit_saved=true,x={},z={},save_us={},lighting_us={},chunk_build_us={},region_preparation_us={},region_commit_us={}",
+                            completed.position.x,
+                            completed.position.z,
+                            completed.elapsed_us,
+                            completed.timing.lighting_us,
+                            completed.timing.chunk_build_us,
+                            completed.timing.region_preparation_us,
+                            completed.timing.region_commit_us
                         ),
                     );
                     log.flush(storage);
@@ -3969,6 +4179,10 @@ fn sync_heap_usage(
         .pending_light_rebuild
         .as_ref()
         .map_or(0, |pending| pending.job.memory_bytes() as u64);
+    let pending_stream_save_bytes = world
+        .pending_stream_save
+        .as_ref()
+        .map_or(0, |pending| pending.accounted_bytes);
     let expected = renderer_bytes
         .checked_add(world.chunks.section_bytes() as u64)
         .and_then(|bytes| bytes.checked_add(world.chunks.light_bytes() as u64))
@@ -3976,6 +4190,7 @@ fn sync_heap_usage(
         .and_then(|bytes| bytes.checked_add(pending_mesh_bytes))
         .and_then(|bytes| bytes.checked_add(pending_stream_mesh_bytes))
         .and_then(|bytes| bytes.checked_add(pending_light_bytes))
+        .and_then(|bytes| bytes.checked_add(pending_stream_save_bytes))
         .ok_or_else(|| invalid_error(Operation::Heap))?;
     let accounted = heap.current_bytes();
     if expected > accounted {
@@ -4119,7 +4334,7 @@ fn save_generated_session(
 ) -> PlatformResult<()> {
     log.line(storage, "save_detail,stage=chunks_begin");
     log.flush(storage);
-    if let Err(error) = world.save_generated_chunks(storage, heap, None, None) {
+    if let Err(error) = world.save_generated_chunks(storage, heap, None, None, false) {
         log.line(
             storage,
             format_args!(
