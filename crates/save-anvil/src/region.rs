@@ -177,6 +177,16 @@ pub struct RegionWritePlan {
     timestamp_entry: [u8; 4],
 }
 
+/// Opt-in timings for the bounded stages used to prepare one Anvil chunk write.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RegionWriteStageTimings {
+    pub validation_us: u64,
+    pub region_parse_us: u64,
+    pub nbt_encode_us: u64,
+    pub compression_us: u64,
+    pub sector_plan_us: u64,
+}
+
 impl RegionWritePlan {
     pub const fn header_index(&self) -> usize {
         self.header_index
@@ -223,6 +233,60 @@ pub fn prepare_chunk_write(
     timestamp: u32,
     limits: RegionWriteLimits,
 ) -> Result<RegionWritePlan, RegionWriteError> {
+    prepare_chunk_write_inner::<false, _>(
+        region_bytes,
+        region_position,
+        chunk_position,
+        chunk_nbt,
+        timestamp,
+        limits,
+        || 0,
+    )
+    .map(|(plan, _)| plan)
+}
+
+/// Prepare a chunk write plan while measuring its independent serialization
+/// and region-planning stages with a caller-supplied monotonic microsecond clock.
+///
+/// This is intended for diagnostics and benchmarks. The ordinary
+/// [`prepare_chunk_write`] path remains available without timer calls.
+pub fn prepare_chunk_write_with_timing<F>(
+    region_bytes: &[u8],
+    region_position: RegionPos,
+    chunk_position: ChunkPos,
+    chunk_nbt: &NamedTag,
+    timestamp: u32,
+    limits: RegionWriteLimits,
+    now_micros: F,
+) -> Result<(RegionWritePlan, RegionWriteStageTimings), RegionWriteError>
+where
+    F: FnMut() -> u64,
+{
+    prepare_chunk_write_inner::<true, _>(
+        region_bytes,
+        region_position,
+        chunk_position,
+        chunk_nbt,
+        timestamp,
+        limits,
+        now_micros,
+    )
+}
+
+fn prepare_chunk_write_inner<const MEASURE: bool, F>(
+    region_bytes: &[u8],
+    region_position: RegionPos,
+    chunk_position: ChunkPos,
+    chunk_nbt: &NamedTag,
+    timestamp: u32,
+    limits: RegionWriteLimits,
+    mut now_micros: F,
+) -> Result<(RegionWritePlan, RegionWriteStageTimings), RegionWriteError>
+where
+    F: FnMut() -> u64,
+{
+    let mut stage_timings = RegionWriteStageTimings::default();
+    let mut stage_started = stage_start::<MEASURE, _>(&mut now_micros);
     let (actual_region, local_position) = chunk_position.region_and_local();
     if actual_region != region_position {
         return Err(RegionWriteError::ChunkOutsideRegion);
@@ -232,15 +296,26 @@ pub fn prepare_chunk_write(
     if root != chunk_position {
         return Err(RegionWriteError::CoordinateMismatch);
     }
+    stage_timings.validation_us = stage_elapsed::<MEASURE, _>(&mut now_micros, stage_started);
 
+    stage_started = stage_start::<MEASURE, _>(&mut now_micros);
     let region = RegionFile::parse(region_bytes, limits.region)?;
+    stage_timings.region_parse_us = stage_elapsed::<MEASURE, _>(&mut now_micros, stage_started);
+
+    stage_started = stage_start::<MEASURE, _>(&mut now_micros);
     let mut bounded_nbt_limits = limits.nbt;
     bounded_nbt_limits.max_output_bytes = bounded_nbt_limits
         .max_output_bytes
         .min(limits.compression.max_input_bytes);
     let nbt_bytes = encode(chunk_nbt, bounded_nbt_limits)?;
+    stage_timings.nbt_encode_us = stage_elapsed::<MEASURE, _>(&mut now_micros, stage_started);
+
+    stage_started = stage_start::<MEASURE, _>(&mut now_micros);
     let compressed = compress(&nbt_bytes, CompressionKind::Zlib, limits.compression)?;
     drop(nbt_bytes);
+    stage_timings.compression_us = stage_elapsed::<MEASURE, _>(&mut now_micros, stage_started);
+
+    stage_started = stage_start::<MEASURE, _>(&mut now_micros);
     let length = compressed
         .len()
         .checked_add(1)
@@ -294,14 +369,30 @@ pub fn prepare_chunk_write(
     ];
     let local = RegionChunkPos::new(local_position.x(), local_position.z())
         .map_err(|_| RegionWriteError::ChunkOutsideRegion)?;
-    Ok(RegionWritePlan {
+    let plan = RegionWritePlan {
         header_index: local.region_index(),
         sector_offset,
         sector_count,
         append_sectors,
         location_entry,
         timestamp_entry: timestamp.to_be_bytes(),
-    })
+    };
+    stage_timings.sector_plan_us = stage_elapsed::<MEASURE, _>(&mut now_micros, stage_started);
+    Ok((plan, stage_timings))
+}
+
+#[inline(always)]
+fn stage_start<const MEASURE: bool, F: FnMut() -> u64>(now_micros: &mut F) -> u64 {
+    if MEASURE { now_micros() } else { 0 }
+}
+
+#[inline(always)]
+fn stage_elapsed<const MEASURE: bool, F: FnMut() -> u64>(now_micros: &mut F, started: u64) -> u64 {
+    if MEASURE {
+        now_micros().saturating_sub(started)
+    } else {
+        0
+    }
 }
 
 fn parse_chunk_coordinates(root: &NamedTag) -> Result<ChunkPos, RegionWriteError> {

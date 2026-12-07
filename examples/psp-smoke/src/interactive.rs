@@ -72,9 +72,10 @@ use rustcraft_save_anvil::{
     WorldDirectoryError, build_legacy_chunk_nbt, export_chunk_block_arrays,
     export_chunk_light_arrays, import_region_chunk, legacy_152_block_light_properties,
     prepare_chunk_write, read_region_snapshot_recovering, rebuild_legacy_height_map,
-    rebuild_legacy_skylight, rebuild_legacy_skylight_chunks, region_cache_hit,
-    replace_region_cache,
+    rebuild_legacy_skylight, rebuild_legacy_skylight_chunks, region_cache_hit, replace_region_cache,
 };
+#[cfg(feature = "diagnostic-long-log")]
+use rustcraft_save_anvil::prepare_chunk_write_with_timing;
 
 const CHUNK_WINDOW_RADIUS: u8 = 2;
 const CHUNK_WINDOW_SIDE: usize = CHUNK_WINDOW_RADIUS as usize * 2 + 1;
@@ -720,6 +721,11 @@ struct StreamChunkSaveTiming {
     chunk_build_us: u64,
     region_cache_setup_us: u64,
     region_plan_us: u64,
+    region_plan_validation_us: u64,
+    region_plan_parse_us: u64,
+    region_plan_nbt_encode_us: u64,
+    region_plan_compression_us: u64,
+    region_plan_sector_plan_us: u64,
     transaction_setup_us: u64,
     synchronous_preparation_us: u64,
     region_commit_us: u64,
@@ -1345,17 +1351,87 @@ impl InteractiveWorld {
                 } else {
                     None
                 };
-                let plan = prepare_chunk_write(
-                    snapshot,
-                    region_position,
-                    position,
-                    &document,
-                    timestamp,
-                    RegionWriteLimits::DEFAULT,
-                )
-                .map_err(|error| {
-                    world_directory_error(WorldDirectoryError::RegionWrite(error), Operation::Write)
-                })?;
+                let plan = {
+                    #[cfg(feature = "diagnostic-long-log")]
+                    {
+                        if let Some(timing) = timing.as_deref_mut() {
+                            let mut clock_failed = false;
+                            let (plan, stages) = prepare_chunk_write_with_timing(
+                                snapshot,
+                                region_position,
+                                position,
+                                &document,
+                                timestamp,
+                                RegionWriteLimits::DEFAULT,
+                                || match save_clock.now_micros() {
+                                    Ok(now) => now,
+                                    Err(_) => {
+                                        clock_failed = true;
+                                        0
+                                    }
+                                },
+                            )
+                            .map_err(|error| {
+                                world_directory_error(
+                                    WorldDirectoryError::RegionWrite(error),
+                                    Operation::Write,
+                                )
+                            })?;
+                            if clock_failed {
+                                return Err(invalid_error(Operation::Clock));
+                            }
+                            timing.region_plan_validation_us = timing
+                                .region_plan_validation_us
+                                .saturating_add(stages.validation_us);
+                            timing.region_plan_parse_us = timing
+                                .region_plan_parse_us
+                                .saturating_add(stages.region_parse_us);
+                            timing.region_plan_nbt_encode_us = timing
+                                .region_plan_nbt_encode_us
+                                .saturating_add(stages.nbt_encode_us);
+                            timing.region_plan_compression_us = timing
+                                .region_plan_compression_us
+                                .saturating_add(stages.compression_us);
+                            timing.region_plan_sector_plan_us = timing
+                                .region_plan_sector_plan_us
+                                .saturating_add(stages.sector_plan_us);
+                            plan
+                        } else {
+                            prepare_chunk_write(
+                                snapshot,
+                                region_position,
+                                position,
+                                &document,
+                                timestamp,
+                                RegionWriteLimits::DEFAULT,
+                            )
+                            .map_err(|error| {
+                                world_directory_error(
+                                    WorldDirectoryError::RegionWrite(error),
+                                    Operation::Write,
+                                )
+                            })?
+                        }
+                    }
+
+                    #[cfg(not(feature = "diagnostic-long-log"))]
+                    {
+                        prepare_chunk_write(
+                            snapshot,
+                            region_position,
+                            position,
+                            &document,
+                            timestamp,
+                            RegionWriteLimits::DEFAULT,
+                        )
+                        .map_err(|error| {
+                            world_directory_error(
+                                WorldDirectoryError::RegionWrite(error),
+                                Operation::Write,
+                            )
+                        })?
+                    }
+                };
                 if let (Some(timing), Some(started)) =
                     (timing.as_deref_mut(), region_plan_started)
                 {
@@ -2491,7 +2567,7 @@ impl InteractiveWorld {
                     log.line(
                         storage,
                         format_args!(
-                            "stream,precommit_saved=true,x={},z={},save_us={},lighting_us={},chunk_build_us={},region_cache_setup_us={},region_plan_us={},transaction_setup_us={},synchronous_preparation_us={},region_commit_us={},region_cache_updated={}",
+                            "stream,precommit_saved=true,x={},z={},save_us={},lighting_us={},chunk_build_us={},region_cache_setup_us={},region_plan_us={},region_plan_validation_us={},region_plan_parse_us={},region_plan_nbt_encode_us={},region_plan_compression_us={},region_plan_sector_plan_us={},transaction_setup_us={},synchronous_preparation_us={},region_commit_us={},region_cache_updated={}",
                             completed.position.x,
                             completed.position.z,
                             completed.elapsed_us,
@@ -2499,6 +2575,11 @@ impl InteractiveWorld {
                             completed.timing.chunk_build_us,
                             completed.timing.region_cache_setup_us,
                             completed.timing.region_plan_us,
+                            completed.timing.region_plan_validation_us,
+                            completed.timing.region_plan_parse_us,
+                            completed.timing.region_plan_nbt_encode_us,
+                            completed.timing.region_plan_compression_us,
+                            completed.timing.region_plan_sector_plan_us,
                             completed.timing.transaction_setup_us,
                             completed.timing.synchronous_preparation_us,
                             completed.timing.region_commit_us,

@@ -67,8 +67,8 @@ pub use player_state::{
 };
 pub use region::{
     CachedRegion, REGION_HEADER_BYTES, REGION_SECTOR_BYTES, RegionChunk, RegionError, RegionFile,
-    RegionLimits, RegionWriteError, RegionWriteLimits, RegionWritePlan, prepare_chunk_write,
-    region_cache_hit, replace_region_cache,
+    RegionLimits, RegionWriteError, RegionWriteLimits, RegionWritePlan, RegionWriteStageTimings,
+    prepare_chunk_write, prepare_chunk_write_with_timing, region_cache_hit, replace_region_cache,
 };
 pub use runtime_block_light::{
     ResidentBlockLightError, ResidentBlockLightRebuild, ResidentBlockLightWorkspace,

@@ -6,7 +6,7 @@ use rustcraft_core::world::{ChunkPos, RegionPos};
 use rustcraft_save_anvil::{
     CompressionKind, CompressionLimits, NamedTag, NbtError, NbtLimits, NbtString, RegionError,
     RegionFile, RegionLimits, RegionWriteError, RegionWriteLimits, Tag, decode, decompress,
-    prepare_chunk_write,
+    prepare_chunk_write, prepare_chunk_write_with_timing,
 };
 
 const SECTOR_BYTES: usize = 4096;
@@ -138,6 +138,46 @@ fn prepares_copy_on_write_record_and_preserves_negative_coordinate_neighbor() {
     )
     .unwrap();
     assert_eq!(neighbor_chunk, neighbor);
+}
+
+#[test]
+fn measured_chunk_write_preserves_the_plan_and_reports_individual_stages() {
+    let region = region_with_two_chunks();
+    let region_pos = RegionPos::new(-2, -1);
+    let target = ChunkPos::new(-33, -1);
+    let replacement = chunk_nbt(target.x, target.z);
+    let expected = prepare_chunk_write(
+        &region,
+        region_pos,
+        target,
+        &replacement,
+        777,
+        RegionWriteLimits::DEFAULT,
+    )
+    .unwrap();
+
+    let mut clock = 0_u64;
+    let (measured, stages) = prepare_chunk_write_with_timing(
+        &region,
+        region_pos,
+        target,
+        &replacement,
+        777,
+        RegionWriteLimits::DEFAULT,
+        || {
+            clock += 100;
+            clock
+        },
+    )
+    .unwrap();
+
+    assert_eq!(measured, expected);
+    assert_eq!(stages.validation_us, 100);
+    assert_eq!(stages.region_parse_us, 100);
+    assert_eq!(stages.nbt_encode_us, 100);
+    assert_eq!(stages.compression_us, 100);
+    assert_eq!(stages.sector_plan_us, 100);
+    assert_eq!(clock, 1_000);
 }
 
 #[test]
