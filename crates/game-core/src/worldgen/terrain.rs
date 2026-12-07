@@ -7,6 +7,7 @@ use crate::chunks::{ChunkError, ChunkHandle, ChunkStore};
 use crate::java_compat::{JavaRandom, JavaRandomError};
 use crate::world::{BlockPos, ChunkPos};
 
+use super::carver::{CarverError, LegacyOverworldCarver};
 use super::noise::{NoiseGenerationError, OctaveNoise};
 use super::{BiomeGenerationError, BiomeQuery, BiomeSource, LegacyWorldType};
 
@@ -108,6 +109,7 @@ pub fn biome_surface_properties(biome_id: u8) -> Option<BiomeSurfaceProperties> 
 pub enum TerrainGenerationError {
     Biome(BiomeGenerationError),
     Noise(NoiseGenerationError),
+    Carver(CarverError),
     InvalidBiomeId(u8),
     InvalidBiomeArea,
     AllocationFailed,
@@ -124,6 +126,12 @@ impl From<BiomeGenerationError> for TerrainGenerationError {
 impl From<NoiseGenerationError> for TerrainGenerationError {
     fn from(value: NoiseGenerationError) -> Self {
         Self::Noise(value)
+    }
+}
+
+impl From<CarverError> for TerrainGenerationError {
+    fn from(value: CarverError) -> Self {
+        Self::Carver(value)
     }
 }
 
@@ -153,6 +161,7 @@ pub struct TerrainDensityMap {
 /// The exact 1.5.2 noise stack needed by the first Overworld density pass.
 #[derive(Clone, Debug)]
 pub struct LegacyOverworldGenerator {
+    world_seed: i64,
     biome_source: BiomeSource,
     min_limit_noise: OctaveNoise,
     max_limit_noise: OctaveNoise,
@@ -160,6 +169,7 @@ pub struct LegacyOverworldGenerator {
     surface_noise: OctaveNoise,
     scale_noise: OctaveNoise,
     depth_noise: OctaveNoise,
+    carver: LegacyOverworldCarver,
 }
 
 impl LegacyOverworldGenerator {
@@ -174,8 +184,10 @@ impl LegacyOverworldGenerator {
         let scale_noise = OctaveNoise::new(&mut random, 10)?;
         let depth_noise = OctaveNoise::new(&mut random, 16)?;
         let _forest_noise = OctaveNoise::new(&mut random, 8)?;
+        let carver = LegacyOverworldCarver::new()?;
 
         Ok(Self {
+            world_seed: seed,
             biome_source: BiomeSource::new(seed, world_type),
             min_limit_noise,
             max_limit_noise,
@@ -183,6 +195,7 @@ impl LegacyOverworldGenerator {
             surface_noise,
             scale_noise,
             depth_noise,
+            carver,
         })
     }
 
@@ -343,6 +356,15 @@ impl LegacyOverworldGenerator {
         chunk_x: i32,
         chunk_z: i32,
     ) -> Result<Vec<u8>, TerrainGenerationError> {
+        self.surface_blocks_and_biomes_for_chunk(chunk_x, chunk_z)
+            .map(|(blocks, _)| blocks)
+    }
+
+    fn surface_blocks_and_biomes_for_chunk(
+        &mut self,
+        chunk_x: i32,
+        chunk_z: i32,
+    ) -> Result<(Vec<u8>, Vec<u8>), TerrainGenerationError> {
         let mut blocks = self.base_block_ids_for_chunk(chunk_x, chunk_z)?;
         let block_biomes = self.biome_ids_for_chunk(chunk_x, chunk_z)?;
         let block_origin_x = chunk_x.wrapping_mul(CHUNK_EDGE as i32);
@@ -430,7 +452,7 @@ impl LegacyOverworldGenerator {
                 }
             }
         }
-        Ok(blocks)
+        Ok((blocks, block_biomes))
     }
 
     /// Generates and fills one requested chunk without publishing partial data.
@@ -453,7 +475,22 @@ impl LegacyOverworldGenerator {
         let origin = position
             .block_origin()
             .map_err(|_| TerrainGenerationError::Chunk(ChunkError::ChunkCoordinateOutOfRange))?;
-        let blocks = self.surface_block_ids_for_chunk(position.x, position.z)?;
+        let (mut blocks, block_biomes) =
+            self.surface_blocks_and_biomes_for_chunk(position.x, position.z)?;
+        self.carver.carve_caves(
+            self.world_seed,
+            position.x,
+            position.z,
+            &mut blocks,
+            &block_biomes,
+        )?;
+        self.carver.carve_ravines(
+            self.world_seed,
+            position.x,
+            position.z,
+            &mut blocks,
+            &block_biomes,
+        )?;
         chunks.begin_chunk_load(handle)?;
 
         for local_x in 0..CHUNK_EDGE {

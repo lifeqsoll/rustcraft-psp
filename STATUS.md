@@ -2,7 +2,7 @@
 
 ## Current world-generation checkpoint — 2026-12-07
 
-Source commit `a0dfe9c58a6330490343dc8af90ef40857d10b1c` adds an independent Rust cave-carving pass for Minecraft Java 1.5.2. Host differential tests match six fixed Java server-oracle cases, including negative chunk coordinates and a negative seed; the full `rustcraft-core` suite, strict crate Clippy, formatter check, and clean 24-row Java oracle rerun passed. The cave pass is not yet connected to runtime chunk creation. Ravines and runtime integration are next. This checkpoint has no EBOOT, PPSSPP, or physical PSP result and does not close world-generation or release gates.
+The current runtime now applies the independent 1.5.2 cave pass and then ravine pass to newly generated chunks after surface replacement; imported Anvil chunks bypass generation and remain unchanged. A host runtime test checks the populated ChunkStore bytes against the Java combined-stage CRC at signed coordinates. The six-case carver oracle still matches all 24 stage CRCs. Structures, population, complete height acceptance and alternate dimensions remain open. This is a partial world-generation increment, not completion of E02/E03 or any release gate.
 
 ## 2026-12-07 Anvil compression profile — scoped PPSSPP save/reload pass
 

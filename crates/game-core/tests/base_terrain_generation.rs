@@ -22,11 +22,18 @@ fn biome_surface_replacement_matches_152_server_fixtures() {
 }
 
 #[test]
-fn generated_server_blocks_load_into_an_unpublished_signed_chunk() {
-    let fixture = include_str!("fixtures/mc152-surface-blocks-v1.tsv");
-    let case = find_case(fixture, -1, -1, 0);
-    let position = ChunkPos::new(case.chunk_x, case.chunk_z);
-    let mut generator = LegacyOverworldGenerator::new(case.seed, case.world_type).unwrap();
+fn generated_java_carvers_load_into_an_unpublished_signed_chunk() {
+    let fixture = include_str!("fixtures/mc152-carver-stage-v1.tsv");
+    let case = fixture
+        .lines()
+        .filter(|line| line.starts_with("CASE\t"))
+        .map(|line| line.split('\t').collect::<Vec<_>>())
+        .find(|fields| fields[1] == "-987654321" && fields[3] == "-4" && fields[4] == "-7")
+        .expect("signed Java carver case exists");
+    let seed = case[1].parse::<i64>().unwrap();
+    let expected_combined_crc = u32::from_str_radix(case[8], 16).unwrap();
+    let position = ChunkPos::new(-4, -7);
+    let mut generator = LegacyOverworldGenerator::new(seed, LegacyWorldType::Default).unwrap();
     let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 8, 8 * 8192, 1)).unwrap();
     let handle = chunks.request_chunk(position).unwrap();
 
@@ -36,22 +43,28 @@ fn generated_server_blocks_load_into_an_unpublished_signed_chunk() {
 
     assert_eq!(chunks.lifecycle(handle), Ok(ChunkLifecycle::Loading));
     assert!(!chunks.is_dirty(handle).unwrap());
-    assert_eq!(chunks.block(BlockPos::new(-16, 0, 0)), BlockQuery::Unloaded);
+    assert_eq!(
+        chunks.block(BlockPos::new(-64, 0, -112)),
+        BlockQuery::Unloaded
+    );
+    let mut generated = Vec::with_capacity(BLOCK_COUNT);
     for local_x in 0..CHUNK_EDGE {
         for local_z in 0..CHUNK_EDGE {
             for y in 0..LEGACY_BASE_CHUNK_HEIGHT {
-                let index = (local_x * CHUNK_EDGE + local_z) * LEGACY_BASE_CHUNK_HEIGHT + y;
-                let position = BlockPos::new(-16 + local_x as i32, y as i32, local_z as i32);
-                assert_eq!(
-                    chunks.resident_block(handle, position),
-                    Ok(BlockQuery::Loaded(BlockState::from_raw(u16::from(
-                        case.block_ids[index],
-                    )))),
-                    "generated block mismatch at {position:?}"
-                );
+                let block_position =
+                    BlockPos::new(-64 + local_x as i32, y as i32, -112 + local_z as i32);
+                let BlockQuery::Loaded(state) = chunks
+                    .resident_block(handle, block_position)
+                    .expect("generated block is resident")
+                else {
+                    panic!("generated block was not loaded at {block_position:?}");
+                };
+                generated.push(state.raw() as u8);
             }
         }
     }
+    assert_eq!(generated.len(), BLOCK_COUNT);
+    assert_eq!(crc32(&generated), expected_combined_crc);
     for next in [
         ChunkLifecycle::Lighting,
         ChunkLifecycle::MeshPending,
@@ -60,11 +73,11 @@ fn generated_server_blocks_load_into_an_unpublished_signed_chunk() {
         chunks.advance_lifecycle(handle, next).unwrap();
     }
     assert_eq!(
-        chunks.block(BlockPos::new(-16, 0, 0)),
+        chunks.block(BlockPos::new(-64, 0, -112)),
         BlockQuery::Loaded(BlockState::from_raw(7))
     );
     assert_eq!(
-        chunks.block(BlockPos::new(-16, 128, 0)),
+        chunks.block(BlockPos::new(-64, 128, -112)),
         BlockQuery::Loaded(BlockState::from_raw(0))
     );
     assert!(!chunks.is_dirty(handle).unwrap());
@@ -90,30 +103,6 @@ fn generated_chunk_fill_refuses_to_replace_user_edits() {
         Ok(BlockQuery::Loaded(edited_state))
     );
     assert!(chunks.is_dirty(handle).unwrap());
-}
-
-fn find_case(fixture: &str, seed: i64, chunk_x: i32, chunk_z: i32) -> Case {
-    let mut current = None;
-    for line in fixture
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-    {
-        let fields: Vec<_> = line.split('\t').collect();
-        match fields[0] {
-            "CHUNK" => {
-                current = Some(Case::from_header(&fields));
-            }
-            "SURFACE_BLOCKS" => {
-                let mut case = current.take().expect("chunk header precedes block row");
-                case.block_ids = decode_runs(fields[1]);
-                if case.seed == seed && case.chunk_x == chunk_x && case.chunk_z == chunk_z {
-                    return case;
-                }
-            }
-            other => panic!("unexpected surface fixture row {other}"),
-        }
-    }
-    panic!("surface fixture lacks seed {seed}, chunk {chunk_x},{chunk_z}");
 }
 
 fn compare_block_fixture(fixture: &str, include_surface: bool) {
@@ -148,6 +137,18 @@ fn compare_block_fixture(fixture: &str, include_surface: bool) {
         cases += 1;
     }
     assert_eq!(cases, 6);
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0_u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 struct Case {

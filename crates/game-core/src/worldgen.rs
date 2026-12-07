@@ -1,7 +1,9 @@
 //! Seeded 1.5.2 Overworld biome layers, reconstructed from mapped reference behavior.
 //!
-//! This module deliberately stops at biome IDs. Terrain density, surface replacement,
-//! caves, structures, population, and dimension generators remain separate work.
+//! Biome layers, terrain density and surface replacement are independent stages.
+//! Newly generated Overworld chunks then receive the mapped cave and ravine
+//! passes. Structures, population, and alternate-dimension generators remain
+//! separate work.
 
 pub mod carver;
 pub mod noise;
