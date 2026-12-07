@@ -163,6 +163,7 @@ pub enum SectionStorageKind {
 /// Immutable block-state access to one resident section after its generational
 /// handles have been resolved. The reader is valid only while its store borrow
 /// remains alive.
+#[derive(Clone, Copy)]
 pub struct ResidentSectionBlockReader<'a> {
     section: &'a Section,
 }

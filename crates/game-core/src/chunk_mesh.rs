@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::blocks::BlockState;
 use crate::chunks::{
     BlockQuery, CHUNK_HEIGHT, ChunkError, ChunkHandle, ChunkLifecycle, ChunkLightToken,
-    ChunkMeshBoundaryToken, ChunkStore,
+    ChunkMeshBoundaryToken, ChunkStore, ResidentSectionBlockReader,
 };
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
 use crate::streaming::ChunkWindow;
@@ -93,6 +93,8 @@ struct ChunkMeshBuildScope<'a> {
     lightmap: Option<&'a [u32; 256]>,
     #[cfg(test)]
     eager_block_light_sampling: bool,
+    #[cfg(test)]
+    disable_center_section_reader: bool,
 }
 
 impl From<ChunkError> for ChunkMeshError {
@@ -141,6 +143,8 @@ impl ChunkMesh {
                 lightmap: None,
                 #[cfg(test)]
                 eager_block_light_sampling: false,
+                #[cfg(test)]
+                disable_center_section_reader: false,
             },
         )
     }
@@ -164,6 +168,8 @@ impl ChunkMesh {
                 lightmap: Some(lightmap),
                 #[cfg(test)]
                 eager_block_light_sampling: false,
+                #[cfg(test)]
+                disable_center_section_reader: false,
             },
         )
     }
@@ -190,6 +196,8 @@ impl ChunkMesh {
                 lightmap: None,
                 #[cfg(test)]
                 eager_block_light_sampling: false,
+                #[cfg(test)]
+                disable_center_section_reader: false,
             },
         )
     }
@@ -215,6 +223,8 @@ impl ChunkMesh {
                 lightmap: Some(lightmap),
                 #[cfg(test)]
                 eager_block_light_sampling: false,
+                #[cfg(test)]
+                disable_center_section_reader: false,
             },
         )
     }
@@ -242,6 +252,8 @@ impl ChunkMesh {
                 lightmap: None,
                 #[cfg(test)]
                 eager_block_light_sampling: false,
+                #[cfg(test)]
+                disable_center_section_reader: false,
             },
         )
     }
@@ -267,6 +279,8 @@ impl ChunkMesh {
                 lightmap: Some(lightmap),
                 #[cfg(test)]
                 eager_block_light_sampling: false,
+                #[cfg(test)]
+                disable_center_section_reader: false,
             },
         )
     }
@@ -368,6 +382,8 @@ impl ChunkMesh {
             lightmap,
             #[cfg(test)]
             eager_block_light_sampling,
+            #[cfg(test)]
+            disable_center_section_reader,
         } = scope;
         let local_y_start = local_y_range.start;
         let local_y_end = local_y_range.end;
@@ -393,6 +409,14 @@ impl ChunkMesh {
             .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
         let origin = BlockPos::new(chunk_origin.x, i32::from(section_y) * 16, chunk_origin.z);
         let mesh_world = MeshWorld::new(chunks, chunk_position, visible_window);
+        #[cfg(test)]
+        let mesh_world = if disable_center_section_reader {
+            mesh_world
+        } else {
+            mesh_world.with_center_section_reader(handle, section_y)?
+        };
+        #[cfg(not(test))]
+        let mesh_world = mesh_world.with_center_section_reader(handle, section_y)?;
         let lightmap_fingerprint = fingerprint_lightmap(lightmap);
         let neighbor_offsets = [
             (-1, 0),
@@ -1848,6 +1872,8 @@ struct MeshWorld<'a> {
     visible_window: Option<(ChunkWindow, ChunkPos)>,
     center_chunk: ChunkPos,
     neighbor_handles: [Option<ChunkHandle>; 9],
+    center_section_y: Option<u8>,
+    center_section_reader: Option<ResidentSectionBlockReader<'a>>,
 }
 
 impl<'a> MeshWorld<'a> {
@@ -1874,7 +1900,21 @@ impl<'a> MeshWorld<'a> {
             visible_window,
             center_chunk,
             neighbor_handles,
+            center_section_y: None,
+            center_section_reader: None,
         }
+    }
+
+    fn with_center_section_reader(
+        mut self,
+        handle: ChunkHandle,
+        section_y: u8,
+    ) -> Result<Self, ChunkMeshError> {
+        self.center_section_y = Some(section_y);
+        self.center_section_reader = self
+            .chunks
+            .resident_section_block_reader(handle, section_y)?;
+        Ok(self)
     }
 
     fn cached_chunk_index(self, position: ChunkPos) -> Option<usize> {
@@ -1890,13 +1930,25 @@ impl<'a> MeshWorld<'a> {
         if !(0..CHUNK_HEIGHT).contains(&position.y) {
             return BlockQuery::OutOfBounds;
         }
+        let chunk_position = position.chunk();
         if self
             .visible_window
-            .is_some_and(|(window, center)| !window.contains(center, position.chunk()))
+            .is_some_and(|(window, center)| !window.contains(center, chunk_position))
         {
             return BlockQuery::Unloaded;
         }
-        let Some(index) = self.cached_chunk_index(position.chunk()) else {
+        if chunk_position == self.center_chunk
+            && self.center_section_y == Some((position.y / 16) as u8)
+        {
+            return match self.center_section_reader {
+                Some(reader) => reader
+                    .block_at(position.local().section_index())
+                    .map(BlockQuery::Loaded)
+                    .unwrap_or(BlockQuery::StorageError),
+                None => BlockQuery::Loaded(BlockState::from_raw(0)),
+            };
+        }
+        let Some(index) = self.cached_chunk_index(chunk_position) else {
             return self.chunks.block(position);
         };
         let Some(handle) = self.neighbor_handles[index] else {
@@ -4115,6 +4167,120 @@ mod mesh_read_cache_tests {
     }
 
     #[test]
+    fn resident_center_section_reader_matches_world_queries_across_signed_edges() {
+        let mut chunks = ChunkStore::new(ChunkStoreConfig::new(2, 2, 16 * 1024, 2)).unwrap();
+        let center_position = ChunkPos::new(-2, 1);
+        let center = chunks.request_chunk(center_position).unwrap();
+        for (position, state) in [
+            (BlockPos::new(-32, 17, 16), 1),
+            (BlockPos::new(-17, 31, 31), 3),
+            (BlockPos::new(-25, 25, 20), 20),
+        ] {
+            chunks
+                .set_block(position, BlockState::from_raw(state))
+                .unwrap();
+        }
+        make_ready(&mut chunks, center);
+
+        let slow = MeshWorld::new(&chunks, center_position, None);
+        let fast = MeshWorld::new(&chunks, center_position, None)
+            .with_center_section_reader(center, 1)
+            .unwrap();
+        for y in 15..=32 {
+            for z in 15..=32 {
+                for x in -33..=-16 {
+                    let position = BlockPos::new(x, y, z);
+                    assert_eq!(fast.block(position), slow.block(position), "{position:?}");
+                }
+            }
+        }
+
+        let absent_section = MeshWorld::new(&chunks, center_position, None)
+            .with_center_section_reader(center, 2)
+            .unwrap();
+        for y in 32..48 {
+            for z in 16..32 {
+                for x in -32..-16 {
+                    let position = BlockPos::new(x, y, z);
+                    assert_eq!(absent_section.block(position), slow.block(position));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resident_center_section_reader_preserves_complete_mesh_output() {
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(9, 9, 9 * 16 * 1024, 9)
+                .with_light_budget(9, 9 * LIGHT_NIBBLE_BYTES * 2),
+        )
+        .unwrap();
+        let center_position = ChunkPos::new(-1, 1);
+        let mut handles = alloc::vec::Vec::new();
+        let mut center = None;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let position = ChunkPos::new(center_position.x + dx, center_position.z + dz);
+                let handle = chunks.request_chunk(position).unwrap();
+                if position == center_position {
+                    center = Some(handle);
+                }
+                handles.push(handle);
+            }
+        }
+        let center = center.unwrap();
+
+        // Include full cubes, a transparent cube and blocks on horizontal and
+        // diagonal chunk edges so face culling and packed-light reads use the
+        // same resident neighbor set in both paths.
+        for (position, state) in [
+            (BlockPos::new(-16, 64, 16), 1),
+            (BlockPos::new(-17, 64, 16), 3),
+            (BlockPos::new(-1, 67, 31), 20),
+            (BlockPos::new(-16, 68, 15), 1),
+            (BlockPos::new(-17, 69, 32), 18),
+            (BlockPos::new(-8, 75, 23), 2),
+        ] {
+            chunks
+                .set_block(position, BlockState::from_raw(state))
+                .unwrap();
+        }
+        for handle in handles {
+            make_ready(&mut chunks, handle);
+        }
+        chunks
+            .replace_section_lights(
+                center,
+                4,
+                &[0x55; LIGHT_NIBBLE_BYTES],
+                &[0xaa; LIGHT_NIBBLE_BYTES],
+            )
+            .unwrap();
+
+        let lightmap = [0xffcc_aa88; 256];
+        let build = |disable_center_section_reader| {
+            ChunkMesh::build_inner(
+                &chunks,
+                center,
+                4,
+                24_576,
+                ChunkMeshBuildScope {
+                    visible_window: None,
+                    local_y_range: ChunkMeshYRange::new(0, 16),
+                    lightmap: Some(&lightmap),
+                    eager_block_light_sampling: false,
+                    disable_center_section_reader,
+                },
+            )
+            .unwrap()
+        };
+
+        let optimized = build(false);
+        let original_query_path = build(true);
+        assert_eq!(optimized, original_query_path);
+    }
+
+    #[test]
     fn cached_y_layer_reads_preserve_block_light_and_ao_results() {
         let mut chunks = ChunkStore::new(
             ChunkStoreConfig::new(2, 2, 16 * 1024, 2)
@@ -4266,6 +4432,7 @@ mod mesh_read_cache_tests {
                 local_y_range: ChunkMeshYRange::new(0, 16),
                 lightmap: Some(&lightmap),
                 eager_block_light_sampling: true,
+                disable_center_section_reader: false,
             },
         )
         .unwrap();
