@@ -673,6 +673,7 @@ struct MeshUploadMeasurement {
     advance_us: u64,
     precommit_us: u64,
     chunk_save_us: u64,
+    precommit_light_wait_frames: u32,
     preflight_us: u64,
     elapsed_us: u64,
     release_us: u64,
@@ -691,6 +692,15 @@ struct StreamPrecommitTiming {
     center: Option<ChunkPos>,
     elapsed_us: u64,
     save_us: u64,
+    light_wait_frames: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StreamChunkSaveTiming {
+    lighting_us: u64,
+    chunk_build_us: u64,
+    region_preparation_us: u64,
+    region_commit_us: u64,
 }
 
 impl Default for MeshUploadMeasurement {
@@ -699,6 +709,7 @@ impl Default for MeshUploadMeasurement {
             advance_us: 0,
             precommit_us: 0,
             chunk_save_us: 0,
+            precommit_light_wait_frames: 0,
             preflight_us: 0,
             elapsed_us: 0,
             release_us: 0,
@@ -1109,6 +1120,7 @@ impl InteractiveWorld {
         storage: &mut PspStorage,
         heap: &mut HeapAccounting,
         only: Option<ChunkHandle>,
+        timing: Option<&mut StreamChunkSaveTiming>,
     ) -> PlatformResult<()> {
         let Some(paths) = self.generated_paths.clone() else {
             return Ok(());
@@ -1134,7 +1146,19 @@ impl InteractiveWorld {
             return Ok(());
         }
 
+        let mut timing = timing;
+        let mut save_clock = PspClock;
+        let lighting_started = if timing.is_some() {
+            Some(save_clock.now_micros()?)
+        } else {
+            None
+        };
         self.finish_pending_light_before_save()?;
+        if let (Some(timing), Some(started)) = (timing.as_deref_mut(), lighting_started) {
+            timing.lighting_us = timing
+                .lighting_us
+                .saturating_add(save_clock.now_micros()?.saturating_sub(started));
+        }
         for &handle in &self.chunk_handles {
             let position = self.chunks.position(handle).map_err(chunk_error)?;
             if !self
@@ -1168,6 +1192,11 @@ impl InteractiveWorld {
             {
                 return Err(invalid_error(Operation::Write));
             }
+            let chunk_build_started = if timing.is_some() {
+                Some(save_clock.now_micros()?)
+            } else {
+                None
+            };
             let blocks = export_chunk_block_arrays(&self.chunks, handle)
                 .map_err(|_| invalid_error(Operation::Write))?;
             let lighting = export_chunk_light_arrays(&self.chunks, handle, &blocks)
@@ -1195,7 +1224,17 @@ impl InteractiveWorld {
             };
             let document = build_legacy_chunk_nbt(blocks, lighting, metadata, NbtLimits::DEFAULT)
                 .map_err(|_| invalid_error(Operation::Write))?;
+            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), chunk_build_started) {
+                timing.chunk_build_us = timing
+                    .chunk_build_us
+                    .saturating_add(save_clock.now_micros()?.saturating_sub(started));
+            }
             let region_position = position.region_and_local().0;
+            let region_preparation_started = if timing.is_some() {
+                Some(save_clock.now_micros()?)
+            } else {
+                None
+            };
             let region_paths = paths
                 .ensure_region_file(storage, region_position)
                 .map_err(|error| world_directory_error(error, Operation::Write))?;
@@ -1244,6 +1283,13 @@ impl InteractiveWorld {
                     &region_paths,
                 )?;
             }
+            if let (Some(timing), Some(started)) =
+                (timing.as_deref_mut(), region_preparation_started)
+            {
+                timing.region_preparation_us = timing
+                    .region_preparation_us
+                    .saturating_add(save_clock.now_micros()?.saturating_sub(started));
+            }
             self.chunks
                 .advance_lifecycle(handle, ChunkLifecycle::EvictPending)
                 .map_err(chunk_error)?;
@@ -1255,6 +1301,11 @@ impl InteractiveWorld {
                 .as_ref()
                 .ok_or_else(|| invalid_error(Operation::Write))?
                 .bytes();
+            let region_commit_started = if timing.is_some() {
+                Some(save_clock.now_micros()?)
+            } else {
+                None
+            };
             let save_result = paths.save_chunk_document_from_snapshot(
                 storage,
                 position,
@@ -1263,6 +1314,13 @@ impl InteractiveWorld {
                 snapshot,
                 RegionWriteLimits::DEFAULT,
             );
+            if let (Some(timing), Some(started)) =
+                (timing.as_deref_mut(), region_commit_started)
+            {
+                timing.region_commit_us = timing
+                    .region_commit_us
+                    .saturating_add(save_clock.now_micros()?.saturating_sub(started));
+            }
             if let Some(previous) = self.region_cache.take() {
                 let bytes = u64::try_from(previous.bytes().len())
                     .map_err(|_| invalid_error(Operation::Heap))?;
@@ -1334,6 +1392,42 @@ impl InteractiveWorld {
             return Err(invalid_error(Operation::Write));
         }
         Ok(())
+    }
+
+    fn pending_light_before_stream_save(&mut self) -> PlatformResult<bool> {
+        let mut pending = self.pending_light_rebuild.is_some();
+        if self.has_pending_skylight() {
+            let skylight_job_in_flight = self
+                .pending_light_rebuild
+                .as_ref()
+                .is_some_and(|job| job.skylight_center.is_some());
+            if self.pending_skylight_center().is_none() && !skylight_job_in_flight {
+                return Err(invalid_error(Operation::Write));
+            }
+            pending = true;
+        }
+
+        let light_bytes = self.chunks.light_bytes();
+        let light_sections = self.chunks.light_section_count();
+        let center = self.streaming_transition.committed_center();
+        let handle_count = self.chunk_handles.len().min(RESIDENT_CHUNKS);
+        for index in 0..handle_count {
+            let handle = self.chunk_handles[index];
+            let position = self.chunks.position(handle).map_err(chunk_error)?;
+            if !self.window.contains(center, position) {
+                continue;
+            }
+            let dirty = self.chunks.dirty_light_sections(handle).map_err(chunk_error)?;
+            if dirty == 0 {
+                continue;
+            }
+            let revision = self.chunks.revision(handle).map_err(chunk_error)?;
+            if self.light_failure_is_current(position, revision, light_bytes, light_sections) {
+                return Err(invalid_error(Operation::Write));
+            }
+            pending = true;
+        }
+        Ok(pending)
     }
 
     fn build_synthetic() -> PlatformResult<Self> {
@@ -2056,9 +2150,32 @@ impl InteractiveWorld {
                 return Err(invalid_error(Operation::Memory));
             };
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
+                if self.generator.is_some() && self.pending_light_before_stream_save()? {
+                    let elapsed = stream_clock
+                        .now_micros()?
+                        .saturating_sub(precommit_started);
+                    self.stream_precommit_timing.elapsed_us = self
+                        .stream_precommit_timing
+                        .elapsed_us
+                        .saturating_add(elapsed);
+                    self.stream_precommit_timing.light_wait_frames = self
+                        .stream_precommit_timing
+                        .light_wait_frames
+                        .saturating_add(1);
+                    return Ok(StreamProgress {
+                        transitioning: true,
+                        event: None,
+                    });
+                }
                 let save_started = stream_clock.now_micros()?;
+                let mut save_timing = StreamChunkSaveTiming::default();
                 let result = if self.generator.is_some() {
-                    self.save_generated_chunks(storage, heap, Some(handle))
+                    self.save_generated_chunks(
+                        storage,
+                        heap,
+                        Some(handle),
+                        Some(&mut save_timing),
+                    )
                         .map_err(StreamFailure::ChunkSave)
                 } else {
                     Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk))
@@ -2087,8 +2204,13 @@ impl InteractiveWorld {
                     log.line(
                         storage,
                         format_args!(
-                            "stream,precommit_saved=true,x={},z={},save_us={save_elapsed_us}",
-                            position.x, position.z
+                            "stream,precommit_saved=true,x={},z={},save_us={save_elapsed_us},lighting_us={},chunk_build_us={},region_preparation_us={},region_commit_us={}",
+                            position.x,
+                            position.z,
+                            save_timing.lighting_us,
+                            save_timing.chunk_build_us,
+                            save_timing.region_preparation_us,
+                            save_timing.region_commit_us
                         ),
                     );
                     log.flush(storage);
@@ -2419,6 +2541,8 @@ impl InteractiveWorld {
                 let mut upload = MeshUploadMeasurement::default();
                 upload.precommit_us = self.stream_precommit_timing.elapsed_us;
                 upload.chunk_save_us = self.stream_precommit_timing.save_us;
+                upload.precommit_light_wait_frames =
+                    self.stream_precommit_timing.light_wait_frames;
                 upload.preflight_us = pending.preflight_us;
                 upload.elapsed_us = pending.work_us;
                 upload.release_us = release_us;
@@ -3554,6 +3678,7 @@ fn upload_window_meshes_timed(
         advance_us: 0,
         precommit_us: 0,
         chunk_save_us: 0,
+        precommit_light_wait_frames: 0,
         preflight_us,
         elapsed_us,
         release_us,
@@ -3971,7 +4096,7 @@ fn save_generated_session(
 ) -> PlatformResult<()> {
     log.line(storage, "save_detail,stage=chunks_begin");
     log.flush(storage);
-    if let Err(error) = world.save_generated_chunks(storage, heap, None) {
+    if let Err(error) = world.save_generated_chunks(storage, heap, None, None) {
         log.line(
             storage,
             format_args!(
@@ -5749,12 +5874,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     log.line(
                         storage,
                         format_args!(
-                            "stream,committed=true,center_x={},center_z={},advance_us={},chunk_precommit_us={},chunk_save_us={},mesh_preflight_us={},mesh_replace_us={},mesh_release_us={},mesh_build_us={},vertex_convert_us={},renderer_upload_us={},chunk_eviction_us={},rebuilt_chunks={},reused_meshes={},mesh_count={},mesh_vertices={}",
+                            "stream,committed=true,center_x={},center_z={},advance_us={},chunk_precommit_us={},chunk_save_us={},light_wait_frames={},mesh_preflight_us={},mesh_replace_us={},mesh_release_us={},mesh_build_us={},vertex_convert_us={},renderer_upload_us={},chunk_eviction_us={},rebuilt_chunks={},reused_meshes={},mesh_count={},mesh_vertices={}",
                             center.x,
                             center.z,
                             upload.advance_us,
                             upload.precommit_us,
                             upload.chunk_save_us,
+                            upload.precommit_light_wait_frames,
                             upload.preflight_us,
                             upload.elapsed_us,
                             upload.release_us,
