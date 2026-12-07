@@ -381,6 +381,7 @@ fn append_diagnostic_cuboid(
     }
 }
 
+#[derive(Clone, Copy)]
 struct WorldMesh {
     handle: rustcraft_platform_api::MeshHandle,
     chunk: ChunkHandle,
@@ -447,6 +448,7 @@ struct PendingMeshBuild {
     mesh: Option<ChunkMesh>,
     lightmap: MeshLightmapSnapshot,
 }
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MeshRefreshProgress {
@@ -549,6 +551,7 @@ struct InteractiveWorld {
     meshes: Vec<WorldMesh>,
     window: ChunkWindow,
     streaming_transition: StreamingTransition,
+    stream_precommit_timing: StreamPrecommitTiming,
     region_cache: Option<CachedRegion>,
     generator: Option<LegacyOverworldGenerator>,
     generated_seed: Option<i64>,
@@ -658,6 +661,13 @@ struct MeshUploadMeasurement {
     vertex_count: usize,
     rebuilt_chunk_count: usize,
     reused_mesh_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StreamPrecommitTiming {
+    center: Option<ChunkPos>,
+    elapsed_us: u64,
+    save_us: u64,
 }
 
 impl Default for MeshUploadMeasurement {
@@ -837,6 +847,7 @@ impl InteractiveWorld {
                 meshes,
                 window,
                 streaming_transition: StreamingTransition::new(center),
+                stream_precommit_timing: StreamPrecommitTiming::default(),
                 region_cache: None,
                 generator: None,
                 generated_seed: None,
@@ -1045,6 +1056,7 @@ impl InteractiveWorld {
                 meshes,
                 window,
                 streaming_transition: StreamingTransition::new(center),
+                stream_precommit_timing: StreamPrecommitTiming::default(),
                 region_cache,
                 generator: Some(generator),
                 generated_seed: Some(seed),
@@ -1418,6 +1430,7 @@ impl InteractiveWorld {
             window: ChunkWindow::new(CHUNK_WINDOW_RADIUS)
                 .map_err(|_| invalid_error(Operation::Memory))?,
             streaming_transition: StreamingTransition::new(ChunkPos::new(0, 0)),
+            stream_precommit_timing: StreamPrecommitTiming::default(),
             region_cache: None,
             generator: None,
             generated_seed: None,
@@ -1943,6 +1956,13 @@ impl InteractiveWorld {
             } => (center, evict_count, None),
         };
 
+        if self.stream_precommit_timing.center != Some(center) {
+            self.stream_precommit_timing = StreamPrecommitTiming {
+                center: Some(center),
+                ..StreamPrecommitTiming::default()
+            };
+        }
+
         if let Some(position) = load_position {
             #[cfg(feature = "diagnostic-long-log")]
             {
@@ -1997,12 +2017,16 @@ impl InteractiveWorld {
 
         let precommit_started = stream_clock.now_micros()?;
         let mut chunk_save_us = 0_u64;
-        let mut outgoing_handles = [None; STREAM_STEP_CHUNKS];
-        for (index, position) in evictions[..evict_count].iter().enumerate() {
+        let mut saved_outgoing_chunk = false;
+        while let Some(index) = self
+            .streaming_transition
+            .next_precommit_index(center, evict_count)
+        {
+            let position = evictions[index];
             let Some(&handle) = self
                 .chunk_handles
                 .iter()
-                .find(|&&handle| self.chunks.position(handle).ok() == Some(*position))
+                .find(|&&handle| self.chunks.position(handle).ok() == Some(position))
             else {
                 return Err(invalid_error(Operation::Memory));
             };
@@ -2014,47 +2038,96 @@ impl InteractiveWorld {
                 } else {
                     Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk))
                 };
-                chunk_save_us = chunk_save_us.saturating_add(
-                    stream_clock
-                        .now_micros()?
-                        .saturating_sub(save_started),
-                );
-                if let Err(error) =
-                    self.finish_stream_precommit(center, *position, current_tick, result)?
-                {
+                let save_elapsed_us = stream_clock
+                    .now_micros()?
+                    .saturating_sub(save_started);
+                chunk_save_us = chunk_save_us.saturating_add(save_elapsed_us);
+                if let Err(failure) = result {
+                    let Err(failure) = self.finish_stream_precommit(
+                        center,
+                        position,
+                        current_tick,
+                        Err(failure),
+                    )? else {
+                        return Err(invalid_error(Operation::Memory));
+                    };
                     return Ok(StreamProgress {
                         transitioning: true,
-                        event: Some(StreamEvent::Failed(*position, error)),
+                        event: Some(StreamEvent::Failed(position, failure)),
                     });
+                }
+                saved_outgoing_chunk = true;
+                #[cfg(feature = "diagnostic-long-log")]
+                {
+                    log.line(
+                        storage,
+                        format_args!(
+                            "stream,precommit_saved=true,x={},z={},save_us={save_elapsed_us}",
+                            position.x, position.z
+                        ),
+                    );
+                    log.flush(storage);
                 }
             }
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
                 let result = Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk));
                 if let Err(error) =
-                    self.finish_stream_precommit(center, *position, current_tick, result)?
+                    self.finish_stream_precommit(center, position, current_tick, result)?
                 {
                     return Ok(StreamProgress {
                         transitioning: true,
-                        event: Some(StreamEvent::Failed(*position, error)),
+                        event: Some(StreamEvent::Failed(position, error)),
                     });
                 }
             }
             if self.chunks.pin_count(handle).map_err(chunk_error)? != 0 {
                 let result = Err(StreamFailure::ProtectedChunk(ChunkError::ChunkPinned));
                 if let Err(error) =
-                    self.finish_stream_precommit(center, *position, current_tick, result)?
+                    self.finish_stream_precommit(center, position, current_tick, result)?
                 {
                     return Ok(StreamProgress {
                         transitioning: true,
-                        event: Some(StreamEvent::Failed(*position, error)),
+                        event: Some(StreamEvent::Failed(position, error)),
                     });
                 }
             }
-            outgoing_handles[index] = Some(handle);
+            if let Err(error) =
+                self.finish_stream_precommit(center, position, current_tick, Ok(()))?
+            {
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: Some(StreamEvent::Failed(position, error)),
+                });
+            }
+            if saved_outgoing_chunk {
+                let elapsed = stream_clock
+                    .now_micros()?
+                    .saturating_sub(precommit_started);
+                self.stream_precommit_timing.elapsed_us = self
+                    .stream_precommit_timing
+                    .elapsed_us
+                    .saturating_add(elapsed);
+                self.stream_precommit_timing.save_us = self
+                    .stream_precommit_timing
+                    .save_us
+                    .saturating_add(chunk_save_us);
+                return Ok(StreamProgress {
+                    transitioning: true,
+                    event: None,
+                });
+            }
         }
         let precommit_us = stream_clock
             .now_micros()?
             .saturating_sub(precommit_started);
+        self.stream_precommit_timing.elapsed_us = self
+            .stream_precommit_timing
+            .elapsed_us
+            .saturating_add(precommit_us);
+        self.stream_precommit_timing.save_us = self
+            .stream_precommit_timing
+            .save_us
+            .saturating_add(chunk_save_us);
 
         let old_center = self.streaming_transition.committed_center();
         let mut rebuild_chunk_storage = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
@@ -2210,8 +2283,9 @@ impl InteractiveWorld {
         upload_measurement.advance_us = stream_clock
             .now_micros()?
             .saturating_sub(stream_started);
-        upload_measurement.precommit_us = precommit_us;
-        upload_measurement.chunk_save_us = chunk_save_us;
+        upload_measurement.precommit_us = self.stream_precommit_timing.elapsed_us;
+        upload_measurement.chunk_save_us = self.stream_precommit_timing.save_us;
+        self.stream_precommit_timing = StreamPrecommitTiming::default();
         Ok(StreamProgress {
             transitioning: false,
             event: Some(StreamEvent::Committed {

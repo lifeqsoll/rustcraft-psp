@@ -466,6 +466,108 @@ fn failed_precommit_save_uses_shared_retry_gate() {
 }
 
 #[test]
+fn stream_precommit_cursor_advances_one_outgoing_chunk_at_a_time() {
+    let start = ChunkPos::new(0, 0);
+    let target = ChunkPos::new(1, 0);
+    let window = ChunkWindow::new(1).unwrap();
+    let mut resident = Vec::new();
+    for z in -1..=1 {
+        for x in -1..=2 {
+            resident.push(ChunkPos::new(x, z));
+        }
+    }
+    let mut loads = [ChunkPos::new(99, 99); 9];
+    let mut evictions = [ChunkPos::new(88, 88); 9];
+    let mut transition = StreamingTransition::new(start);
+    transition.begin(target);
+
+    assert_eq!(
+        transition
+            .plan_step(window, &resident, &mut loads, &mut evictions, 0)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 3,
+        }
+    );
+    assert_eq!(
+        &evictions[..3],
+        &[
+            ChunkPos::new(-1, -1),
+            ChunkPos::new(-1, 0),
+            ChunkPos::new(-1, 1),
+        ]
+    );
+
+    for expected_index in 0..3 {
+        assert_eq!(
+            transition.next_precommit_index(target, 3),
+            Some(expected_index)
+        );
+        assert!(
+            transition
+                .finish_precommit(target, evictions[expected_index], 0, Ok::<(), ()>(()))
+                .unwrap()
+        );
+        assert_eq!(
+            transition
+                .plan_step(window, &resident, &mut loads, &mut evictions, 0)
+                .unwrap(),
+            StreamingStep::ReadyToCommit {
+                center: target,
+                evict_count: 3,
+            }
+        );
+    }
+    assert_eq!(transition.next_precommit_index(target, 3), None);
+    assert!(
+        transition
+            .preflight_meshes(target, || Ok::<(), ()>(()))
+            .unwrap()
+    );
+    assert!(transition.commit(target));
+    assert_eq!(transition.committed_center(), target);
+}
+
+#[test]
+fn failed_stream_precommit_retries_the_same_outgoing_chunk() {
+    let outgoing = ChunkPos::new(-1, 0);
+    let target = ChunkPos::new(0, 0);
+    let window = ChunkWindow::new(0).unwrap();
+    let mut transition = StreamingTransition::new(outgoing);
+    transition.begin(target);
+    let mut loads = [ChunkPos::new(99, 99); 1];
+    let mut evictions = [ChunkPos::new(88, 88); 1];
+
+    assert_eq!(
+        transition
+            .plan_step(window, &[outgoing, target], &mut loads, &mut evictions, 10)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(transition.next_precommit_index(target, 1), Some(0));
+    assert_eq!(
+        transition.finish_precommit(target, outgoing, 10, Err("save failed")),
+        Err("save failed")
+    );
+    assert_eq!(transition.next_precommit_index(target, 1), None);
+
+    assert_eq!(
+        transition
+            .plan_step(window, &[outgoing, target], &mut loads, &mut evictions, 30)
+            .unwrap(),
+        StreamingStep::ReadyToCommit {
+            center: target,
+            evict_count: 1,
+        }
+    );
+    assert_eq!(transition.next_precommit_index(target, 1), Some(0));
+}
+
+#[test]
 fn failed_transition_retry_deadline_saturates_at_the_tick_limit() {
     let mut retry = StreamingRetryGate::default();
 

@@ -100,6 +100,9 @@ pub struct StreamingTransition {
     load_candidate: Option<(ChunkPos, ChunkPos)>,
     commit_candidate: Option<ChunkPos>,
     preflighted_center: Option<ChunkPos>,
+    precommit_center: Option<ChunkPos>,
+    precommit_count: usize,
+    precommit_index: usize,
     retry_gate: StreamingRetryGate,
 }
 
@@ -112,6 +115,9 @@ impl StreamingTransition {
             load_candidate: None,
             commit_candidate: None,
             preflighted_center: None,
+            precommit_center: None,
+            precommit_count: 0,
+            precommit_index: 0,
             retry_gate: StreamingRetryGate {
                 retry_after_tick: None,
             },
@@ -137,6 +143,9 @@ impl StreamingTransition {
         self.load_candidate = None;
         self.commit_candidate = None;
         self.preflighted_center = None;
+        self.precommit_center = None;
+        self.precommit_count = 0;
+        self.precommit_index = 0;
         self.retry_gate.reset();
     }
 
@@ -239,12 +248,37 @@ impl StreamingTransition {
             return Ok(false);
         }
         match result {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if self.precommit_center == Some(center)
+                    && self.precommit_index < self.precommit_count
+                {
+                    self.precommit_index += 1;
+                }
+                Ok(true)
+            }
             Err(error) => {
                 self.fail(blocked_position, current_tick);
                 Err(error)
             }
         }
+    }
+
+    /// Returns the next outgoing chunk's index for streamed precommit work.
+    /// The caller may finish one dirty save and return to the frame loop before
+    /// requesting another. Failed precommit work leaves the cursor in place.
+    pub fn next_precommit_index(&mut self, center: ChunkPos, count: usize) -> Option<usize> {
+        if self.target_center != Some(center)
+            || self.commit_candidate != Some(center)
+            || self.blocked_position.is_some()
+        {
+            return None;
+        }
+        if self.precommit_center != Some(center) || self.precommit_count != count {
+            self.precommit_center = Some(center);
+            self.precommit_count = count;
+            self.precommit_index = 0;
+        }
+        (self.precommit_index < self.precommit_count).then_some(self.precommit_index)
     }
 
     /// Runs target-window mesh-capacity preflight for the latest ready plan. A
@@ -341,6 +375,9 @@ impl StreamingTransition {
         self.load_candidate = None;
         self.commit_candidate = None;
         self.preflighted_center = None;
+        self.precommit_center = None;
+        self.precommit_count = 0;
+        self.precommit_index = 0;
         self.retry_gate.reset();
         true
     }
