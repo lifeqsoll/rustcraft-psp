@@ -23,6 +23,7 @@ const DENSITY_GRID_SAMPLES: usize = TERRAIN_WIDTH * TERRAIN_HEIGHT * TERRAIN_WID
 const DENSITY_COLUMNS: usize = TERRAIN_WIDTH * TERRAIN_WIDTH;
 const DENSITY_NOISE_WORK: usize = DENSITY_COLUMNS * 4;
 const DENSITY_PREPARATION_WORK: usize = DENSITY_NOISE_WORK + DENSITY_COLUMNS;
+const DENSITY_WORK_UNITS_PER_FRAME: usize = 4;
 const SURFACE_NOISE_WORK: usize = CHUNK_EDGE;
 const SEA_LEVEL: usize = 63;
 const AIR_ID: u8 = 0;
@@ -195,6 +196,16 @@ pub struct PendingChunkGeneration {
 }
 
 impl PendingChunkGeneration {
+    /// Caps the noise-heavy terrain-density phase to a smaller frame budget.
+    /// Other generation stages use the caller's full budget.
+    pub fn recommended_work_budget(&self, frame_work_limit: usize) -> usize {
+        if self.pass == ChunkGenerationPass::Density {
+            frame_work_limit.min(DENSITY_WORK_UNITS_PER_FRAME)
+        } else {
+            frame_work_limit
+        }
+    }
+
     /// Number of terrain, surface, cave, and ravine work units already done.
     pub fn processed_work_units(&self) -> usize {
         let per_pass = Self::source_chunks_per_pass();
@@ -1181,5 +1192,27 @@ mod tests {
             "first block mismatch before carvers"
         );
         assert_eq!(pending.biome_ids, expected_biomes);
+    }
+
+    #[test]
+    fn density_noise_uses_a_smaller_recommended_frame_budget() {
+        let position = ChunkPos::new(0, 0);
+        let mut generator = LegacyOverworldGenerator::new(3, LegacyWorldType::Default).unwrap();
+        let mut pending = generator.begin_chunk_generation(position).unwrap();
+        assert_eq!(pending.recommended_work_budget(64), 4);
+
+        assert!(
+            !generator
+                .advance_chunk_generation(&mut pending, 64)
+                .unwrap()
+        );
+        assert_eq!(pending.recommended_work_budget(64), 4);
+        assert!(
+            !generator
+                .advance_chunk_generation(&mut pending, 64)
+                .unwrap()
+        );
+        assert_eq!(pending.pass, ChunkGenerationPass::SurfaceNoise);
+        assert_eq!(pending.recommended_work_budget(64), 64);
     }
 }

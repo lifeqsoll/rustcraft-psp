@@ -1063,9 +1063,11 @@ impl InteractiveWorld {
                 let mut total_generation_slice_us = 0_u64;
                 loop {
                     let slice_started = PspClock.now_micros()?;
+                    let generation_budget = pending
+                        .recommended_work_budget(GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME);
                     let complete = match generator.advance_chunk_generation(
                         &mut pending,
-                        GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME,
+                        generation_budget,
                     ) {
                         Ok(complete) => complete,
                         Err(error) => {
@@ -2550,13 +2552,16 @@ impl InteractiveWorld {
 
                 if let Some(pending) = self.pending_stream_generation.as_mut() {
                     let slice_started = stream_clock.now_micros()?;
+                    let generation_budget = pending
+                        .generation
+                        .recommended_work_budget(GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME);
                     let complete = self
                         .generator
                         .as_ref()
                         .ok_or_else(|| invalid_error(Operation::Open))?
                         .advance_chunk_generation(
                             &mut pending.generation,
-                            GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME,
+                            generation_budget,
                         );
                     let slice_us = stream_clock
                         .now_micros()?
