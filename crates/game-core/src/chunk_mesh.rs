@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use crate::blocks::BlockState;
 use crate::chunks::{
-    BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkLightToken, ChunkMeshBoundaryToken,
-    ChunkStore, LightChannel,
+    BlockQuery, CHUNK_HEIGHT, ChunkError, ChunkHandle, ChunkLifecycle, ChunkLightToken,
+    ChunkMeshBoundaryToken, ChunkStore,
 };
 use crate::mesh::{DrawMeshCommand, MeshVertex, MeshView};
 use crate::streaming::ChunkWindow;
@@ -368,10 +368,7 @@ impl ChunkMesh {
             .block_origin()
             .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
         let origin = BlockPos::new(chunk_origin.x, i32::from(section_y) * 16, chunk_origin.z);
-        let mesh_world = MeshWorld {
-            chunks,
-            visible_window,
-        };
+        let mesh_world = MeshWorld::new(chunks, chunk_position, visible_window);
         let lightmap_fingerprint = fingerprint_lightmap(lightmap);
         let neighbor_offsets = [
             (-1, 0),
@@ -448,7 +445,7 @@ impl ChunkMesh {
                         origin.y + i32::from(local_y),
                         origin.z + local_z,
                     );
-                    let state = match chunks.block(block) {
+                    let state = match mesh_world.block(block) {
                         BlockQuery::Loaded(state) => state,
                         BlockQuery::Unloaded => return Err(ChunkMeshError::ChunkNotReady),
                         BlockQuery::OutOfBounds => continue,
@@ -458,7 +455,7 @@ impl ChunkMesh {
                     if legacy_id == 0 {
                         continue;
                     }
-                    let light_color = sample_block_lightmap(chunks, block, lightmap)?;
+                    let light_color = sample_block_lightmap(&mesh_world, block, lightmap)?;
                     if matches!(legacy_id, 85 | 113) {
                         let pass_budget = vertex_budget.saturating_sub(
                             vertices.len() + cutout_vertices.len() + translucent_vertices.len(),
@@ -627,7 +624,13 @@ impl ChunkMesh {
                             }
 
                             let face_light = if shape.is_full() {
-                                sample_face_lightmap(chunks, block, face, lightmap, light_color)?
+                                sample_face_lightmap(
+                                    &mesh_world,
+                                    block,
+                                    face,
+                                    lightmap,
+                                    light_color,
+                                )?
                             } else {
                                 light_color
                             };
@@ -1206,20 +1209,21 @@ fn multiply_vertex_color(material: u32, light: u32) -> u32 {
 }
 
 fn sample_block_lightmap(
-    chunks: &ChunkStore,
+    world: &MeshWorld<'_>,
     block: BlockPos,
     lightmap: Option<&[u32; 256]>,
 ) -> Result<u32, ChunkMeshError> {
     let Some(lightmap) = lightmap else {
         return Ok(0xffff_ffff);
     };
-    let sky = usize::from(chunks.light_at(block, LightChannel::Sky)?);
-    let block = usize::from(chunks.light_at(block, LightChannel::Block)?);
+    let packed = world.packed_light_at(block)?;
+    let sky = ((packed >> 20) & 0x0f) as usize;
+    let block = ((packed >> 4) & 0x0f) as usize;
     Ok(lightmap[sky * 16 + block])
 }
 
 fn sample_face_lightmap(
-    chunks: &ChunkStore,
+    world: &MeshWorld<'_>,
     block: BlockPos,
     face: BlockFace,
     lightmap: Option<&[u32; 256]>,
@@ -1232,7 +1236,7 @@ fn sample_face_lightmap(
     let neighbor = block
         .offset_checked(dx, dy, dz)
         .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
-    match sample_block_lightmap(chunks, neighbor, lightmap) {
+    match sample_block_lightmap(world, neighbor, lightmap) {
         Ok(color) => Ok(color),
         Err(ChunkMeshError::Chunk(ChunkError::ChunkNotResident | ChunkError::BlockOutOfBounds)) => {
             Ok(fallback)
@@ -1295,7 +1299,7 @@ fn sample_ambient_occlusion_neighborhood(
                     }
                 }
                 if sample_light {
-                    let packed_light = match world.chunks.packed_light_at(position) {
+                    let packed_light = match world.packed_light_at(position) {
                         Ok(value) => value,
                         Err(ChunkError::ChunkNotResident | ChunkError::BlockOutOfBounds) => {
                             continue;
@@ -1490,18 +1494,76 @@ fn append_fluid_quad(
 struct MeshWorld<'a> {
     chunks: &'a ChunkStore,
     visible_window: Option<(ChunkWindow, ChunkPos)>,
+    center_chunk: ChunkPos,
+    neighbor_handles: [Option<ChunkHandle>; 9],
 }
 
-impl MeshWorld<'_> {
+impl<'a> MeshWorld<'a> {
+    fn new(
+        chunks: &'a ChunkStore,
+        center_chunk: ChunkPos,
+        visible_window: Option<(ChunkWindow, ChunkPos)>,
+    ) -> Self {
+        let mut neighbor_handles = [None; 9];
+        for dz in -1_i32..=1 {
+            for dx in -1_i32..=1 {
+                let index = ((dz + 1) * 3 + dx + 1) as usize;
+                let Some(x) = center_chunk.x.checked_add(dx) else {
+                    continue;
+                };
+                let Some(z) = center_chunk.z.checked_add(dz) else {
+                    continue;
+                };
+                neighbor_handles[index] = chunks.resident_chunk_handle(ChunkPos::new(x, z));
+            }
+        }
+        Self {
+            chunks,
+            visible_window,
+            center_chunk,
+            neighbor_handles,
+        }
+    }
+
+    fn cached_chunk_index(self, position: ChunkPos) -> Option<usize> {
+        let dx = position.x.checked_sub(self.center_chunk.x)?;
+        let dz = position.z.checked_sub(self.center_chunk.z)?;
+        if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dz) {
+            return None;
+        }
+        Some(((dz + 1) * 3 + dx + 1) as usize)
+    }
+
     fn block(self, position: BlockPos) -> BlockQuery {
+        if !(0..CHUNK_HEIGHT).contains(&position.y) {
+            return BlockQuery::OutOfBounds;
+        }
         if self
             .visible_window
             .is_some_and(|(window, center)| !window.contains(center, position.chunk()))
         {
-            BlockQuery::Unloaded
-        } else {
-            self.chunks.block(position)
+            return BlockQuery::Unloaded;
         }
+        let Some(index) = self.cached_chunk_index(position.chunk()) else {
+            return self.chunks.block(position);
+        };
+        let Some(handle) = self.neighbor_handles[index] else {
+            return BlockQuery::Unloaded;
+        };
+        self.chunks
+            .block_from_handle(handle, position)
+            .unwrap_or(BlockQuery::StorageError)
+    }
+
+    fn packed_light_at(self, position: BlockPos) -> Result<u32, ChunkError> {
+        if !(0..CHUNK_HEIGHT).contains(&position.y) {
+            return Err(ChunkError::BlockOutOfBounds);
+        }
+        let Some(index) = self.cached_chunk_index(position.chunk()) else {
+            return self.chunks.packed_light_at(position);
+        };
+        let handle = self.neighbor_handles[index].ok_or(ChunkError::ChunkNotResident)?;
+        self.chunks.packed_light_from_handle(handle, position)
     }
 }
 
@@ -1635,10 +1697,7 @@ pub(crate) fn shape_for_state(
     state: BlockState,
 ) -> Result<BlockShape, ChunkMeshError> {
     shape_for_mesh_world(
-        &MeshWorld {
-            chunks,
-            visible_window: None,
-        },
+        &MeshWorld::new(chunks, position.chunk(), None),
         position,
         state,
     )
@@ -1652,10 +1711,7 @@ pub(crate) fn pane_bounds_for_state(
     position: BlockPos,
     state: BlockState,
 ) -> Result<([f64; 3], [f64; 3]), ChunkMeshError> {
-    let world = MeshWorld {
-        chunks,
-        visible_window: None,
-    };
+    let world = MeshWorld::new(chunks, position.chunk(), None);
     pane_bounds_for_world(&world, position, state)
 }
 
@@ -2037,10 +2093,7 @@ pub(crate) fn fence_bounds_for_state(
     position: BlockPos,
     state: BlockState,
 ) -> Result<LocalBlockAabb, ChunkMeshError> {
-    let world = MeshWorld {
-        chunks,
-        visible_window: None,
-    };
+    let world = MeshWorld::new(chunks, position.chunk(), None);
     Ok(fence_bounds(fence_connections(
         &world,
         position,
@@ -2054,10 +2107,7 @@ pub(crate) fn fence_collision_boxes_for_state(
     position: BlockPos,
     state: BlockState,
 ) -> Result<([LocalBlockAabb; 5], usize), ChunkMeshError> {
-    let world = MeshWorld {
-        chunks,
-        visible_window: None,
-    };
+    let world = MeshWorld::new(chunks, position.chunk(), None);
     Ok(fence_collision_boxes(fence_connections(
         &world,
         position,

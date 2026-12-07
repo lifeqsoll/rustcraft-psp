@@ -1851,6 +1851,8 @@ impl InteractiveWorld {
         player_position: DVec3,
         current_tick: u64,
     ) -> PlatformResult<StreamProgress> {
+        #[cfg(not(feature = "diagnostic-long-log"))]
+        let _ = log;
         let player_chunk = player_chunk(player_position)?;
         if self.streaming_transition.target_center().is_none()
             && !self

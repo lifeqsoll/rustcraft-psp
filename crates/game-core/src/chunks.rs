@@ -399,6 +399,38 @@ impl ChunkStore {
         }
     }
 
+    /// Resolves a resident chunk once so mesh readers can reuse its generational handle.
+    pub(crate) fn resident_chunk_handle(&self, position: ChunkPos) -> Option<ChunkHandle> {
+        self.find_chunk_slot(position)
+            .map(|index| self.handle_for_slot(index))
+    }
+
+    /// Reads a ready block through a previously resolved handle, avoiding a chunk-array scan.
+    pub(crate) fn block_from_handle(
+        &self,
+        handle: ChunkHandle,
+        position: BlockPos,
+    ) -> Result<BlockQuery, ChunkError> {
+        if !(0..CHUNK_HEIGHT).contains(&position.y) {
+            return Ok(BlockQuery::OutOfBounds);
+        }
+        let chunk = self.chunk(handle)?;
+        if position.chunk() != chunk.position {
+            return Err(ChunkError::ChunkNotResident);
+        }
+        if chunk.lifecycle != ChunkLifecycle::Ready {
+            return Ok(BlockQuery::Unloaded);
+        }
+        let local = position.local();
+        let section_y = (position.y / CHUNK_WIDTH) as usize;
+        let Some(section_handle) = chunk.sections[section_y] else {
+            return Ok(BlockQuery::Loaded(AIR));
+        };
+        Ok(BlockQuery::Loaded(
+            self.sections.block(section_handle, local.section_index())?,
+        ))
+    }
+
     /// Reads a chunk's stored block state without asserting that the chunk is world-ready.
     /// Load and generation workers use this to inspect partial resident data safely.
     pub fn resident_block(
@@ -1093,6 +1125,29 @@ impl ChunkStore {
             .chunk
             .as_ref()
             .ok_or(ChunkError::ChunkNotResident)?;
+        let section_y =
+            usize::try_from(position.y / CHUNK_WIDTH).map_err(|_| ChunkError::InvalidSectionY)?;
+        let Some(light_handle) = chunk.light_sections[section_y] else {
+            return Ok(0);
+        };
+        let section = self.lights.section(light_handle)?;
+        let index = position.local().section_index();
+        Ok((u32::from(section.sky.get(index)) << 20) | (u32::from(section.block.get(index)) << 4))
+    }
+
+    /// Reads packed light through a previously resolved handle, avoiding a chunk-array scan.
+    pub(crate) fn packed_light_from_handle(
+        &self,
+        handle: ChunkHandle,
+        position: BlockPos,
+    ) -> Result<u32, ChunkError> {
+        if !(0..CHUNK_HEIGHT).contains(&position.y) {
+            return Err(ChunkError::BlockOutOfBounds);
+        }
+        let chunk = self.chunk(handle)?;
+        if position.chunk() != chunk.position {
+            return Err(ChunkError::ChunkNotResident);
+        }
         let section_y =
             usize::try_from(position.y / CHUNK_WIDTH).map_err(|_| ChunkError::InvalidSectionY)?;
         let Some(light_handle) = chunk.light_sections[section_y] else {
@@ -2341,5 +2396,112 @@ impl Section {
             SectionStorage::Palette(palette) => palette.memory_bytes(),
             SectionStorage::Dense(states) => states.capacity() * core::mem::size_of::<BlockState>(),
         }
+    }
+}
+
+#[cfg(test)]
+mod mesh_read_tests {
+    use super::{
+        BlockQuery, ChunkLifecycle, ChunkPos, ChunkStore, ChunkStoreConfig, LIGHT_NIBBLE_BYTES,
+        LightChannel, SECTION_DENSE_BYTES,
+    };
+    use crate::blocks::BlockState;
+    use crate::world::BlockPos;
+    use alloc::vec;
+
+    fn ready(chunks: &mut ChunkStore, position: ChunkPos) -> super::ChunkHandle {
+        let handle = chunks.request_chunk(position).unwrap();
+        chunks.begin_chunk_load(handle).unwrap();
+        chunks
+            .advance_lifecycle(handle, ChunkLifecycle::Lighting)
+            .unwrap();
+        chunks.clear_dirty_light_sections(handle, u16::MAX).unwrap();
+        chunks
+            .advance_lifecycle(handle, ChunkLifecycle::MeshPending)
+            .unwrap();
+        chunks
+            .advance_lifecycle(handle, ChunkLifecycle::Ready)
+            .unwrap();
+        handle
+    }
+
+    fn set_nibble(bytes: &mut [u8], index: usize, value: u8) {
+        let byte = &mut bytes[index / 2];
+        if index & 1 == 0 {
+            *byte = (*byte & 0xf0) | value;
+        } else {
+            *byte = (*byte & 0x0f) | (value << 4);
+        }
+    }
+
+    fn store() -> ChunkStore {
+        ChunkStore::new(
+            ChunkStoreConfig::new(10, 32, 32 * SECTION_DENSE_BYTES, 10)
+                .with_light_budget(10, 10 * LIGHT_NIBBLE_BYTES * 2),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cached_chunk_handle_block_reads_match_world_queries_across_signed_edges() {
+        let mut chunks = store();
+        for z in -1..=1 {
+            for x in -1..=1 {
+                ready(&mut chunks, ChunkPos::new(x, z));
+            }
+        }
+        let positions = [
+            BlockPos::new(-16, 0, -16),
+            BlockPos::new(-1, 17, -1),
+            BlockPos::new(0, 255, 0),
+            BlockPos::new(15, 17, 15),
+            BlockPos::new(16, 17, 16),
+        ];
+        for (index, position) in positions.into_iter().enumerate() {
+            chunks
+                .set_block(position, BlockState::from_raw((index + 1) as u16))
+                .unwrap();
+        }
+
+        for position in positions {
+            let handle = chunks.resident_chunk_handle(position.chunk()).unwrap();
+            assert_eq!(
+                chunks.block_from_handle(handle, position),
+                Ok(chunks.block(position)),
+                "position {position:?}"
+            );
+        }
+
+        let loading = chunks.request_chunk(ChunkPos::new(2, 0)).unwrap();
+        assert_eq!(
+            chunks.block_from_handle(loading, BlockPos::new(32, 1, 0)),
+            Ok(BlockQuery::Unloaded)
+        );
+        assert!(chunks.resident_chunk_handle(ChunkPos::new(3, 0)).is_none());
+    }
+
+    #[test]
+    fn cached_chunk_handle_packed_light_matches_world_queries() {
+        let mut chunks = store();
+        let handle = ready(&mut chunks, ChunkPos::new(-1, 0));
+        let position = BlockPos::new(-7, 69, 9);
+        let index = position.local().section_index();
+        let mut block = vec![0; LIGHT_NIBBLE_BYTES];
+        let mut sky = vec![0; LIGHT_NIBBLE_BYTES];
+        set_nibble(&mut block, index, 11);
+        set_nibble(&mut sky, index, 13);
+        chunks
+            .replace_section_lights(handle, 4, &block, &sky)
+            .unwrap();
+
+        assert_eq!(
+            chunks.packed_light_from_handle(handle, position),
+            chunks.packed_light_at(position)
+        );
+        assert_eq!(
+            chunks.packed_light_from_handle(handle, position).unwrap(),
+            (13 << 20) | (11 << 4)
+        );
+        assert_eq!(chunks.light_at(position, LightChannel::Sky), Ok(13));
     }
 }
