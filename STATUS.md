@@ -1,5 +1,11 @@
 # RustCraft PSP status
 
+## 2026-12-07 resident section reader — scoped lighting reduction repeated in PPSSPP; stream hitch remains
+
+The BlockLight snapshot path now resolves a chunk section once per bounded batch instead of recalculating world coordinates and rechecking chunk handles for every block. Cell budgets, block validation and legacy light output are unchanged. Dense and compacted-palette reader cases pass host tests.
+
+The EBOOT is `dist/RustCraft-PSP-Light-Section-Reader-20261207-r1/EBOOT.PBP`, from `5286527d4659f792ed9d409adb6a0d5b43f6181e`, SHA-256 `00c2f8817e7cd7f0bd12131162c11eaeee99add571bbeb970c00086f031278ac`, `MEMSIZE=1`. Two exact-build PPSSPP runs reported the same scoped lighting totals: 84 wait frames, 1,886,085 operations, 5.717 s over five jobs. The prior scoped build reported 92 frames and 6.334 s with the same operations. The full transition remains about 10.746 s, including about 9 s aggregate mesh construction. Both runs also recorded a 216.884 ms sampled frame; its cause remains under investigation. PPSSPP only; physical PSP behavior is unverified. Details are in the package `TESTING.md` and [`docs/compat/legacy-lighting.md`](docs/compat/legacy-lighting.md).
+
 ## 2026-12-07 resident BlockLight snapshot fusion — exact-build PPSSPP scope passed; PSP pending
 
 The resident BlockLight path now validates block IDs and discovers light emitters while it takes the block snapshot, avoiding the later duplicate full-cell validation pass. The standalone legacy rebuild keeps its existing validation path. Host regression tests compare the output to the current legacy implementation and cover invalid IDs and staged runtime behavior.
