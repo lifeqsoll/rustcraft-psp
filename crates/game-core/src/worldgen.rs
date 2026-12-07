@@ -3,6 +3,7 @@
 //! This module deliberately stops at biome IDs. Terrain density, surface replacement,
 //! caves, structures, population, and dimension generators remain separate work.
 
+pub mod carver;
 pub mod noise;
 pub mod terrain;
 

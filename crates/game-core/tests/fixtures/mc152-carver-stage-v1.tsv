@@ -1,0 +1,9 @@
+# Numeric CRC32 reference of 32,768 block-ID bytes from Java 1.5.2 server.
+# Derived test data only; no game binaries, assets, or source code.
+# CASE seed world_type chunk_x chunk_z surface caves ravines caves+ravines
+CASE	3	default	0	0	6417c6eb	6417c6eb	6417c6eb	6417c6eb
+CASE	3	default	-6	-6	e6af6f3c	ba738f68	e6af6f3c	ba738f68
+CASE	0	default	12	-20	90ba55d3	90ba55d3	8f942aef	8f942aef
+CASE	3	default	-6	-2	6a8fa698	e4bb8291	374f35d5	b97b11dc
+CASE	3	default	1	-1	4ea74c8d	1c5c5366	4ea74c8d	1c5c5366
+CASE	-987654321	default	-4	-7	376cca09	7dfefd1a	376cca09	7dfefd1a
