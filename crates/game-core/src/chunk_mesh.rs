@@ -553,7 +553,6 @@ impl ChunkMesh {
                     let is_translucent_glass = block_id == 20;
                     let is_translucent_ice = block_id == 79;
                     let ao_enabled = legacy_ambient_occlusion_applies_to_shape(block_id, shape);
-                    let mut ao_neighborhood = None;
 
                     for face in BlockFace::ALL {
                         for plane in face.planes() {
@@ -635,33 +634,22 @@ impl ChunkMesh {
                             } else {
                                 light_color
                             };
-                            let ambient_occlusion = if ao_enabled {
-                                if ao_neighborhood.is_none() {
-                                    if ao_read_cache.is_none() {
-                                        ao_read_cache =
-                                            Some(MeshReadCache::new_y_layer(origin, local_y)?);
-                                    }
-                                    ao_neighborhood = Some(sample_ambient_occlusion_neighborhood(
-                                        &mesh_world,
-                                        block,
-                                        lightmap.is_some(),
-                                        ao_read_cache.as_mut(),
-                                    )?);
+                            let (ambient_occlusion, corner_brightness) = if ao_enabled {
+                                if ao_read_cache.is_none() {
+                                    ao_read_cache =
+                                        Some(MeshReadCache::new_y_layer(origin, local_y)?);
                                 }
-                                Some(sample_face_ambient_occlusion(
-                                    ao_neighborhood.as_ref().expect("AO samples initialized"),
+                                let sample = sample_ambient_occlusion_face(
+                                    &mesh_world,
+                                    block,
                                     face,
                                     plane,
-                                ))
+                                    lightmap.is_some(),
+                                    ao_read_cache.as_mut().expect("AO read cache initialized"),
+                                )?;
+                                (Some(sample.shades), sample.corner_brightness)
                             } else {
-                                None
-                            };
-                            let corner_brightness = if ao_enabled && lightmap.is_some() {
-                                ao_neighborhood.as_ref().map(|samples| {
-                                    sample_face_corner_brightness(samples, face, plane)
-                                })
-                            } else {
-                                None
+                                (None, None)
                             };
 
                             let context = BlockMeshContext {
@@ -1251,12 +1239,14 @@ fn sample_face_lightmap(
     }
 }
 
+#[cfg(test)]
 struct AmbientOcclusionNeighborhood {
     solid_bits: u32,
     light_bits: u32,
     packed_light: [u32; 27],
 }
 
+#[cfg(test)]
 impl AmbientOcclusionNeighborhood {
     fn is_solid(&self, (dx, dy, dz): (i32, i32, i32)) -> bool {
         debug_assert!((-1..=1).contains(&dx));
@@ -1445,6 +1435,7 @@ impl MeshReadCache {
     }
 }
 
+#[cfg(test)]
 fn sample_ambient_occlusion_neighborhood(
     world: &MeshWorld<'_>,
     block: BlockPos,
@@ -1500,6 +1491,7 @@ fn sample_ambient_occlusion_neighborhood(
     Ok(samples)
 }
 
+#[cfg(test)]
 fn sample_face_ambient_occlusion(
     samples: &AmbientOcclusionNeighborhood,
     face: BlockFace,
@@ -1532,6 +1524,7 @@ fn sample_face_ambient_occlusion(
     shades
 }
 
+#[cfg(test)]
 fn sample_face_corner_brightness(
     samples: &AmbientOcclusionNeighborhood,
     face: BlockFace,
@@ -1567,6 +1560,103 @@ fn sample_face_corner_brightness(
         );
     }
     brightness
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AmbientOcclusionFace {
+    shades: [f32; 4],
+    corner_brightness: Option<[u32; 4]>,
+}
+
+fn sample_ambient_occlusion_face(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    face: BlockFace,
+    plane: u8,
+    sample_light: bool,
+    read_cache: &mut MeshReadCache,
+) -> Result<AmbientOcclusionFace, ChunkMeshError> {
+    let normal = if face.is_boundary_plane(plane) {
+        face.offset()
+    } else {
+        (0, 0, 0)
+    };
+    let (u_axis, v_axis) = face.tile_axes();
+    let mut solid = [[false; 3]; 3];
+    let mut packed_light = [[None; 3]; 3];
+
+    for grid_v in 0..3 {
+        for grid_u in 0..3 {
+            let u_offset = grid_u as i32 - 1;
+            let v_offset = grid_v as i32 - 1;
+            let mut axes = [0_i32; 3];
+            axes[u_axis] = u_offset;
+            axes[v_axis] = v_offset;
+            let offset = add_offsets(normal, axes);
+            let position = block
+                .offset_checked(offset.0, offset.1, offset.2)
+                .map_err(|_| ChunkMeshError::ArithmeticOverflow)?;
+
+            if offset != (0, 0, 0) {
+                solid[grid_v][grid_u] = match read_cache.block(world, position) {
+                    BlockQuery::Loaded(state) => {
+                        legacy_block_is_solid_for_ambient_occlusion(state.legacy_id().raw())
+                    }
+                    BlockQuery::Unloaded | BlockQuery::OutOfBounds => false,
+                    BlockQuery::StorageError => return Err(ChunkMeshError::StorageError),
+                };
+            }
+
+            if sample_light {
+                packed_light[grid_v][grid_u] = match read_cache.packed_light_at(world, position) {
+                    Ok(value) => Some(value),
+                    Err(ChunkError::ChunkNotResident | ChunkError::BlockOutOfBounds) => None,
+                    Err(error) => return Err(error.into()),
+                };
+            }
+        }
+    }
+
+    let mut shades = [1.0; 4];
+    let mut brightness = sample_light.then_some([0; 4]);
+    let fallback_light = if sample_light {
+        match packed_light[1][1] {
+            Some(value) => Some(value),
+            None if normal != (0, 0, 0) => match read_cache.packed_light_at(world, block) {
+                Ok(value) => Some(value),
+                Err(ChunkError::ChunkNotResident | ChunkError::BlockOutOfBounds) => None,
+                Err(error) => return Err(error.into()),
+            },
+            None => None,
+        }
+    } else {
+        None
+    }
+    .unwrap_or(0);
+    let corners = [(0_usize, 0_usize), (1, 0), (1, 1), (0, 1)];
+    for (corner_index, (u, v)) in corners.into_iter().enumerate() {
+        let u_step = if u == 0 { 0 } else { 2 };
+        let v_step = if v == 0 { 0 } else { 2 };
+        let solid_count = u8::from(solid[1][1])
+            + u8::from(solid[1][u_step])
+            + u8::from(solid[v_step][1])
+            + u8::from(solid[v_step][u_step]);
+        shades[corner_index] = 1.0 - f32::from(solid_count) * 0.2;
+
+        if let Some(brightness) = brightness.as_mut() {
+            brightness[corner_index] = interpolate_packed_light_color(
+                packed_light[1][u_step].unwrap_or(0),
+                packed_light[v_step][1].unwrap_or(0),
+                packed_light[v_step][u_step].unwrap_or(0),
+                fallback_light,
+            );
+        }
+    }
+
+    Ok(AmbientOcclusionFace {
+        shades,
+        corner_brightness: brightness,
+    })
 }
 
 fn interpolate_packed_light_color(first: u32, second: u32, third: u32, fallback: u32) -> u32 {
@@ -3919,7 +4009,11 @@ fn slab_texture(state: BlockState, face: BlockFace) -> Option<TextureTile> {
 
 #[cfg(test)]
 mod mesh_read_cache_tests {
-    use super::{MeshReadCache, MeshWorld, sample_ambient_occlusion_neighborhood};
+    use super::{
+        AmbientOcclusionFace, BlockFace, MeshReadCache, MeshWorld, sample_ambient_occlusion_face,
+        sample_ambient_occlusion_neighborhood, sample_face_ambient_occlusion,
+        sample_face_corner_brightness,
+    };
     use crate::blocks::BlockState;
     use crate::chunks::{
         BlockQuery, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome,
@@ -4053,5 +4147,124 @@ mod mesh_read_cache_tests {
             bottom_cache.block(&world, BlockPos::new(-1, 10, -1)),
             BlockQuery::Unloaded
         );
+    }
+
+    #[test]
+    fn face_ao_matches_full_neighborhood_and_reads_only_its_plane() {
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(2, 2, 16 * 1024, 2)
+                .with_light_budget(2, 2 * LIGHT_NIBBLE_BYTES * 2),
+        )
+        .unwrap();
+        let center = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        let block = BlockPos::new(8, 8, 8);
+        for dy in -1_i32..=1 {
+            for dz in -1_i32..=1 {
+                for dx in -1_i32..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let solid = (dx * 3 + dy * 5 + dz * 7).rem_euclid(3) != 0;
+                    chunks
+                        .set_block(
+                            block.offset_checked(dx, dy, dz).unwrap(),
+                            BlockState::from_raw(if solid { 1 } else { 0 }),
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        make_ready(&mut chunks, center);
+
+        let block_light: [u8; LIGHT_NIBBLE_BYTES] =
+            core::array::from_fn(|index| (index as u8).wrapping_mul(37).wrapping_add(13));
+        let sky_light: [u8; LIGHT_NIBBLE_BYTES] =
+            core::array::from_fn(|index| (index as u8).wrapping_mul(53).wrapping_add(91));
+        chunks
+            .replace_section_lights(center, 0, &block_light, &sky_light)
+            .unwrap();
+
+        let world = MeshWorld::new(&chunks, ChunkPos::new(0, 0), None);
+        let mut full_neighborhood_cache =
+            MeshReadCache::new_y_layer(BlockPos::new(0, 0, 0), 8).unwrap();
+        let reference = sample_ambient_occlusion_neighborhood(
+            &world,
+            block,
+            true,
+            Some(&mut full_neighborhood_cache),
+        )
+        .unwrap();
+        assert_eq!(full_neighborhood_cache.query_counts(), (26, 27));
+
+        for (face_index, face) in BlockFace::ALL.into_iter().enumerate() {
+            for plane in face.planes() {
+                let expected = AmbientOcclusionFace {
+                    shades: sample_face_ambient_occlusion(&reference, face, plane),
+                    corner_brightness: Some(sample_face_corner_brightness(&reference, face, plane)),
+                };
+                let mut face_cache = MeshReadCache::new_y_layer(BlockPos::new(0, 0, 0), 8).unwrap();
+                let actual = sample_ambient_occlusion_face(
+                    &world,
+                    block,
+                    face,
+                    plane,
+                    true,
+                    &mut face_cache,
+                )
+                .unwrap();
+
+                assert_eq!(actual, expected, "face_index={face_index}, plane={plane}");
+                let expected_block_reads = if face.is_boundary_plane(plane) { 9 } else { 8 };
+                assert_eq!(face_cache.query_counts(), (expected_block_reads, 9));
+
+                let mut no_light_cache =
+                    MeshReadCache::new_y_layer(BlockPos::new(0, 0, 0), 8).unwrap();
+                let no_light = sample_ambient_occlusion_face(
+                    &world,
+                    block,
+                    face,
+                    plane,
+                    false,
+                    &mut no_light_cache,
+                )
+                .unwrap();
+                assert_eq!(
+                    no_light,
+                    AmbientOcclusionFace {
+                        shades: expected.shades,
+                        corner_brightness: None,
+                    }
+                );
+                assert_eq!(
+                    no_light_cache.query_counts(),
+                    (expected_block_reads, 0),
+                    "light-free face_index={face_index}, plane={plane}"
+                );
+            }
+        }
+
+        let boundary_block = BlockPos::new(0, 8, 8);
+        let boundary_reference =
+            sample_ambient_occlusion_neighborhood(&world, boundary_block, true, None).unwrap();
+        let mut boundary_cache = MeshReadCache::new_y_layer(BlockPos::new(0, 0, 0), 8).unwrap();
+        let boundary_actual = sample_ambient_occlusion_face(
+            &world,
+            boundary_block,
+            BlockFace::West,
+            0,
+            true,
+            &mut boundary_cache,
+        )
+        .unwrap();
+        let boundary_expected = AmbientOcclusionFace {
+            shades: sample_face_ambient_occlusion(&boundary_reference, BlockFace::West, 0),
+            corner_brightness: Some(sample_face_corner_brightness(
+                &boundary_reference,
+                BlockFace::West,
+                0,
+            )),
+        };
+        assert_eq!(boundary_actual, boundary_expected);
+        assert_eq!(boundary_cache.query_counts(), (9, 10));
     }
 }
