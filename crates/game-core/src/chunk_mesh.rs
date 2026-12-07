@@ -91,6 +91,8 @@ struct ChunkMeshBuildScope<'a> {
     visible_window: Option<(ChunkWindow, ChunkPos)>,
     local_y_range: ChunkMeshYRange,
     lightmap: Option<&'a [u32; 256]>,
+    #[cfg(test)]
+    eager_block_light_sampling: bool,
 }
 
 impl From<ChunkError> for ChunkMeshError {
@@ -117,6 +119,8 @@ pub struct ChunkMesh {
     neighbor_tokens: [(ChunkPos, Option<ChunkMeshBoundaryToken>); 8],
     light_neighbor_tokens: [(ChunkPos, Option<ChunkLightToken>); 8],
     visible_neighbors: [bool; 8],
+    #[cfg(test)]
+    base_block_light_samples: usize,
 }
 
 impl ChunkMesh {
@@ -135,6 +139,8 @@ impl ChunkMesh {
                 visible_window: None,
                 local_y_range: ChunkMeshYRange::new(0, 16),
                 lightmap: None,
+                #[cfg(test)]
+                eager_block_light_sampling: false,
             },
         )
     }
@@ -156,6 +162,8 @@ impl ChunkMesh {
                 visible_window: None,
                 local_y_range: ChunkMeshYRange::new(0, 16),
                 lightmap: Some(lightmap),
+                #[cfg(test)]
+                eager_block_light_sampling: false,
             },
         )
     }
@@ -180,6 +188,8 @@ impl ChunkMesh {
                 visible_window: Some((window, center)),
                 local_y_range: ChunkMeshYRange::new(0, 16),
                 lightmap: None,
+                #[cfg(test)]
+                eager_block_light_sampling: false,
             },
         )
     }
@@ -203,6 +213,8 @@ impl ChunkMesh {
                 visible_window: Some((window, center)),
                 local_y_range: ChunkMeshYRange::new(0, 16),
                 lightmap: Some(lightmap),
+                #[cfg(test)]
+                eager_block_light_sampling: false,
             },
         )
     }
@@ -228,6 +240,8 @@ impl ChunkMesh {
                 visible_window: Some((window, center)),
                 local_y_range,
                 lightmap: None,
+                #[cfg(test)]
+                eager_block_light_sampling: false,
             },
         )
     }
@@ -251,6 +265,8 @@ impl ChunkMesh {
                 visible_window: Some(visible_window),
                 local_y_range,
                 lightmap: Some(lightmap),
+                #[cfg(test)]
+                eager_block_light_sampling: false,
             },
         )
     }
@@ -313,6 +329,12 @@ impl ChunkMesh {
         self.translucent_vertices
             .extend_from_slice(&part.translucent_vertices);
         self.local_y_end = part.local_y_end;
+        #[cfg(test)]
+        {
+            self.base_block_light_samples = self
+                .base_block_light_samples
+                .saturating_add(part.base_block_light_samples);
+        }
         Ok(())
     }
 
@@ -344,6 +366,8 @@ impl ChunkMesh {
             visible_window,
             local_y_range,
             lightmap,
+            #[cfg(test)]
+            eager_block_light_sampling,
         } = scope;
         let local_y_start = local_y_range.start;
         let local_y_end = local_y_range.end;
@@ -436,6 +460,20 @@ impl ChunkMesh {
         translucent_vertices
             .try_reserve_exact(vertex_budget.min(36))
             .map_err(|_| ChunkMeshError::AllocationFailed)?;
+        #[cfg(test)]
+        let mut base_block_light_samples = 0_usize;
+        macro_rules! sample_base_block_light {
+            ($cache:expr, $position:expr) => {{
+                sample_base_block_lightmap(
+                    &mesh_world,
+                    $position,
+                    lightmap,
+                    $cache,
+                    #[cfg(test)]
+                    &mut base_block_light_samples,
+                )?
+            }};
+        }
 
         for local_y in local_y_start..local_y_end {
             let mut ao_read_cache = None;
@@ -456,8 +494,14 @@ impl ChunkMesh {
                     if legacy_id == 0 {
                         continue;
                     }
-                    let light_color = sample_block_lightmap(&mesh_world, block, lightmap)?;
+                    let mut cached_block_light_color = None;
+                    #[cfg(test)]
+                    if eager_block_light_sampling {
+                        let _ = sample_base_block_light!(&mut cached_block_light_color, block);
+                    }
                     if matches!(legacy_id, 85 | 113) {
+                        let light_color =
+                            sample_base_block_light!(&mut cached_block_light_color, block);
                         let pass_budget = vertex_budget.saturating_sub(
                             vertices.len() + cutout_vertices.len() + translucent_vertices.len(),
                         );
@@ -473,6 +517,8 @@ impl ChunkMesh {
                         continue;
                     }
                     if legacy_id == 101 || legacy_id == 102 {
+                        let light_color =
+                            sample_base_block_light!(&mut cached_block_light_color, block);
                         let pass_budget = vertex_budget.saturating_sub(
                             vertices.len() + cutout_vertices.len() + translucent_vertices.len(),
                         );
@@ -488,6 +534,8 @@ impl ChunkMesh {
                         continue;
                     }
                     if legacy_id == 78 {
+                        let light_color =
+                            sample_base_block_light!(&mut cached_block_light_color, block);
                         let pass_budget = vertex_budget
                             .saturating_sub(cutout_vertices.len() + translucent_vertices.len());
                         append_snow_layer(
@@ -502,6 +550,8 @@ impl ChunkMesh {
                         continue;
                     }
                     if state.legacy_id().raw() == 50 {
+                        let light_color =
+                            sample_base_block_light!(&mut cached_block_light_color, block);
                         let pass_budget = vertex_budget
                             .saturating_sub(vertices.len() + translucent_vertices.len());
                         append_torch(
@@ -515,6 +565,8 @@ impl ChunkMesh {
                         continue;
                     }
                     if let Some((texture, color)) = crossed_plant_material(state) {
+                        let light_color =
+                            sample_base_block_light!(&mut cached_block_light_color, block);
                         let pass_budget = vertex_budget
                             .saturating_sub(vertices.len() + translucent_vertices.len());
                         append_crossed_plant(
@@ -529,6 +581,8 @@ impl ChunkMesh {
                         continue;
                     }
                     if let Some(kind) = FluidKind::from_block_state(state) {
+                        let light_color =
+                            sample_base_block_light!(&mut cached_block_light_color, block);
                         let pass_budget =
                             vertex_budget.saturating_sub(vertices.len() + cutout_vertices.len());
                         append_fluid_mesh(
@@ -623,6 +677,8 @@ impl ChunkMesh {
                                 continue;
                             }
 
+                            let light_color =
+                                sample_base_block_light!(&mut cached_block_light_color, block);
                             let face_light = if shape.is_full() {
                                 sample_face_lightmap(
                                     &mesh_world,
@@ -711,6 +767,8 @@ impl ChunkMesh {
             neighbor_tokens,
             light_neighbor_tokens,
             visible_neighbors,
+            #[cfg(test)]
+            base_block_light_samples,
         })
     }
 
@@ -1214,6 +1272,25 @@ fn sample_block_lightmap(
     let sky = ((packed >> 20) & 0x0f) as usize;
     let block = ((packed >> 4) & 0x0f) as usize;
     Ok(lightmap[sky * 16 + block])
+}
+
+fn sample_base_block_lightmap(
+    world: &MeshWorld<'_>,
+    block: BlockPos,
+    lightmap: Option<&[u32; 256]>,
+    cached_color: &mut Option<u32>,
+    #[cfg(test)] sample_count: &mut usize,
+) -> Result<u32, ChunkMeshError> {
+    if let Some(color) = *cached_color {
+        return Ok(color);
+    }
+    #[cfg(test)]
+    if lightmap.is_some() {
+        *sample_count = sample_count.saturating_add(1);
+    }
+    let color = sample_block_lightmap(world, block, lightmap)?;
+    *cached_color = Some(color);
+    Ok(color)
 }
 
 fn sample_face_lightmap(
@@ -4010,7 +4087,8 @@ fn slab_texture(state: BlockState, face: BlockFace) -> Option<TextureTile> {
 #[cfg(test)]
 mod mesh_read_cache_tests {
     use super::{
-        AmbientOcclusionFace, BlockFace, MeshReadCache, MeshWorld, sample_ambient_occlusion_face,
+        AmbientOcclusionFace, BlockFace, ChunkMesh, ChunkMeshBuildScope, ChunkMeshYRange,
+        MeshReadCache, MeshWorld, sample_ambient_occlusion_face,
         sample_ambient_occlusion_neighborhood, sample_face_ambient_occlusion,
         sample_face_corner_brightness,
     };
@@ -4146,6 +4224,63 @@ mod mesh_read_cache_tests {
         assert_eq!(
             bottom_cache.block(&world, BlockPos::new(-1, 10, -1)),
             BlockQuery::Unloaded
+        );
+    }
+
+    #[test]
+    fn dense_occluded_section_samples_base_light_only_for_visible_blocks() {
+        let mut chunks = ChunkStore::new(
+            ChunkStoreConfig::new(2, 2, 16 * 1024, 2)
+                .with_light_budget(2, 2 * LIGHT_NIBBLE_BYTES * 2),
+        )
+        .unwrap();
+        let center = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    chunks
+                        .set_block(BlockPos::new(x, y, z), BlockState::from_raw(1))
+                        .unwrap();
+                }
+            }
+        }
+        make_ready(&mut chunks, center);
+        chunks
+            .replace_section_lights(
+                center,
+                0,
+                &[0x55; LIGHT_NIBBLE_BYTES],
+                &[0xaa; LIGHT_NIBBLE_BYTES],
+            )
+            .unwrap();
+
+        let lightmap = [0xffff_ffff; 256];
+        let mesh = ChunkMesh::build_with_lightmap(&chunks, center, 0, 24_576, &lightmap).unwrap();
+        let eager_reference = ChunkMesh::build_inner(
+            &chunks,
+            center,
+            0,
+            24_576,
+            ChunkMeshBuildScope {
+                visible_window: None,
+                local_y_range: ChunkMeshYRange::new(0, 16),
+                lightmap: Some(&lightmap),
+                eager_block_light_sampling: true,
+            },
+        )
+        .unwrap();
+
+        // The bottom face at world Y=0 stays occluded by the established
+        // out-of-bounds rule, so only the remaining exposed shell is sampled.
+        let expected_visible_blocks = 16_usize.pow(3) - 14_usize.pow(3) - 14_usize.pow(2);
+        assert_eq!(expected_visible_blocks, 1_156);
+        assert_eq!(mesh.base_block_light_samples, expected_visible_blocks);
+        assert_eq!(eager_reference.base_block_light_samples, 4_096);
+        assert_eq!(mesh.vertices(), eager_reference.vertices());
+        assert_eq!(mesh.cutout_vertices(), eager_reference.cutout_vertices());
+        assert_eq!(
+            mesh.translucent_vertices(),
+            eager_reference.translucent_vertices()
         );
     }
 
