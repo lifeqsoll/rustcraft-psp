@@ -645,6 +645,8 @@ enum StreamFailure {
 #[derive(Clone, Copy, Debug)]
 struct MeshUploadMeasurement {
     advance_us: u64,
+    precommit_us: u64,
+    chunk_save_us: u64,
     preflight_us: u64,
     elapsed_us: u64,
     release_us: u64,
@@ -662,6 +664,8 @@ impl Default for MeshUploadMeasurement {
     fn default() -> Self {
         Self {
             advance_us: 0,
+            precommit_us: 0,
+            chunk_save_us: 0,
             preflight_us: 0,
             elapsed_us: 0,
             release_us: 0,
@@ -1991,6 +1995,8 @@ impl InteractiveWorld {
             }
         }
 
+        let precommit_started = stream_clock.now_micros()?;
+        let mut chunk_save_us = 0_u64;
         let mut outgoing_handles = [None; STREAM_STEP_CHUNKS];
         for (index, position) in evictions[..evict_count].iter().enumerate() {
             let Some(&handle) = self
@@ -2001,12 +2007,18 @@ impl InteractiveWorld {
                 return Err(invalid_error(Operation::Memory));
             };
             if self.chunks.is_dirty(handle).map_err(chunk_error)? {
+                let save_started = stream_clock.now_micros()?;
                 let result = if self.generator.is_some() {
                     self.save_generated_chunks(storage, heap, Some(handle))
                         .map_err(StreamFailure::ChunkSave)
                 } else {
                     Err(StreamFailure::ProtectedChunk(ChunkError::DirtyChunk))
                 };
+                chunk_save_us = chunk_save_us.saturating_add(
+                    stream_clock
+                        .now_micros()?
+                        .saturating_sub(save_started),
+                );
                 if let Err(error) =
                     self.finish_stream_precommit(center, *position, current_tick, result)?
                 {
@@ -2040,6 +2052,9 @@ impl InteractiveWorld {
             }
             outgoing_handles[index] = Some(handle);
         }
+        let precommit_us = stream_clock
+            .now_micros()?
+            .saturating_sub(precommit_started);
 
         let old_center = self.streaming_transition.committed_center();
         let mut rebuild_chunk_storage = [ChunkPos::new(0, 0); RESIDENT_CHUNKS];
@@ -2195,6 +2210,8 @@ impl InteractiveWorld {
         upload_measurement.advance_us = stream_clock
             .now_micros()?
             .saturating_sub(stream_started);
+        upload_measurement.precommit_us = precommit_us;
+        upload_measurement.chunk_save_us = chunk_save_us;
         Ok(StreamProgress {
             transitioning: false,
             event: Some(StreamEvent::Committed {
@@ -2990,6 +3007,8 @@ fn upload_window_meshes_timed(
     let elapsed_us = clock.now_micros()?.saturating_sub(started);
     *measurement = MeshUploadMeasurement {
         advance_us: 0,
+        precommit_us: 0,
+        chunk_save_us: 0,
         preflight_us,
         elapsed_us,
         release_us,
@@ -5134,10 +5153,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     log.line(
                         storage,
                         format_args!(
-                            "stream,committed=true,center_x={},center_z={},advance_us={},mesh_preflight_us={},mesh_replace_us={},mesh_release_us={},mesh_build_us={},vertex_convert_us={},renderer_upload_us={},chunk_eviction_us={},rebuilt_chunks={},reused_meshes={},mesh_count={},mesh_vertices={}",
+                            "stream,committed=true,center_x={},center_z={},advance_us={},chunk_precommit_us={},chunk_save_us={},mesh_preflight_us={},mesh_replace_us={},mesh_release_us={},mesh_build_us={},vertex_convert_us={},renderer_upload_us={},chunk_eviction_us={},rebuilt_chunks={},reused_meshes={},mesh_count={},mesh_vertices={}",
                             center.x,
                             center.z,
                             upload.advance_us,
+                            upload.precommit_us,
+                            upload.chunk_save_us,
                             upload.preflight_us,
                             upload.elapsed_us,
                             upload.release_us,
