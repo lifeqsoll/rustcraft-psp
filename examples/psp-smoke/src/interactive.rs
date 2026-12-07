@@ -1274,9 +1274,14 @@ impl InteractiveWorld {
             } else {
                 None
             };
-            let region_paths = paths
-                .ensure_region_file(storage, region_position)
-                .map_err(|error| world_directory_error(error, Operation::Write))?;
+            let cached_region_position =
+                self.region_cache.as_ref().map(CachedRegion::position);
+            let region_paths = if region_cache_hit(cached_region_position, region_position) {
+                paths.region_paths(region_position)
+            } else {
+                paths.ensure_region_file(storage, region_position)
+            }
+            .map_err(|error| world_directory_error(error, Operation::Write))?;
             ensure_region_cached_at(
                 storage,
                 heap,
