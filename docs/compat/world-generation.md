@@ -20,32 +20,36 @@ the 16×16 snow/ice update pass. The decorator itself starts its ore sequence,
 then sand/clay/gravel patches and biome-selected trees before later plants.
 
 The Rust core now has oracle-checked population seed derivation, detached
-oak/birch tree, ore-vein, and lake feature kernels, the water/lava lake attempt
-stage from `OverworldChunkGenerator.populate`, and the complete eight feature
-calls in the decorator's `placeVeins` stage. They are tested against outputs
-from the local, hash-verified 1.5.2 server JAR. Feature writes are detached,
-cross-chunk coordinates are retained, and unavailable neighbor data is
-rejected instead of being treated as air. The lake-stage trace includes a
-case where a water lake overlaps the later lava lake, so the second feature
-reads staged water-lake writes.
+oak/birch tree, ore-vein, lake, and dungeon feature kernels, the water/lava
+lake-attempt stage from `OverworldChunkGenerator.populate`, and the complete
+eight feature calls in the decorator's `placeVeins` stage. The dungeon kernel
+stages room blocks, up to two chests and their loot, stored book enchantments,
+and the spawner entity. Its 65 controlled traces match the local, hash-verified
+1.5.2 server JAR, including final RNG values. The rare golden-apple loot branch
+is implemented from mapped bytecode but has not yet been hit by a fixture.
+Feature writes are detached, cross-chunk coordinates are retained, and
+unavailable neighbor data is rejected instead of being treated as air. The
+lake-stage trace includes a case where a water lake overlaps the later lava
+lake, so the second feature reads staged water-lake writes.
 
 The lake-stage entry point expects the shared RNG after structure generation
 and the village-result flag from that stage. Its controlled fixtures exercise
 both village outcomes but do not run mineshaft, village, stronghold, or temple
-generation. Dungeon attempts and later biome decoration/snow stages are not
-included. These are verified kernels and stage slices only; they are not
-connected to runtime and do not change the playable world or current PSP EBOOT.
-Structures, dungeon attempts, sand/clay/gravel patches, biome-selected
-vegetation, snow/ice, saved population state, and population-aware streaming
-remain incomplete.
+generation. The dungeon feature is verified independently; the eight dungeon
+attempts at the population stage are not composed yet. These are verified
+kernels and stage slices only; they are not connected to runtime and do not
+change the playable world or current PSP EBOOT. Structures, dungeon attempts,
+the remaining biome decoration and snow/ice stages, saved population state,
+and population-aware streaming remain incomplete.
 
 ## Evidence
 
 - Private pinned-server mapping, bytecode, and oracle records are kept under
   `.agent-private/oracle/1.5.2/worldgen-population/`.
 - Host fixtures: `crates/game-core/tests/fixtures/mc152-population-seeds-v1.tsv`,
-  `mc152-tree-feature-v1.tsv`, `mc152-lake-feature-v1.tsv`, and
-  `mc152-lake-stage-v1.tsv`.
+  `mc152-tree-feature-v1.tsv`, `mc152-lake-feature-v1.tsv`,
+  `mc152-lake-stage-v1.tsv`, `mc152-dungeon-feature-v1.tsv`, and
+  `mc152-enchanted-book-enchantments-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
   release, plus strict Clippy and formatting checks.
 - The last EBOOT and PPSSPP results describe base terrain only; see the current
@@ -54,8 +58,9 @@ remain incomplete.
 
 ## Next implementation slice
 
-Continue the original 1.5.2 population call chain. Implement and trace the
-structure generators and dungeon attempts before connecting lake or ore
-stages to runtime. Then represent bounded cross-chunk writes, source-chunk
+Continue the original 1.5.2 population call chain. Trace the four structure
+calls and shared-RNG effects before composing the lake and eight-dungeon
+attempt stages. Then represent bounded cross-chunk writes, source-chunk
 ordering, and persisted population completion without publishing partial
-results.
+results. Add a targeted original-server trace for the rare golden-apple dungeon
+loot branch before the final compatibility gates.
