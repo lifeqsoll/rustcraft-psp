@@ -5,7 +5,7 @@ use rustcraft_core::chunks::{
     BlockQuery, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore, SECTION_BLOCK_COUNT,
     SECTIONS_PER_CHUNK,
 };
-use rustcraft_core::world::{BlockPos, ChunkPos};
+use rustcraft_core::world::ChunkPos;
 
 use crate::LegacySectionLightArrays;
 
@@ -62,7 +62,9 @@ pub fn export_chunk_block_arrays(
         return Err(ChunkExportError::ChunkNotReady);
     }
     let position = chunks.position(handle)?;
-    let origin = position
+    // Preserve the legacy export's coordinate-range validation even though
+    // section-local reads below no longer need to construct world positions.
+    position
         .block_origin()
         .map_err(|_| ChunkExportError::Chunk(ChunkError::ChunkCoordinateOutOfRange))?;
 
@@ -72,26 +74,18 @@ pub fn export_chunk_block_arrays(
         .map_err(|_| ChunkExportError::AllocationFailed)?;
 
     for section_y in 0..SECTIONS_PER_CHUNK {
+        let Some(section) = chunks.resident_section_block_reader(handle, section_y as u8)? else {
+            // An absent resident section is all air; it cannot produce an
+            // Anvil block section, so avoid allocating or visiting its cells.
+            continue;
+        };
         let mut blocks = zeroed_bytes(SECTION_BLOCK_COUNT)?;
         let mut data = zeroed_bytes(NIBBLE_BYTES)?;
         let mut add: Option<Vec<u8>> = None;
         let mut non_air = false;
-        let section_base_y = (section_y * 16) as i32;
 
         for (index, block_id) in blocks.iter_mut().enumerate() {
-            let local_x = (index % 16) as i32;
-            let local_z = ((index / 16) % 16) as i32;
-            let local_y = (index / 256) as i32;
-            let block_position = BlockPos::new(
-                origin.x + local_x,
-                section_base_y + local_y,
-                origin.z + local_z,
-            );
-            let query = chunks.resident_block(handle, block_position)?;
-            let BlockQuery::Loaded(state) = query else {
-                return Err(ChunkExportError::UnexpectedBlockQuery(query));
-            };
-            let raw = state.raw();
+            let raw = section.block_at(index)?.raw();
             if raw == 0 {
                 continue;
             }

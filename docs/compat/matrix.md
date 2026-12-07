@@ -25,3 +25,8 @@ This page reports evidence, not intended features. A07 now exports a sanitized s
 | PSP platform layer | A03 user-mode diagnostic and current A05 EBOOT boot and enter a copied seed-3 Anvil world in PPSSPP 1.20.4; A05 clears both color pages before scanout; package `dist/RustCraft-PSP-A05-Startup-Clear-20261207-r1/EBOOT.PBP`, SHA-256 `f1df5061395c4eadd074f4d5ebf6577a4a027dcf6ea6ede2bbb4c18ef9bddfd2`, `MEMSIZE=1` | The moving blue-band artifact, actual PSP-3000 rendering/input/timing, suspend/resume and complete A05 gate remain unverified. No physical install was made because the Memory Stick had only 13 MiB free; the PPSSPP result is not hardware evidence |
 
 No gameplay compatibility is currently claimed. A host test, emulator run, or source inventory alone cannot satisfy PSP or full-release gates. See `SPEC.md` §§23–24 and the private ledger for dependencies and evidence status.
+
+
+### 2026-12-07 streaming cache-hit measurement
+
+The exact `ea89713` `MEMSIZE=1` EBOOT was exercised in PPSSPP 1.20.4 against a copied seed-3 Anvil world. Five streamed outgoing saves committed and updated the resident region cache; original reference regions remained byte-identical. Matching-region setup measured 0.349–0.406 ms versus 16.096–16.387 ms in the previous controlled run, while cold-region setup remained about 52.6 ms. Transition advance remained 10.508 s with 9.646 s mesh replacement and 88 light-wait frames. This is a scoped emulator result, not complete streaming acceptance or physical PSP evidence.
