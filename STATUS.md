@@ -1,5 +1,13 @@
 # RustCraft PSP status
 
+## 2026-12-07 streamed region-cache reuse — scoped PPSSPP pass; hitch remains
+
+After a journaled chunk record commits, RustCraft now applies the same append and header update to its resident Anvil region snapshot. Later outgoing chunks in that region use the updated snapshot instead of reloading it. The code updates cache bytes only after a completed transaction; incomplete and failed transactions leave the snapshot unchanged. Host tests verify byte-exact equality with storage, including two sequential commits.
+
+The exact PSP release EBOOT is `dist/RustCraft-PSP-Stream-RegionCache-20261207-r1/EBOOT.PBP`, source commit `217219d0de942d0dd0cd59bb39e160b7bbd2cccb`, SHA-256 `db154d04364ceae30bb830aaabb55ee349c064be20689cc73268bd1e3880d719`, embedded PRX SHA-256 `43c010bb193b2470d7fffa15b04b4f523625cac697a700be2437dc3ff2fcd89e`, `MEMSIZE=1`. The exact EBOOT passed the isolated PPSSPP Anvil transition: five outgoing chunks saved, all five cache updates succeeded, only two region setups exceeded 20 ms for the two Anvil regions, no guest/host errors, and source reference regions were unchanged.
+
+Compared with the prior EBOOT, aggregate save time fell from 771 ms to 663 ms (14%). The transition still takes 10.56 s, including 9.64 s of mesh replacement; a sampled frame remains 200.2 ms. Per chunk, chunk build is 49–51 ms, region-plan encoding/compression/sector preparation is 23–29 ms, and synchronous save setup is 93–133 ms. The cache-hit setup still costs about 16 ms and is the next measured target. This does not establish smooth streaming. PPSSPP only; physical PSP-3000 timing remains unverified. B03/C02/D02/A05 remain open.
+
 ## 2026-12-07 cooperative Anvil append — scoped PPSSPP pass; preparation and hardware remain open
 
 Outgoing generated-chunk region payloads now write through a journaled job with a 4 KiB append budget per runtime frame. The chunk stays dirty and in `Saving` until the new record is durable and published. Existing synchronous save entry points use the same transaction path, and a partial-write failure remains recoverable from its journal.
