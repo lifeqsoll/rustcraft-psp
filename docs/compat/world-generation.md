@@ -47,6 +47,15 @@ The shared source-window iterator also matches the 17×17, x-major/z-minor
 controlled windows and returns each source RNG at the state needed to begin a
 start. This does not construct a mineshaft start or place any of its pieces.
 
+Detached Java 1.5.2 placement kernels now cover stairs, low/tall crossings,
+corridors, and rooms. The room fixture matches three controlled traces with
+1,843 final block writes and 11 entrance bounds. Room host tests also cover
+chunk clipping, liquid-shell rejection, missing world data, and invalid bounds.
+Corridor traces cover four directions, rail/web branches, torches, and the
+CaveSpider spawner block, but not its tile entity or mob. Corridor chest-
+minecart loot/entity effects remain unsupported. These planners are not called
+by generated-world population.
+
 The original 1.5.2 Anvil writer saves generated structure pieces as ordinary
 section blocks and stores the `TerrainPopulated` flag; it does not write a
 separate structure-start NBT record. The start map is rebuilt from deterministic
@@ -73,7 +82,9 @@ and population-aware streaming remain incomplete.
   `mc152-enchanted-book-enchantments-v1.tsv`,
   `mc152-mapgen-source-seeds-v1.tsv`, and
   `mc152-mineshaft-candidates-v1.tsv`,
-  `mc152-mineshaft-source-windows-v1.tsv`.
+  `mc152-mineshaft-source-windows-v1.tsv`,
+  `mc152-mineshaft-rooms-v1.tsv`, `mc152-mineshaft-corridors-v1.tsv`,
+  `mc152-mineshaft-stairs-v1.tsv`, and `mc152-mineshaft-crossings-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
   release, plus strict Clippy and formatting checks.
 - The last EBOOT and PPSSPP results describe base terrain only; see the current
@@ -83,11 +94,12 @@ and population-aware streaming remain incomplete.
 ## Next implementation slice
 
 Continue the original 1.5.2 structure lifecycle. The structure-start NBT
-investigation is complete: starts are recomputed, while placed blocks and
-`TerrainPopulated` are stored in Anvil chunks. Next implement shared
-`acw.place` source-window discovery and mineshaft start/piece placement. Keep
-lakes and eight dungeon attempts detached until all four structure calls
-preserve the population RNG and village lake rule. Then represent bounded
+investigation and shared mineshaft source-window discovery are complete:
+starts are recomputed, while placed blocks and `TerrainPopulated` are stored in
+Anvil chunks. Keep piece planners detached until the remaining topology
+vectors and corridor entity effects are represented and the four structure
+calls preserve their shared population RNG order. Then integrate bounded
 cross-chunk writes and source-chunk ordering without publishing partial
-results. Add an original-server trace for the rare golden-apple dungeon loot
-branch before the final compatibility gates.
+results. Keep lakes and eight dungeon attempts detached until the structure
+schedule and village lake rule are exact. Add an original-server trace for the
+rare golden-apple dungeon loot branch before final compatibility gates.

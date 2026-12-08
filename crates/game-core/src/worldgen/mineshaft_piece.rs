@@ -3,7 +3,7 @@
 //! Piece writes are staged as world-space updates so the caller can validate
 //! resident chunks and commit a cross-chunk feature with `ChunkStore`'s atomic
 //! batch API. Corridor minecart loot and CaveSpider entity initialization
-//! remain separate from the verified block-write plan.
+//! remain separate from the verified block-write plans.
 
 use alloc::vec::Vec;
 
@@ -45,10 +45,108 @@ pub struct MineshaftCorridorSpec {
     pub clip: MineshaftBoundingBox,
 }
 
+/// Plans the block writes for a Java 1.5.2 mineshaft room.
+///
+/// `openings` are the room's entrance bounds in world coordinates. The
+/// supplied block reader must return `None` for unavailable positions in the
+/// clip, including positions inspected by the liquid-boundary check.
+pub fn plan_mineshaft_room_piece_writes<F>(
+    bounds: MineshaftBoundingBox,
+    clip: MineshaftBoundingBox,
+    openings: &[MineshaftBoundingBox],
+    mut block_at: F,
+) -> Result<Vec<ChunkBlockWrite>, MineshaftPieceWriteError>
+where
+    F: FnMut(BlockPos) -> Option<BlockState>,
+{
+    if !valid_bounds(bounds) || !valid_bounds(clip) || openings.iter().any(|&b| !valid_bounds(b)) {
+        return Err(MineshaftPieceWriteError::InvalidBounds);
+    }
+    if piece_touches_liquid(bounds, clip, &mut block_at)? {
+        return Err(MineshaftPieceWriteError::LiquidBoundary);
+    }
+
+    let clip_volume = clipped_volume(clip, clip)?;
+    let mut reserve = clipped_volume(bounds, clip)?;
+    for &opening in openings {
+        reserve = reserve
+            .checked_add(clipped_volume(opening, clip)?)
+            .ok_or(MineshaftPieceWriteError::AllocationFailed)?;
+    }
+    reserve = reserve.min(clip_volume);
+    let mut writes = Vec::new();
+    writes
+        .try_reserve_exact(reserve)
+        .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+
+    // Java first fills only non-air blocks on the room's floor with dirt.
+    if (clip.min_y..=clip.max_y).contains(&bounds.min_y) {
+        let min_x = bounds.min_x.max(clip.min_x);
+        let max_x = bounds.max_x.min(clip.max_x);
+        let min_z = bounds.min_z.max(clip.min_z);
+        let max_z = bounds.max_z.min(clip.max_z);
+        if min_x <= max_x && min_z <= max_z {
+            for x in min_x..=max_x {
+                for z in min_z..=max_z {
+                    let position = BlockPos::new(x, bounds.min_y, z);
+                    if read_block(&mut block_at, position)?.legacy_id().raw() != 0 {
+                        push_final_write(&mut writes, clip, position, BlockState::from_raw(3));
+                    }
+                }
+            }
+        }
+    }
+
+    // Carve the lower room volume, each entrance, then the upper volume. The
+    // order mirrors the original structure component and makes overlaps exact.
+    push_world_air_box(
+        &mut writes,
+        clip,
+        MineshaftBoundingBox {
+            min_x: bounds.min_x,
+            min_y: bounds.min_y.saturating_add(1),
+            min_z: bounds.min_z,
+            max_x: bounds.max_x,
+            max_y: bounds.max_y.min(bounds.min_y.saturating_add(3)),
+            max_z: bounds.max_z,
+        },
+    );
+    for opening in openings {
+        push_world_air_box(
+            &mut writes,
+            clip,
+            MineshaftBoundingBox {
+                min_x: opening.min_x,
+                min_y: opening.max_y.saturating_sub(2),
+                min_z: opening.min_z,
+                max_x: opening.max_x,
+                max_y: opening.max_y,
+                max_z: opening.max_z,
+            },
+        );
+    }
+    push_world_ellipsoid_air(
+        &mut writes,
+        clip,
+        MineshaftBoundingBox {
+            min_x: bounds.min_x,
+            min_y: bounds.min_y.saturating_add(4),
+            min_z: bounds.min_z,
+            max_x: bounds.max_x,
+            max_y: bounds.max_y,
+            max_z: bounds.max_z,
+        },
+    );
+
+    sort_writes(&mut writes);
+    Ok(writes)
+}
+
 /// Plans one supported topology piece for the supplied per-chunk clip.
 ///
-/// Room and corridor variants fail explicitly until their exact placement
-/// traces are implemented; callers must not silently omit those components.
+/// Room, corridor, crossing, and stairs block writes have separate planners;
+/// unsupported piece kinds fail explicitly so callers cannot silently omit
+/// those components.
 pub fn plan_mineshaft_piece_writes<F>(
     piece: MineshaftPiece,
     clip: MineshaftBoundingBox,
@@ -122,7 +220,7 @@ where
     }
     let segments = length / 5;
     let last_z = segments * 5 - 1;
-    if corridor_touches_liquid(bounds, clip, &mut block_at)? {
+    if piece_touches_liquid(bounds, clip, &mut block_at)? {
         return Err(MineshaftPieceWriteError::LiquidBoundary);
     }
 
@@ -304,7 +402,7 @@ fn next_int(random: &mut JavaRandom, bound: i32) -> Result<i32, MineshaftPieceWr
     })
 }
 
-fn corridor_touches_liquid<F: FnMut(BlockPos) -> Option<BlockState>>(
+fn piece_touches_liquid<F: FnMut(BlockPos) -> Option<BlockState>>(
     bounds: MineshaftBoundingBox,
     clip: MineshaftBoundingBox,
     block_at: &mut F,
@@ -344,6 +442,36 @@ fn corridor_touches_liquid<F: FnMut(BlockPos) -> Option<BlockState>>(
         }
     }
     Ok(false)
+}
+
+fn valid_bounds(bounds: MineshaftBoundingBox) -> bool {
+    bounds.min_x <= bounds.max_x && bounds.min_y <= bounds.max_y && bounds.min_z <= bounds.max_z
+}
+
+fn clipped_volume(
+    bounds: MineshaftBoundingBox,
+    clip: MineshaftBoundingBox,
+) -> Result<usize, MineshaftPieceWriteError> {
+    let min_x = bounds.min_x.max(clip.min_x);
+    let min_y = bounds.min_y.max(clip.min_y);
+    let min_z = bounds.min_z.max(clip.min_z);
+    let max_x = bounds.max_x.min(clip.max_x);
+    let max_y = bounds.max_y.min(clip.max_y);
+    let max_z = bounds.max_z.min(clip.max_z);
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return Ok(0);
+    }
+
+    let width = usize::try_from(i64::from(max_x) - i64::from(min_x) + 1)
+        .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+    let height = usize::try_from(i64::from(max_y) - i64::from(min_y) + 1)
+        .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+    let depth = usize::try_from(i64::from(max_z) - i64::from(min_z) + 1)
+        .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+    width
+        .checked_mul(height)
+        .and_then(|area| area.checked_mul(depth))
+        .ok_or(MineshaftPieceWriteError::AllocationFailed)
 }
 
 fn read_block<F: FnMut(BlockPos) -> Option<BlockState>>(
@@ -705,15 +833,71 @@ fn push_world_air_box(
     clip: MineshaftBoundingBox,
     area: MineshaftBoundingBox,
 ) {
-    for y in area.min_y..=area.max_y {
-        for x in area.min_x..=area.max_x {
-            for z in area.min_z..=area.max_z {
+    if !valid_bounds(area) {
+        return;
+    }
+    let min_x = area.min_x.max(clip.min_x);
+    let min_y = area.min_y.max(clip.min_y);
+    let min_z = area.min_z.max(clip.min_z);
+    let max_x = area.max_x.min(clip.max_x);
+    let max_y = area.max_y.min(clip.max_y);
+    let max_z = area.max_z.min(clip.max_z);
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return;
+    }
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            for z in min_z..=max_z {
                 push_final_write(
                     writes,
                     clip,
                     BlockPos::new(x, y, z),
                     BlockState::from_raw(0),
                 );
+            }
+        }
+    }
+}
+
+fn push_world_ellipsoid_air(
+    writes: &mut Vec<ChunkBlockWrite>,
+    clip: MineshaftBoundingBox,
+    area: MineshaftBoundingBox,
+) {
+    if !valid_bounds(area) {
+        return;
+    }
+    let size_x = (i64::from(area.max_x) - i64::from(area.min_x) + 1) as f32;
+    let size_y = (i64::from(area.max_y) - i64::from(area.min_y) + 1) as f32;
+    let size_z = (i64::from(area.max_z) - i64::from(area.min_z) + 1) as f32;
+    let center_x = area.min_x as f32 + size_x / 2.0;
+    let center_z = area.min_z as f32 + size_z / 2.0;
+    let min_x = area.min_x.max(clip.min_x);
+    let min_y = area.min_y.max(clip.min_y);
+    let min_z = area.min_z.max(clip.min_z);
+    let max_x = area.max_x.min(clip.max_x);
+    let max_y = area.max_y.min(clip.max_y);
+    let max_z = area.max_z.min(clip.max_z);
+    if min_x > max_x || min_y > max_y || min_z > max_z {
+        return;
+    }
+    for y in min_y..=max_y {
+        let normalized_y = (y as f32 - area.min_y as f32) / size_y;
+        for x in min_x..=max_x {
+            let normalized_x = (x as f32 - center_x) / (size_x * 0.5);
+            for z in min_z..=max_z {
+                let normalized_z = (z as f32 - center_z) / (size_z * 0.5);
+                let distance = normalized_x * normalized_x
+                    + normalized_y * normalized_y
+                    + normalized_z * normalized_z;
+                if distance <= 1.05 {
+                    push_final_write(
+                        writes,
+                        clip,
+                        BlockPos::new(x, y, z),
+                        BlockState::from_raw(0),
+                    );
+                }
             }
         }
     }
