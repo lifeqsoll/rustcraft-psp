@@ -93,10 +93,20 @@ the one spawned chest minecart effect for this fresh three-entry Java map.
 These are detached host/core slices; they are not runtime population.
 
 The multi-start fixture models only the three starts discovered in this
-controlled neighborhood and a fresh Java map. Runtime must still model the
-complete structure-map contents and its iteration behavior as generated
-chunks accumulate or load; map capacity, colliding buckets, and persisted
-structure metadata have not been integrated.
+controlled neighborhood and a fresh Java map. Runtime still does not rebuild
+the complete structure-map contents or insertion history as chunks are
+generated and reloaded. The map-order code below is a detached data-structure
+model, not the runtime's structure map.
+
+A bounded map-order model now covers the observed JDK 8 `HashMap<Long, V>`
+linked-bin behavior. The original `MapGenBase` scan was run over the same
+40×40 destination chunk set in three traversal orders. Each history discovered
+38 starts and grew the default table to 64 buckets; the three final iteration
+orders differed. Rust matches all three insertion/iteration traces, including
+colliding linked bins and resize splits. The model explicitly reports an
+unsupported tree-bin insertion instead of returning a guessed order. It is
+still detached from runtime, and these controlled traversals do not establish
+the actual map history used by streamed or reloaded worlds.
 
 In 1.5.2 the structure call clips to `[chunkX*16+8 .. chunkX*16+23]` and the
 matching Z interval, which can touch four block chunks. The original chunk
@@ -140,13 +150,14 @@ and population-aware streaming remain incomplete.
 ## Next implementation slice
 
 Continue the original 1.5.2 structure lifecycle. Starts are reconstructed by
-deterministic source-chunk scans; placed blocks and `TerrainPopulated` are
-stored in Anvil chunks. The mineshaft source scan, six-vector topology, piece
-write kernels, corridor entity effects, and scoped one-/three-start placement
-traces now have oracle fixtures. Next, reproduce the complete structure-map
-iteration state, then add a population job that waits for the original 2×2
-destination neighborhood and stages the complete chunk population
-transaction. Do not persist `TerrainPopulated=true` until the remaining
-village, stronghold, temple, lake, dungeon, biome-decoration, and snow/ice
-calls run in original order. Add the rare golden-apple loot trace before final
-compatibility gates.
+source-chunk scans; placed blocks and `TerrainPopulated` are stored in Anvil
+chunks. The mineshaft source scan, six-vector topology, piece write kernels,
+corridor entity effects, scoped placement traces, and the linked-bin Java map
+ordering model now have oracle fixtures. Next, reconstruct the actual map
+contents and insertion history used during streamed generation, including
+tree-bin behavior where it occurs. Then add a population job that waits for
+the original 2×2 destination neighborhood and stages the complete chunk
+population transaction. Do not persist `TerrainPopulated=true` until the
+remaining village, stronghold, temple, lake, dungeon, biome-decoration, and
+snow/ice calls run in original order. Add the rare golden-apple loot trace
+before final compatibility gates.

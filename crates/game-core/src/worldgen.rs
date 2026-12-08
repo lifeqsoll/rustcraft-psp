@@ -7,6 +7,7 @@
 
 pub mod carver;
 pub mod dungeon;
+pub mod java_hash_map_order;
 pub mod lake;
 pub mod mineshaft_piece;
 pub mod noise;
