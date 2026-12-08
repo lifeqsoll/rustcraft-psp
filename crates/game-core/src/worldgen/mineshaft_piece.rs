@@ -11,6 +11,7 @@ use crate::blocks::BlockState;
 use crate::chunks::ChunkBlockWrite;
 use crate::java_compat::{JavaRandom, JavaRandomError};
 use crate::world::BlockPos;
+use crate::worldgen::dungeon::{DungeonLootStack, StoredEnchantment, enchanted_book_catalog};
 use crate::worldgen::structure::{MineshaftBoundingBox, MineshaftPiece, MineshaftPieceKind};
 
 /// Failure while preparing a mineshaft piece write batch.
@@ -22,7 +23,6 @@ pub enum MineshaftPieceWriteError {
     MissingBlockData,
     InvalidRandomBound,
     LiquidBoundary,
-    UnsupportedMinecartChest,
     UnsupportedPieceKind(MineshaftPieceKind),
 }
 
@@ -33,6 +33,22 @@ pub enum MineshaftPieceWriteError {
 pub struct MineshaftCorridorWritePlan {
     pub writes: Vec<ChunkBlockWrite>,
     pub cave_spawner: Option<BlockPos>,
+    pub minecart_chests: Vec<MineshaftMinecartChest>,
+    pub cave_spawner_entity: Option<MineshaftSpawnerInitialization>,
+}
+
+/// Loot-bearing chest minecart produced by a corridor placement.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MineshaftMinecartChest {
+    pub position: BlockPos,
+    pub items: Vec<DungeonLootStack>,
+}
+
+/// Tile-entity initialization associated with a corridor's CaveSpider spawner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MineshaftSpawnerInitialization {
+    pub position: BlockPos,
+    pub entity_id: &'static str,
 }
 
 /// Bounds and constructor-selected branches needed to place one corridor.
@@ -170,10 +186,10 @@ where
 ///
 /// `block_at` must return `None` for unavailable world data. `is_opaque` must
 /// match the version's opaque-block table, which controls rail placement.
-/// Java RNG consumption is preserved for the supported block-only paths.
-/// Minecart chest loot generation returns an explicit unsupported error, and
-/// a spider spawner is reported without claiming its CaveSpider tile entity is
-/// initialized.
+/// Chest minecarts, their randomized inventory, and CaveSpider spawner data
+/// are returned as detached effects alongside block writes. Entity effects are
+/// only emitted when their spawn position is inside `clip`, matching the Java
+/// structure-component helper.
 pub fn plan_mineshaft_corridor_piece_writes<F, O>(
     corridor: MineshaftCorridorSpec,
     random: &mut JavaRandom,
@@ -232,6 +248,14 @@ where
     writes
         .try_reserve_exact(reserve)
         .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+    let mut minecart_chests = Vec::new();
+    let entity_reserve = usize::try_from(segments)
+        .ok()
+        .and_then(|value| value.checked_mul(2))
+        .ok_or(MineshaftPieceWriteError::AllocationFailed)?;
+    minecart_chests
+        .try_reserve_exact(entity_reserve)
+        .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
 
     // Clear the corridor volume, then apply the randomized roof and web shell.
     write_local_box(
@@ -263,6 +287,7 @@ where
     }
 
     let mut cave_spawner = None;
+    let mut cave_spawner_entity = None;
     for segment in 0..segments {
         let z = 2 + segment * 5;
         write_local_box(
@@ -330,13 +355,33 @@ where
             }
         }
 
-        // The original creates a loot-bearing chest minecart here. Its loot
-        // table and entity effects are outside this block-only plan.
-        if next_int(random, 100)? == 0 {
-            return Err(MineshaftPieceWriteError::UnsupportedMinecartChest);
-        }
-        if next_int(random, 100)? == 0 {
-            return Err(MineshaftPieceWriteError::UnsupportedMinecartChest);
+        for (x, y, minecart_z) in [(2, 0, z - 1), (0, 0, z + 1)] {
+            if next_int(random, 100)? != 0 {
+                continue;
+            }
+            // The bonus enchanted-book entry and requested item count are
+            // constructed before the Java helper checks its clip and target.
+            let bonus_book = random_mineshaft_enchanted_book(random)?;
+            let item_attempts = 3 + next_int(random, 4)? as u8;
+            let position = local_to_world(bounds, direction, x, y, minecart_z);
+            if !contains(clip, position)
+                || read_staged_state(&writes, clip, position, &mut block_at)?
+                    .legacy_id()
+                    .raw()
+                    != 0
+            {
+                continue;
+            }
+
+            let rail_metadata = minecart_rail_metadata(direction, random.next_boolean());
+            push_final_write(
+                &mut writes,
+                clip,
+                position,
+                BlockState::from_raw(66 | (u16::from(rail_metadata) << 12)),
+            );
+            let items = generate_mineshaft_minecart_loot(random, item_attempts, bonus_book)?;
+            minecart_chests.push(MineshaftMinecartChest { position, items });
         }
 
         if has_spiders && cave_spawner.is_none() {
@@ -344,6 +389,10 @@ where
             let position = local_to_world(bounds, direction, 1, 0, spawner_z);
             if contains(clip, position) {
                 cave_spawner = Some(position);
+                cave_spawner_entity = Some(MineshaftSpawnerInitialization {
+                    position,
+                    entity_id: "CaveSpider",
+                });
                 push_final_write(&mut writes, clip, position, BlockState::from_raw(52));
             }
         }
@@ -393,7 +442,230 @@ where
     Ok(MineshaftCorridorWritePlan {
         writes,
         cave_spawner,
+        minecart_chests,
+        cave_spawner_entity,
     })
+}
+
+#[derive(Clone, Copy)]
+struct MineshaftLootEntry {
+    weight: i32,
+    item_id: u16,
+    min_count: u8,
+    max_count: u8,
+    damage: u8,
+}
+
+const MINESHAFT_LOOT_ENTRIES: [MineshaftLootEntry; 11] = [
+    MineshaftLootEntry {
+        weight: 10,
+        item_id: 265,
+        min_count: 1,
+        max_count: 5,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 5,
+        item_id: 266,
+        min_count: 1,
+        max_count: 3,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 5,
+        item_id: 331,
+        min_count: 4,
+        max_count: 9,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 5,
+        item_id: 351,
+        min_count: 4,
+        max_count: 9,
+        damage: 4,
+    },
+    MineshaftLootEntry {
+        weight: 3,
+        item_id: 264,
+        min_count: 1,
+        max_count: 2,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 10,
+        item_id: 263,
+        min_count: 3,
+        max_count: 8,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 15,
+        item_id: 297,
+        min_count: 1,
+        max_count: 3,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 1,
+        item_id: 257,
+        min_count: 1,
+        max_count: 1,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 1,
+        item_id: 66,
+        min_count: 4,
+        max_count: 8,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 10,
+        item_id: 362,
+        min_count: 2,
+        max_count: 4,
+        damage: 0,
+    },
+    MineshaftLootEntry {
+        weight: 10,
+        item_id: 361,
+        min_count: 2,
+        max_count: 4,
+        damage: 0,
+    },
+];
+const MINESHAFT_BOOK_WEIGHT: i32 = 1;
+const MINESHAFT_CHEST_SLOT_COUNT: i32 = 27;
+const ENCHANTED_BOOK_ITEM_ID: u16 = 403;
+
+fn random_mineshaft_enchanted_book(
+    random: &mut JavaRandom,
+) -> Result<DungeonLootStack, MineshaftPieceWriteError> {
+    let catalog = enchanted_book_catalog();
+    let (enchantment_id, min_level, max_level) =
+        catalog[next_int(random, catalog.len() as i32)? as usize];
+    let level = if min_level >= max_level {
+        min_level
+    } else {
+        min_level + next_int(random, i32::from(max_level - min_level) + 1)? as u8
+    };
+    let mut stored_enchantments = Vec::new();
+    stored_enchantments
+        .try_reserve_exact(1)
+        .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+    stored_enchantments.push(StoredEnchantment {
+        id: enchantment_id,
+        level,
+    });
+    Ok(DungeonLootStack {
+        slot: 0,
+        item_id: ENCHANTED_BOOK_ITEM_ID,
+        count: 1,
+        damage: 0,
+        stored_enchantments,
+    })
+}
+
+fn generate_mineshaft_minecart_loot(
+    random: &mut JavaRandom,
+    item_attempts: u8,
+    bonus_book: DungeonLootStack,
+) -> Result<Vec<DungeonLootStack>, MineshaftPieceWriteError> {
+    let total_weight = MINESHAFT_LOOT_ENTRIES
+        .iter()
+        .map(|entry| entry.weight)
+        .sum::<i32>()
+        + MINESHAFT_BOOK_WEIGHT;
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(usize::from(item_attempts))
+        .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+
+    for _ in 0..item_attempts {
+        let mut selection = next_int(random, total_weight)?;
+        let entry = MINESHAFT_LOOT_ENTRIES.iter().find(|entry| {
+            if selection < entry.weight {
+                true
+            } else {
+                selection -= entry.weight;
+                false
+            }
+        });
+        let (item_id, count, damage, stored_enchantments) = if let Some(entry) = entry {
+            let count = entry.min_count
+                + next_int(random, i32::from(entry.max_count - entry.min_count) + 1)? as u8;
+            (entry.item_id, count, entry.damage, Vec::new())
+        } else {
+            // WeightedRandomChestContent always rolls the stack count, even
+            // for the enchanted book's fixed 1..=1 count. Java nextInt(1)
+            // still advances the shared RNG state.
+            let _ = next_int(random, 1)?;
+            let count = bonus_book.count;
+            (
+                bonus_book.item_id,
+                count,
+                bonus_book.damage,
+                bonus_book.stored_enchantments.clone(),
+            )
+        };
+        let max_stack = if matches!(item_id, 257 | ENCHANTED_BOOK_ITEM_ID) {
+            1
+        } else {
+            64
+        };
+        if count <= max_stack {
+            let slot = next_int(random, MINESHAFT_CHEST_SLOT_COUNT)? as u8;
+            set_mineshaft_loot_slot(
+                &mut items,
+                DungeonLootStack {
+                    slot,
+                    item_id,
+                    count,
+                    damage,
+                    stored_enchantments,
+                },
+            );
+        } else {
+            for _ in 0..count {
+                let slot = next_int(random, MINESHAFT_CHEST_SLOT_COUNT)? as u8;
+                set_mineshaft_loot_slot(
+                    &mut items,
+                    DungeonLootStack {
+                        slot,
+                        item_id,
+                        count: 1,
+                        damage,
+                        stored_enchantments: stored_enchantments.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    items.sort_by_key(|item| item.slot);
+    Ok(items)
+}
+
+fn set_mineshaft_loot_slot(items: &mut Vec<DungeonLootStack>, stack: DungeonLootStack) {
+    if let Some(existing) = items.iter_mut().find(|item| item.slot == stack.slot) {
+        *existing = stack;
+    } else {
+        items.push(stack);
+    }
+}
+
+const fn minecart_rail_metadata(direction: i32, random_bit: bool) -> u8 {
+    match direction {
+        1 | 3 => {
+            if random_bit {
+                0
+            } else {
+                1
+            }
+        }
+        _ => random_bit as u8,
+    }
 }
 
 fn next_int(random: &mut JavaRandom, bound: i32) -> Result<i32, MineshaftPieceWriteError> {

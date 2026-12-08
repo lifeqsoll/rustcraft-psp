@@ -52,9 +52,13 @@ corridors, and rooms. The room fixture matches three controlled traces with
 1,843 final block writes and 11 entrance bounds. Room host tests also cover
 chunk clipping, liquid-shell rejection, missing world data, and invalid bounds.
 Corridor traces cover four directions, rail/web branches, torches, and the
-CaveSpider spawner block, but not its tile entity or mob. Corridor chest-
-minecart loot/entity effects remain unsupported. These planners are not called
-by generated-world population.
+CaveSpider spawner block. A separate 14-case entity fixture now matches chest-
+minecart positions, sparse inventories, item stacks, enchanted-book data,
+spawner position/entity ID, final block writes, and final RNG. Two cases sample
+the enchanted-book loot entry, covering variable and fixed enchantment levels.
+The outputs remain detached: runtime spawning,
+complete spawner simulation/persistence, and population integration are not
+implemented.
 
 The topology fixture has been expanded from two complete start graphs to five
 complete Java vectors (608 pieces), using the preserved r10 oracle output.
@@ -90,7 +94,8 @@ and population-aware streaming remain incomplete.
   `mc152-mineshaft-candidates-v1.tsv`,
   `mc152-mineshaft-source-windows-v1.tsv`,
   `mc152-mineshaft-rooms-v1.tsv`, `mc152-mineshaft-corridors-v1.tsv`,
-  `mc152-mineshaft-stairs-v1.tsv`, and `mc152-mineshaft-crossings-v1.tsv`.
+  `mc152-mineshaft-stairs-v1.tsv`, `mc152-mineshaft-crossings-v1.tsv`, and
+  `mc152-mineshaft-corridor-entities-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
   release, plus strict Clippy and formatting checks.
 - The last EBOOT and PPSSPP results describe base terrain only; see the current
@@ -103,9 +108,12 @@ Continue the original 1.5.2 structure lifecycle. The structure-start NBT
 investigation and shared mineshaft source-window discovery are complete:
 starts are recomputed, while placed blocks and `TerrainPopulated` are stored in
 Anvil chunks. Keep piece planners detached until the remaining topology
-vectors and corridor entity effects are represented and the four structure
-calls preserve their shared population RNG order. Then integrate bounded
-cross-chunk writes and source-chunk ordering without publishing partial
-results. Keep lakes and eight dungeon attempts detached until the structure
-schedule and village lake rule are exact. Add an original-server trace for the
-rare golden-apple dungeon loot branch before final compatibility gates.
+vector is resolved and the four structure calls preserve their shared
+population RNG order. The corridor entity-effect slice is covered by its
+13-case fixture; next capture a direct per-piece random/candidate trace for the
+piece-58 divergence without repeating the already timeboxed collision and
+general control-flow checks. Then integrate bounded cross-chunk writes and
+source-chunk ordering without publishing partial results. Keep lakes and eight
+dungeon attempts detached until the structure schedule and village lake rule
+are exact. Add an original-server trace for the rare golden-apple dungeon loot
+branch before final compatibility gates.
