@@ -152,6 +152,19 @@ pub enum BlockQuery {
     StorageError,
 }
 
+/// One world-space block update used by a population feature transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChunkBlockWrite {
+    pub position: BlockPos,
+    pub state: BlockState,
+}
+
+impl ChunkBlockWrite {
+    pub const fn new(position: BlockPos, state: BlockState) -> Self {
+        Self { position, state }
+    }
+}
+
 /// Resident section representation selected by the measured payload size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SectionStorageKind {
@@ -245,6 +258,7 @@ pub enum ChunkError {
     ChunkCoordinateOutOfRange,
     ChunkNotResident,
     DuplicateChunkPosition,
+    DuplicateBlockWrite,
     SectionCapacityFull,
     SectionBudgetExceeded,
     LightSectionCapacityFull,
@@ -526,6 +540,347 @@ impl ChunkStore {
     /// Sets one resident block. A successful change marks its chunk dirty.
     pub fn set_block(&mut self, position: BlockPos, state: BlockState) -> Result<(), ChunkError> {
         self.write_block(position, state, None)
+    }
+
+    /// Atomically applies a batch of world block changes across resident chunks.
+    ///
+    /// Every destination, revision, section-pool budget, and required allocation
+    /// is validated before the first live block is changed. Duplicate positions
+    /// are rejected. A successful batch increments each changed chunk revision
+    /// once and updates mesh/light invalidation for all changed positions.
+    /// Missing chunks are errors, never implicit air.
+    pub fn set_blocks_atomic(&mut self, writes: &[ChunkBlockWrite]) -> Result<usize, ChunkError> {
+        if writes.is_empty() {
+            return Ok(0);
+        }
+
+        let mut resolved = Vec::new();
+        resolved
+            .try_reserve_exact(writes.len())
+            .map_err(|_| ChunkError::AllocationFailed)?;
+        for write in writes {
+            if !(0..CHUNK_HEIGHT).contains(&write.position.y) {
+                return Err(ChunkError::BlockOutOfBounds);
+            }
+            let chunk_position = write.position.chunk();
+            let chunk_index = self
+                .find_chunk_slot(chunk_position)
+                .ok_or(ChunkError::ChunkNotResident)?;
+            let chunk = self.chunks[chunk_index]
+                .chunk
+                .as_ref()
+                .expect("resident chunk lookup returned an empty slot");
+            if matches!(
+                chunk.lifecycle,
+                ChunkLifecycle::Loading | ChunkLifecycle::EvictPending | ChunkLifecycle::Saving
+            ) {
+                return Err(ChunkError::InvalidTransition);
+            }
+            let local = write.position.local();
+            resolved.push(ResolvedBlockWrite {
+                chunk_index,
+                section_index: (write.position.y / CHUNK_WIDTH) as usize,
+                block_index: local.section_index(),
+                position: write.position,
+                state: write.state,
+            });
+        }
+        resolved.sort_unstable_by_key(|write| {
+            (write.chunk_index, write.section_index, write.block_index)
+        });
+        if resolved.windows(2).any(|pair| {
+            (
+                pair[0].chunk_index,
+                pair[0].section_index,
+                pair[0].block_index,
+            ) == (
+                pair[1].chunk_index,
+                pair[1].section_index,
+                pair[1].block_index,
+            )
+        }) {
+            return Err(ChunkError::DuplicateBlockWrite);
+        }
+
+        let mut changed = Vec::new();
+        changed
+            .try_reserve_exact(resolved.len())
+            .map_err(|_| ChunkError::AllocationFailed)?;
+        for write in resolved {
+            let chunk = self.chunks[write.chunk_index]
+                .chunk
+                .as_ref()
+                .expect("preflighted chunk remains resident");
+            let previous = match chunk.sections[write.section_index] {
+                Some(section) => self.sections.block(section, write.block_index)?,
+                None => AIR,
+            };
+            if previous != write.state {
+                changed.push(write);
+            }
+        }
+        if changed.is_empty() {
+            return Ok(0);
+        }
+
+        let mut chunk_plans = Vec::new();
+        chunk_plans
+            .try_reserve_exact(changed.len())
+            .map_err(|_| ChunkError::AllocationFailed)?;
+        let mut start = 0;
+        while start < changed.len() {
+            let chunk_index = changed[start].chunk_index;
+            let mut end = start + 1;
+            while end < changed.len() && changed[end].chunk_index == chunk_index {
+                end += 1;
+            }
+            let chunk = self.chunks[chunk_index]
+                .chunk
+                .as_ref()
+                .expect("preflighted chunk remains resident");
+            chunk
+                .revision
+                .checked_add(1)
+                .ok_or(ChunkError::RevisionExhausted)?;
+            let mut affected_sections = 0_u16;
+            let mut boundary_masks = [0_u16; 8];
+            for write in &changed[start..end] {
+                let section_mask =
+                    mesh_section_edit_mask(write.section_index, write.position.local().y());
+                affected_sections |= section_mask;
+                let boundaries = mesh_boundary_edit_flags(write.position.local());
+                for affected_y in 0..SECTIONS_PER_CHUNK {
+                    if section_mask & (1 << affected_y) == 0 {
+                        continue;
+                    }
+                    for (zone, affected) in boundaries.iter().copied().enumerate() {
+                        if affected {
+                            boundary_masks[zone] |= 1 << affected_y;
+                        }
+                    }
+                }
+            }
+            for affected_y in 0..SECTIONS_PER_CHUNK {
+                if affected_sections & (1 << affected_y) != 0
+                    && chunk.section_revisions[affected_y] == u64::MAX
+                {
+                    return Err(ChunkError::RevisionExhausted);
+                }
+                for (zone, mask) in boundary_masks.iter().copied().enumerate() {
+                    if mask & (1 << affected_y) != 0
+                        && chunk.mesh_boundary_revisions[zone][affected_y] == u64::MAX
+                    {
+                        return Err(ChunkError::RevisionExhausted);
+                    }
+                }
+            }
+            chunk_plans.push(PreparedBlockChunk {
+                chunk_index,
+                affected_sections,
+                boundary_masks,
+            });
+            start = end;
+        }
+
+        let mut section_plans = Vec::new();
+        section_plans
+            .try_reserve_exact(changed.len())
+            .map_err(|_| ChunkError::AllocationFailed)?;
+        let mut start = 0;
+        while start < changed.len() {
+            let chunk_index = changed[start].chunk_index;
+            let section_index = changed[start].section_index;
+            let mut end = start + 1;
+            while end < changed.len()
+                && changed[end].chunk_index == chunk_index
+                && changed[end].section_index == section_index
+            {
+                end += 1;
+            }
+
+            let chunk = self.chunks[chunk_index]
+                .chunk
+                .as_ref()
+                .expect("preflighted chunk remains resident");
+            let previous = chunk.sections[section_index];
+            let previous_section = previous
+                .map(|handle| self.sections.section(handle))
+                .transpose()?;
+            let mut non_air_count = previous_section.map_or(0, |section| section.non_air_count);
+            for write in &changed[start..end] {
+                let prior = match previous {
+                    Some(handle) => self.sections.block(handle, write.block_index)?,
+                    None => AIR,
+                };
+                if prior == AIR && write.state != AIR {
+                    non_air_count += 1;
+                } else if prior != AIR && write.state == AIR {
+                    non_air_count -= 1;
+                }
+            }
+            let remove_previous = previous.is_some() && non_air_count == 0;
+            let needs_replacement =
+                !remove_previous && !previous_section.is_some_and(Section::is_dense);
+            let old_bytes = previous
+                .map(|handle| self.sections.section(handle).map(Section::storage_bytes))
+                .transpose()?
+                .unwrap_or(0);
+            let new_bytes = if needs_replacement {
+                SECTION_DENSE_BYTES
+            } else {
+                0
+            };
+            if remove_previous {
+                self.sections
+                    .can_free(previous.expect("remove requires existing section"))?;
+            }
+            section_plans.push(PreparedBlockSection {
+                chunk_index,
+                section_index,
+                write_start: start,
+                write_end: end,
+                previous,
+                replacement: None,
+                needs_replacement,
+                remove_previous,
+                old_bytes,
+                new_bytes,
+            });
+            start = end;
+        }
+
+        let mut final_used_bytes = self.sections.used_bytes;
+        let mut sections_to_free = 0_usize;
+        let mut sections_to_allocate = 0_usize;
+        for plan in &section_plans {
+            if plan.remove_previous {
+                final_used_bytes = final_used_bytes
+                    .checked_sub(plan.old_bytes)
+                    .ok_or(ChunkError::SectionBudgetExceeded)?;
+                sections_to_free += 1;
+            } else if plan.needs_replacement {
+                if plan.previous.is_some() {
+                    final_used_bytes = final_used_bytes
+                        .checked_sub(plan.old_bytes)
+                        .and_then(|bytes| bytes.checked_add(plan.new_bytes))
+                        .ok_or(ChunkError::SectionBudgetExceeded)?;
+                } else {
+                    final_used_bytes = final_used_bytes
+                        .checked_add(plan.new_bytes)
+                        .ok_or(ChunkError::SectionBudgetExceeded)?;
+                    sections_to_allocate += 1;
+                }
+            }
+        }
+        if final_used_bytes > self.sections.max_bytes {
+            return Err(ChunkError::SectionBudgetExceeded);
+        }
+        let free_slots = self
+            .sections
+            .slots
+            .iter()
+            .filter(|slot| slot.section.is_none())
+            .count();
+        if free_slots.saturating_add(sections_to_free) < sections_to_allocate {
+            return Err(ChunkError::SectionCapacityFull);
+        }
+
+        // Build replacement payloads only after persistent section budgets
+        // have passed, so a rejected batch does not create a large scratch peak.
+        for plan in section_plans
+            .iter_mut()
+            .filter(|plan| plan.needs_replacement)
+        {
+            let mut section = Section::new_dense()?;
+            if let Some(handle) = plan.previous {
+                for block_index in 0..SECTION_BLOCK_COUNT {
+                    let state = self.sections.block(handle, block_index)?;
+                    if state != AIR {
+                        section.set_dense(block_index, state);
+                    }
+                }
+            }
+            for write in &changed[plan.write_start..plan.write_end] {
+                section.set_dense(write.block_index, write.state);
+            }
+            plan.replacement = Some(section);
+        }
+
+        // All fallible checks and allocations are complete; commit the prepared
+        // section replacements before mutating existing dense sections.
+        for plan in section_plans.iter().filter(|plan| plan.remove_previous) {
+            let handle = plan.previous.expect("remove plan has an existing section");
+            self.sections
+                .free(handle)
+                .expect("section freeing was prevalidated");
+            self.chunks[plan.chunk_index]
+                .chunk
+                .as_mut()
+                .expect("preflighted chunk remains resident")
+                .sections[plan.section_index] = None;
+        }
+        for plan in section_plans
+            .iter_mut()
+            .filter(|plan| plan.previous.is_some() && plan.replacement.is_some())
+        {
+            let handle = plan.previous.expect("replacement has an existing section");
+            *self
+                .sections
+                .section_mut(handle)
+                .expect("section handle was prevalidated") =
+                plan.replacement.take().expect("replacement was prepared");
+            self.sections.used_bytes = self.sections.used_bytes - plan.old_bytes + plan.new_bytes;
+        }
+        for plan in section_plans
+            .iter_mut()
+            .filter(|plan| plan.previous.is_none() && plan.replacement.is_some())
+        {
+            let handle = self
+                .sections
+                .allocate(plan.replacement.take().expect("new section was prepared"))
+                .expect("section capacity and memory were prevalidated");
+            self.chunks[plan.chunk_index]
+                .chunk
+                .as_mut()
+                .expect("preflighted chunk remains resident")
+                .sections[plan.section_index] = Some(handle);
+        }
+        for plan in section_plans.iter().filter(|plan| {
+            !plan.remove_previous && plan.replacement.is_none() && plan.previous.is_some()
+        }) {
+            let handle = plan.previous.expect("dense section has a handle");
+            for write in &changed[plan.write_start..plan.write_end] {
+                self.sections
+                    .set_block(handle, write.block_index, write.state)
+                    .expect("dense section write was prevalidated");
+            }
+        }
+        for plan in &chunk_plans {
+            let chunk = self.chunks[plan.chunk_index]
+                .chunk
+                .as_mut()
+                .expect("preflighted chunk remains resident");
+            chunk.dirty = true;
+            chunk.revision += 1;
+            for affected_y in 0..SECTIONS_PER_CHUNK {
+                if plan.affected_sections & (1 << affected_y) != 0 {
+                    chunk.section_revisions[affected_y] += 1;
+                }
+                for (zone, mask) in plan.boundary_masks.iter().copied().enumerate() {
+                    if mask & (1 << affected_y) != 0 {
+                        chunk.mesh_boundary_revisions[zone][affected_y] += 1;
+                    }
+                }
+            }
+        }
+        for write in &changed {
+            self.mark_light_dirty_around(
+                write.position.chunk(),
+                write.section_index,
+                write.position.local(),
+            );
+        }
+        Ok(changed.len())
     }
 
     /// Begins a synchronous disk load for a requested or failed chunk.
@@ -2234,6 +2589,33 @@ struct PreparedLightUpdate {
     section_index: usize,
     previous: Option<LightSectionHandle>,
     replacement: Option<LightSection>,
+    old_bytes: usize,
+    new_bytes: usize,
+}
+
+struct ResolvedBlockWrite {
+    chunk_index: usize,
+    section_index: usize,
+    block_index: usize,
+    position: BlockPos,
+    state: BlockState,
+}
+
+struct PreparedBlockChunk {
+    chunk_index: usize,
+    affected_sections: u16,
+    boundary_masks: [u16; 8],
+}
+
+struct PreparedBlockSection {
+    chunk_index: usize,
+    section_index: usize,
+    write_start: usize,
+    write_end: usize,
+    previous: Option<SectionHandle>,
+    replacement: Option<Section>,
+    needs_replacement: bool,
+    remove_previous: bool,
     old_bytes: usize,
     new_bytes: usize,
 }
