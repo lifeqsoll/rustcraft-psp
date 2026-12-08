@@ -8,6 +8,7 @@
 pub mod carver;
 pub mod dungeon;
 pub mod lake;
+pub mod mineshaft_piece;
 pub mod noise;
 pub mod ore;
 pub mod population;
