@@ -56,6 +56,12 @@ CaveSpider spawner block, but not its tile entity or mob. Corridor chest-
 minecart loot/entity effects remain unsupported. These planners are not called
 by generated-world population.
 
+The topology fixture has been expanded from two complete start graphs to five
+complete Java vectors (608 pieces), using the preserved r10 oracle output.
+Three vectors that were previously unchecked now match Rust in piece order,
+bounds, and final RNG. The seed `-6119369301973742361` still diverges at piece
+58, and one final source vector remains unverified; topology remains incomplete.
+
 The original 1.5.2 Anvil writer saves generated structure pieces as ordinary
 section blocks and stores the `TerrainPopulated` flag; it does not write a
 separate structure-start NBT record. The start map is rebuilt from deterministic
