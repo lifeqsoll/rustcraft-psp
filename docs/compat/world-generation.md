@@ -60,11 +60,13 @@ The outputs remain detached: runtime spawning,
 complete spawner simulation/persistence, and population integration are not
 implemented.
 
-The topology fixture has been expanded from two complete start graphs to five
-complete Java vectors (608 pieces), using the preserved r10 oracle output.
-Three vectors that were previously unchecked now match Rust in piece order,
-bounds, and final RNG. The seed `-6119369301973742361` still diverges at piece
-58, and one final source vector remains unverified; topology remains incomplete.
+The topology fixture now covers all six preserved Java start vectors (718
+pieces). The final divergence was traced to the source-distance guard: Java
+passes the original room through every descendant expansion and measures the
+80-block limit from that room, while Rust had measured it from the currently
+expanding piece. Using the start room as the fixed anchor makes all six graphs
+match in piece order, metadata, bounds, and final RNG. This is scoped oracle
+coverage only; topology is still detached from runtime population.
 
 The original 1.5.2 Anvil writer saves generated structure pieces as ordinary
 section blocks and stores the `TerrainPopulated` flag; it does not write a
@@ -96,6 +98,8 @@ and population-aware streaming remain incomplete.
   `mc152-mineshaft-rooms-v1.tsv`, `mc152-mineshaft-corridors-v1.tsv`,
   `mc152-mineshaft-stairs-v1.tsv`, `mc152-mineshaft-crossings-v1.tsv`, and
   `mc152-mineshaft-corridor-entities-v1.tsv`.
+- The six complete mineshaft start traces are in
+  `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
   release, plus strict Clippy and formatting checks.
 - The last EBOOT and PPSSPP results describe base terrain only; see the current
@@ -104,16 +108,13 @@ and population-aware streaming remain incomplete.
 
 ## Next implementation slice
 
-Continue the original 1.5.2 structure lifecycle. The structure-start NBT
-investigation and shared mineshaft source-window discovery are complete:
-starts are recomputed, while placed blocks and `TerrainPopulated` are stored in
-Anvil chunks. Keep piece planners detached until the remaining topology
-vector is resolved and the four structure calls preserve their shared
-population RNG order. The corridor entity-effect slice is covered by its
-13-case fixture; next capture a direct per-piece random/candidate trace for the
-piece-58 divergence without repeating the already timeboxed collision and
-general control-flow checks. Then integrate bounded cross-chunk writes and
-source-chunk ordering without publishing partial results. Keep lakes and eight
-dungeon attempts detached until the structure schedule and village lake rule
-are exact. Add an original-server trace for the rare golden-apple dungeon loot
-branch before final compatibility gates.
+Continue the original 1.5.2 structure lifecycle. Starts are reconstructed by
+deterministic source-chunk scans; placed blocks and `TerrainPopulated` are
+stored in Anvil chunks. The mineshaft source scan, six-vector topology, piece
+write kernels, and corridor entity effects now have scoped oracle fixtures.
+Next, capture and implement the mineshaft structure-population call against the
+shared Java population RNG, then connect bounded piece writes through atomic
+chunk batches. Keep the full population stage incomplete until village,
+stronghold, temple, lakes, eight dungeon attempts, biome decoration, and
+snow/ice run in the original order. Add the rare golden-apple loot trace before
+the final compatibility gates.

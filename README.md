@@ -62,8 +62,8 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 | Runtime chunk streaming | Partial |
 | Biome generation | Reference-tested |
 | Terrain density generation | Partial |
-| Mineshaft start topology | Partial, detached; five complete source vectors match; one diverges at piece 58 |
-| Mineshaft placement | Stair/crossing traces pass; corridor writes match 12 controlled Java traces and room writes match 3; chest-minecart loot and CaveSpider tile entities remain incomplete; all placement is detached |
+| Mineshaft start topology | Six preserved Java source vectors / 718 pieces match; detached from runtime |
+| Mineshaft placement | Detached stair, crossing, corridor, room, and corridor entity-effect traces match their scoped Java fixtures; runtime placement and persistence remain incomplete |
 | Cross-chunk world block batches | Host-verified atomic storage primitive; not connected to population |
 | Player movement and camera | Partial |
 | Seeded Creative world selector | Partial playable slice |
@@ -90,8 +90,8 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 - NBT serialization and compression.
 - Seed-based biome generation.
 - Terrain density calculations.
-- Experimental mineshaft piece topology; five complete start vectors match Java, one remains unverified, and placement is not connected to generated worlds.
-- Oracle-matched mineshaft stair/crossing, corridor and room block writes plus corridor constructor flags; corridor entity effects remain incomplete.
+- Experimental mineshaft piece topology matching six complete Java start vectors (718 pieces); placement is not connected to generated worlds.
+- Oracle-matched mineshaft stair/crossing, corridor, and room writes, corridor flags, and 14 corridor entity-effect traces; runtime placement and entity persistence remain incomplete.
 - Atomic block-write batches across resident chunks, prepared for future population integration.
 - HeightMap and lighting primitives.
 

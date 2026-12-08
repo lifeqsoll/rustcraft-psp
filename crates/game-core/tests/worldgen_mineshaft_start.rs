@@ -174,6 +174,6 @@ fn mineshaft_start_graph_matches_original_152_server_vectors() {
         expected_bounds,
         &expected_pieces,
     );
-    assert_eq!(actual_starts, 5);
-    assert_eq!(expected_piece_rows, 608);
+    assert_eq!(actual_starts, 6);
+    assert_eq!(expected_piece_rows, 718);
 }

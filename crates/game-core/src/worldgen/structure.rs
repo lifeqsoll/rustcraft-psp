@@ -187,21 +187,24 @@ fn spawn_mineshaft_piece(
     random: &mut JavaRandom,
     spawn: MineshaftSpawnPoint,
 ) {
-    spawn_mineshaft_piece_at_depth(parent, pieces, random, spawn, parent.depth);
+    spawn_mineshaft_piece_at_depth(pieces, random, spawn, parent.depth);
 }
 
 fn spawn_mineshaft_piece_at_depth(
-    parent: MineshaftPiece,
     pieces: &mut Vec<MineshaftPiece>,
     random: &mut JavaRandom,
     spawn: MineshaftSpawnPoint,
     java_depth_argument: i32,
 ) {
     let MineshaftSpawnPoint { x, y, z, direction } = spawn;
-    // MapGenMineshaft.a(parent, list, random, x, y, z, direction, depth).
+    // The Java expansion callback keeps passing the original room as the
+    // `parent` argument to every descendant. MapGenStructure's 80-block
+    // source bound is therefore measured from the start room, not from the
+    // piece currently expanding.
+    let start_bounds = pieces[0].bounds;
     if java_depth_argument > 8
-        || x.wrapping_sub(parent.bounds.min_x).wrapping_abs() > 80
-        || z.wrapping_sub(parent.bounds.min_z).wrapping_abs() > 80
+        || x.wrapping_sub(start_bounds.min_x).wrapping_abs() > 80
+        || z.wrapping_sub(start_bounds.min_z).wrapping_abs() > 80
     {
         return;
     }
@@ -572,14 +575,12 @@ fn expand_corridor(
         while z.wrapping_add(3) <= bounds.max_z {
             match next_int(random, 5) {
                 0 => spawn_mineshaft_piece_at_depth(
-                    parent,
                     pieces,
                     random,
                     MineshaftSpawnPoint::new(bounds.min_x.wrapping_sub(1), bounds.min_y, z, 1),
                     parent.depth.wrapping_add(1),
                 ),
                 1 => spawn_mineshaft_piece_at_depth(
-                    parent,
                     pieces,
                     random,
                     MineshaftSpawnPoint::new(bounds.max_x.wrapping_add(1), bounds.min_y, z, 3),
@@ -595,14 +596,12 @@ fn expand_corridor(
             let side_roll = next_int(random, 5);
             match side_roll {
                 0 => spawn_mineshaft_piece_at_depth(
-                    parent,
                     pieces,
                     random,
                     MineshaftSpawnPoint::new(x, bounds.min_y, bounds.min_z.wrapping_sub(1), 2),
                     parent.depth.wrapping_add(1),
                 ),
                 1 => spawn_mineshaft_piece_at_depth(
-                    parent,
                     pieces,
                     random,
                     MineshaftSpawnPoint::new(x, bounds.min_y, bounds.max_z.wrapping_add(1), 0),
