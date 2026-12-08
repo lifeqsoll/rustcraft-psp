@@ -47,7 +47,7 @@ impl MineshaftBoundingBox {
         self.max_z.wrapping_sub(self.min_z).wrapping_add(1)
     }
 
-    fn intersects(self, other: Self) -> bool {
+    pub const fn intersects(self, other: Self) -> bool {
         self.min_x <= other.max_x
             && self.max_x >= other.min_x
             && self.min_y <= other.max_y
@@ -102,6 +102,8 @@ impl MineshaftPiece {
 pub struct MineshaftStartTopology {
     pub pieces: Vec<MineshaftPiece>,
     pub bounds: MineshaftBoundingBox,
+    /// Entrance bounds recorded by the original root room as child pieces are accepted.
+    pub room_openings: Vec<MineshaftBoundingBox>,
 }
 
 impl MineshaftStartTopology {
@@ -127,7 +129,8 @@ impl MineshaftStartTopology {
         };
         let mut pieces = Vec::new();
         pieces.push(root);
-        expand_mineshaft_piece(0, &mut pieces, random);
+        let mut room_openings = Vec::new();
+        expand_mineshaft_piece(0, &mut pieces, random, Some(&mut room_openings));
 
         let mut bounds = pieces[0].bounds;
         for piece in pieces.iter().skip(1) {
@@ -147,7 +150,11 @@ impl MineshaftStartTopology {
             piece.bounds.move_y(y_offset);
         }
 
-        Self { pieces, bounds }
+        Self {
+            pieces,
+            bounds,
+            room_openings,
+        }
     }
 }
 
@@ -157,10 +164,20 @@ fn next_int(random: &mut JavaRandom, bound: i32) -> i32 {
         .expect("vanilla mineshaft random bounds are positive")
 }
 
-fn expand_mineshaft_piece(index: usize, pieces: &mut Vec<MineshaftPiece>, random: &mut JavaRandom) {
+fn expand_mineshaft_piece(
+    index: usize,
+    pieces: &mut Vec<MineshaftPiece>,
+    random: &mut JavaRandom,
+    room_openings: Option<&mut Vec<MineshaftBoundingBox>>,
+) {
     let piece = pieces[index];
     match piece.kind {
-        MineshaftPieceKind::Room => expand_room(piece, pieces, random),
+        MineshaftPieceKind::Room => expand_room(
+            piece,
+            pieces,
+            random,
+            room_openings.expect("only the root room records room openings"),
+        ),
         MineshaftPieceKind::Corridor => expand_corridor(piece, pieces, random),
         MineshaftPieceKind::Crossing => expand_crossing(piece, pieces, random),
         MineshaftPieceKind::Stairs => expand_stairs(piece, pieces, random),
@@ -186,8 +203,8 @@ fn spawn_mineshaft_piece(
     pieces: &mut Vec<MineshaftPiece>,
     random: &mut JavaRandom,
     spawn: MineshaftSpawnPoint,
-) {
-    spawn_mineshaft_piece_at_depth(pieces, random, spawn, parent.depth);
+) -> Option<MineshaftBoundingBox> {
+    spawn_mineshaft_piece_at_depth(pieces, random, spawn, parent.depth)
 }
 
 fn spawn_mineshaft_piece_at_depth(
@@ -195,7 +212,7 @@ fn spawn_mineshaft_piece_at_depth(
     random: &mut JavaRandom,
     spawn: MineshaftSpawnPoint,
     java_depth_argument: i32,
-) {
+) -> Option<MineshaftBoundingBox> {
     let MineshaftSpawnPoint { x, y, z, direction } = spawn;
     // The Java expansion callback keeps passing the original room as the
     // `parent` argument to every descendant. MapGenStructure's 80-block
@@ -206,7 +223,7 @@ fn spawn_mineshaft_piece_at_depth(
         || x.wrapping_sub(start_bounds.min_x).wrapping_abs() > 80
         || z.wrapping_sub(start_bounds.min_z).wrapping_abs() > 80
     {
-        return;
+        return None;
     }
 
     let kind_roll = next_int(random, 100);
@@ -220,9 +237,7 @@ fn spawn_mineshaft_piece_at_depth(
         corridor_bounds(pieces, random, x, y, z, direction)
             .map(|bounds| (MineshaftPieceKind::Corridor, bounds))
     };
-    let Some((kind, bounds)) = bounds else {
-        return;
-    };
+    let (kind, bounds) = bounds?;
 
     let (has_rails, has_spiders) = if kind == MineshaftPieceKind::Corridor {
         // The original corridor constructor rolls the rail flag and, unless
@@ -249,7 +264,8 @@ fn spawn_mineshaft_piece_at_depth(
         has_spiders,
         expansion_direction: direction,
     });
-    expand_mineshaft_piece(child_index, pieces, random);
+    expand_mineshaft_piece(child_index, pieces, random, None);
+    Some(bounds)
 }
 
 fn is_clear(pieces: &[MineshaftPiece], bounds: MineshaftBoundingBox) -> bool {
@@ -386,7 +402,12 @@ fn stairs_bounds(
     is_clear(pieces, bounds).then_some(bounds)
 }
 
-fn expand_room(parent: MineshaftPiece, pieces: &mut Vec<MineshaftPiece>, random: &mut JavaRandom) {
+fn expand_room(
+    parent: MineshaftPiece,
+    pieces: &mut Vec<MineshaftPiece>,
+    random: &mut JavaRandom,
+    room_openings: &mut Vec<MineshaftBoundingBox>,
+) {
     let bounds = parent.bounds;
     let height_bound = bounds.height().wrapping_sub(4).max(1);
     for direction in [2, 0] {
@@ -405,12 +426,14 @@ fn expand_room(parent: MineshaftPiece, pieces: &mut Vec<MineshaftPiece>, random:
             } else {
                 bounds.max_z.wrapping_add(1)
             };
-            spawn_mineshaft_piece(
+            if let Some(child_bounds) = spawn_mineshaft_piece(
                 parent,
                 pieces,
                 random,
                 MineshaftSpawnPoint::new(bounds.min_x.wrapping_add(offset), y, z, direction),
-            );
+            ) {
+                room_openings.push(room_opening_bounds(bounds, child_bounds, direction));
+            }
             offset = offset.wrapping_add(4);
         }
     }
@@ -430,14 +453,58 @@ fn expand_room(parent: MineshaftPiece, pieces: &mut Vec<MineshaftPiece>, random:
             } else {
                 bounds.max_x.wrapping_add(1)
             };
-            spawn_mineshaft_piece(
+            if let Some(child_bounds) = spawn_mineshaft_piece(
                 parent,
                 pieces,
                 random,
                 MineshaftSpawnPoint::new(x, y, bounds.min_z.wrapping_add(offset), direction),
-            );
+            ) {
+                room_openings.push(room_opening_bounds(bounds, child_bounds, direction));
+            }
             offset = offset.wrapping_add(4);
         }
+    }
+}
+
+fn room_opening_bounds(
+    room: MineshaftBoundingBox,
+    child: MineshaftBoundingBox,
+    direction: i32,
+) -> MineshaftBoundingBox {
+    match direction {
+        0 => MineshaftBoundingBox {
+            min_x: child.min_x,
+            min_y: child.min_y,
+            min_z: room.max_z.wrapping_sub(1),
+            max_x: child.max_x,
+            max_y: child.max_y,
+            max_z: room.max_z,
+        },
+        1 => MineshaftBoundingBox {
+            min_x: room.min_x,
+            min_y: child.min_y,
+            min_z: child.min_z,
+            max_x: room.min_x.wrapping_add(1),
+            max_y: child.max_y,
+            max_z: child.max_z,
+        },
+        2 => MineshaftBoundingBox {
+            min_x: child.min_x,
+            min_y: child.min_y,
+            min_z: room.min_z,
+            max_x: child.max_x,
+            max_y: child.max_y,
+            max_z: room.min_z.wrapping_add(1),
+        },
+        3 => MineshaftBoundingBox {
+            min_x: room.max_x.wrapping_sub(1),
+            min_y: child.min_y,
+            min_z: child.min_z,
+            max_x: room.max_x,
+            max_y: child.max_y,
+            max_z: child.max_z,
+        },
+        _ => unreachable!("mineshaft room entrance direction is one of four facings"),
     }
 }
 
@@ -560,7 +627,7 @@ fn expand_corridor(
         ),
         _ => return,
     };
-    spawn_mineshaft_piece(
+    let _ = spawn_mineshaft_piece(
         parent,
         pieces,
         random,
@@ -574,18 +641,22 @@ fn expand_corridor(
         let mut z = bounds.min_z.wrapping_add(3);
         while z.wrapping_add(3) <= bounds.max_z {
             match next_int(random, 5) {
-                0 => spawn_mineshaft_piece_at_depth(
-                    pieces,
-                    random,
-                    MineshaftSpawnPoint::new(bounds.min_x.wrapping_sub(1), bounds.min_y, z, 1),
-                    parent.depth.wrapping_add(1),
-                ),
-                1 => spawn_mineshaft_piece_at_depth(
-                    pieces,
-                    random,
-                    MineshaftSpawnPoint::new(bounds.max_x.wrapping_add(1), bounds.min_y, z, 3),
-                    parent.depth.wrapping_add(1),
-                ),
+                0 => {
+                    let _ = spawn_mineshaft_piece_at_depth(
+                        pieces,
+                        random,
+                        MineshaftSpawnPoint::new(bounds.min_x.wrapping_sub(1), bounds.min_y, z, 1),
+                        parent.depth.wrapping_add(1),
+                    );
+                }
+                1 => {
+                    let _ = spawn_mineshaft_piece_at_depth(
+                        pieces,
+                        random,
+                        MineshaftSpawnPoint::new(bounds.max_x.wrapping_add(1), bounds.min_y, z, 3),
+                        parent.depth.wrapping_add(1),
+                    );
+                }
                 _ => {}
             }
             z = z.wrapping_add(5);
@@ -595,18 +666,22 @@ fn expand_corridor(
         while x.wrapping_add(3) <= bounds.max_x {
             let side_roll = next_int(random, 5);
             match side_roll {
-                0 => spawn_mineshaft_piece_at_depth(
-                    pieces,
-                    random,
-                    MineshaftSpawnPoint::new(x, bounds.min_y, bounds.min_z.wrapping_sub(1), 2),
-                    parent.depth.wrapping_add(1),
-                ),
-                1 => spawn_mineshaft_piece_at_depth(
-                    pieces,
-                    random,
-                    MineshaftSpawnPoint::new(x, bounds.min_y, bounds.max_z.wrapping_add(1), 0),
-                    parent.depth.wrapping_add(1),
-                ),
+                0 => {
+                    let _ = spawn_mineshaft_piece_at_depth(
+                        pieces,
+                        random,
+                        MineshaftSpawnPoint::new(x, bounds.min_y, bounds.min_z.wrapping_sub(1), 2),
+                        parent.depth.wrapping_add(1),
+                    );
+                }
+                1 => {
+                    let _ = spawn_mineshaft_piece_at_depth(
+                        pieces,
+                        random,
+                        MineshaftSpawnPoint::new(x, bounds.min_y, bounds.max_z.wrapping_add(1), 0),
+                        parent.depth.wrapping_add(1),
+                    );
+                }
                 _ => {}
             }
             x = x.wrapping_add(5);
@@ -644,7 +719,7 @@ fn expand_crossing(
         _ => return,
     };
     for (x, y, z, direction) in branch_points {
-        spawn_mineshaft_piece(
+        let _ = spawn_mineshaft_piece(
             parent,
             pieces,
             random,
@@ -662,7 +737,7 @@ fn expand_crossing(
         ];
         for (x, y, z, direction) in upper_branches {
             if random.next_boolean() {
-                spawn_mineshaft_piece(
+                let _ = spawn_mineshaft_piece(
                     parent,
                     pieces,
                     random,
@@ -686,7 +761,7 @@ fn expand_stairs(
         3 => (bounds.max_x.wrapping_add(1), bounds.min_z, 3),
         _ => return,
     };
-    spawn_mineshaft_piece(
+    let _ = spawn_mineshaft_piece(
         parent,
         pieces,
         random,

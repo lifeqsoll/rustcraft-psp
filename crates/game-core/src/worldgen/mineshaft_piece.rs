@@ -12,7 +12,9 @@ use crate::chunks::ChunkBlockWrite;
 use crate::java_compat::{JavaRandom, JavaRandomError};
 use crate::world::BlockPos;
 use crate::worldgen::dungeon::{DungeonLootStack, StoredEnchantment, enchanted_book_catalog};
-use crate::worldgen::structure::{MineshaftBoundingBox, MineshaftPiece, MineshaftPieceKind};
+use crate::worldgen::structure::{
+    MineshaftBoundingBox, MineshaftPiece, MineshaftPieceKind, MineshaftStartTopology,
+};
 
 /// Failure while preparing a mineshaft piece write batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +37,17 @@ pub struct MineshaftCorridorWritePlan {
     pub cave_spawner: Option<BlockPos>,
     pub minecart_chests: Vec<MineshaftMinecartChest>,
     pub cave_spawner_entity: Option<MineshaftSpawnerInitialization>,
+}
+
+/// Atomic, world-space result of one original mineshaft start intersecting a population clip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MineshaftStartChunkWritePlan {
+    /// Matches `StructureFeature.place`'s result for this stored start and target clip.
+    pub intersects_clip: bool,
+    /// Last-write-wins block updates, sorted and unique for `ChunkStore::set_blocks_atomic`.
+    pub writes: Vec<ChunkBlockWrite>,
+    pub minecart_chests: Vec<MineshaftMinecartChest>,
+    pub cave_spawners: Vec<MineshaftSpawnerInitialization>,
 }
 
 /// Loot-bearing chest minecart produced by a corridor placement.
@@ -182,6 +195,80 @@ where
     }
 }
 
+/// Plans all pieces of one mineshaft start intersecting the original 1.5.2
+/// population clip, using one shared RNG and an immediately updated write
+/// overlay. The returned block batch is suitable for atomic cross-chunk commit.
+/// Entity and tile-entity effects remain detached for their own persistence path.
+pub fn plan_mineshaft_start_chunk_writes<F, O>(
+    start: &MineshaftStartTopology,
+    clip: MineshaftBoundingBox,
+    random: &mut JavaRandom,
+    mut block_at: F,
+    mut is_opaque: O,
+) -> Result<MineshaftStartChunkWritePlan, MineshaftPieceWriteError>
+where
+    F: FnMut(BlockPos) -> Option<BlockState>,
+    O: FnMut(BlockState) -> bool,
+{
+    if !valid_bounds(clip) || start.pieces.iter().any(|piece| !valid_bounds(piece.bounds)) {
+        return Err(MineshaftPieceWriteError::InvalidBounds);
+    }
+    let intersects_clip = start.bounds.intersects(clip);
+    let mut writes = Vec::new();
+    let mut minecart_chests = Vec::new();
+    let mut cave_spawners = Vec::new();
+    for piece in &start.pieces {
+        if !piece.bounds.intersects(clip) {
+            continue;
+        }
+        let piece_writes = match piece.kind {
+            MineshaftPieceKind::Room => plan_mineshaft_room_piece_writes(
+                piece.bounds,
+                clip,
+                &start.room_openings,
+                |position| read_staged_block(&writes, &mut block_at, position),
+            )?,
+            MineshaftPieceKind::Corridor => {
+                let plan = plan_mineshaft_corridor_piece_writes(
+                    MineshaftCorridorSpec {
+                        bounds: piece.bounds,
+                        direction: piece.direction,
+                        has_rails: piece.has_rails,
+                        has_spiders: piece.has_spiders,
+                        clip,
+                    },
+                    random,
+                    |position| read_staged_block(&writes, &mut block_at, position),
+                    &mut is_opaque,
+                )?;
+                cave_spawners
+                    .try_reserve(usize::from(plan.cave_spawner_entity.is_some()))
+                    .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+                if let Some(spawner) = plan.cave_spawner_entity {
+                    cave_spawners.push(spawner);
+                }
+                minecart_chests
+                    .try_reserve(plan.minecart_chests.len())
+                    .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+                minecart_chests.extend(plan.minecart_chests);
+                plan.writes
+            }
+            MineshaftPieceKind::Crossing | MineshaftPieceKind::Stairs => {
+                plan_mineshaft_piece_writes(*piece, clip, |position| {
+                    read_staged_block(&writes, &mut block_at, position)
+                })?
+            }
+        };
+        merge_sorted_writes(&mut writes, piece_writes)?;
+    }
+    Ok(MineshaftStartChunkWritePlan {
+        intersects_clip,
+        writes,
+        minecart_chests,
+        cave_spawners,
+    })
+}
+
 /// Plans the block portion of a Java 1.5.2 mineshaft corridor placement.
 ///
 /// `block_at` must return `None` for unavailable world data. `is_opaque` must
@@ -231,7 +318,10 @@ where
     } else {
         (depth, width)
     };
-    if height != 3 || cross_section != 3 || ![10, 15, 20].contains(&length) {
+    // The original corridor factory retries colliding candidates after
+    // shortening by one five-block segment, so a valid final piece may be one
+    // segment (5 blocks) long.
+    if height != 3 || cross_section != 3 || ![5, 10, 15, 20].contains(&length) {
         return Err(MineshaftPieceWriteError::InvalidBounds);
     }
     let segments = length / 5;
@@ -1211,6 +1301,65 @@ fn push_final_write(
 
 fn sort_writes(writes: &mut [ChunkBlockWrite]) {
     writes.sort_by_key(|write| (write.position.x, write.position.y, write.position.z));
+}
+
+fn read_staged_block<F>(
+    writes: &[ChunkBlockWrite],
+    block_at: &mut F,
+    position: BlockPos,
+) -> Option<BlockState>
+where
+    F: FnMut(BlockPos) -> Option<BlockState>,
+{
+    let key = (position.x, position.y, position.z);
+    writes
+        .binary_search_by_key(&key, |write| {
+            (write.position.x, write.position.y, write.position.z)
+        })
+        .ok()
+        .map(|index| writes[index].state)
+        .or_else(|| block_at(position))
+}
+
+fn merge_sorted_writes(
+    previous: &mut Vec<ChunkBlockWrite>,
+    incoming: Vec<ChunkBlockWrite>,
+) -> Result<(), MineshaftPieceWriteError> {
+    let capacity = previous
+        .len()
+        .checked_add(incoming.len())
+        .ok_or(MineshaftPieceWriteError::AllocationFailed)?;
+    let mut merged = Vec::new();
+    merged
+        .try_reserve_exact(capacity)
+        .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+
+    let mut old = core::mem::take(previous).into_iter().peekable();
+    let mut new = incoming.into_iter().peekable();
+    while let (Some(old_write), Some(new_write)) = (old.peek(), new.peek()) {
+        let old_key = (
+            old_write.position.x,
+            old_write.position.y,
+            old_write.position.z,
+        );
+        let new_key = (
+            new_write.position.x,
+            new_write.position.y,
+            new_write.position.z,
+        );
+        match old_key.cmp(&new_key) {
+            core::cmp::Ordering::Less => merged.push(old.next().expect("peeked old write")),
+            core::cmp::Ordering::Equal => {
+                let _ = old.next();
+                merged.push(new.next().expect("peeked new write"));
+            }
+            core::cmp::Ordering::Greater => merged.push(new.next().expect("peeked new write")),
+        }
+    }
+    merged.extend(old);
+    merged.extend(new);
+    *previous = merged;
+    Ok(())
 }
 
 fn local_to_world(

@@ -177,3 +177,44 @@ fn mineshaft_start_graph_matches_original_152_server_vectors() {
     assert_eq!(actual_starts, 6);
     assert_eq!(expected_piece_rows, 718);
 }
+
+#[test]
+fn mineshaft_room_entrances_match_original_152_start() {
+    let source_seed = -8846659075683976896_i64;
+    let source_x = 80;
+    let source_z = 0;
+    let mut random = JavaRandom::new(source_seed);
+    let _structure_feature_skip = random.next_int();
+    assert!(MineshaftStartPredicate::default().is_feature_chunk(&mut random, source_x, source_z));
+
+    let start = MineshaftStartTopology::generate(source_x, source_z, &mut random);
+    assert_eq!(
+        start.room_openings,
+        [
+            MineshaftBoundingBox {
+                min_x: 1287,
+                min_y: 52,
+                min_z: 2,
+                max_x: 1289,
+                max_y: 54,
+                max_z: 3,
+            },
+            MineshaftBoundingBox {
+                min_x: 1288,
+                min_y: 52,
+                min_z: 11,
+                max_x: 1292,
+                max_y: 54,
+                max_z: 12,
+            },
+            MineshaftBoundingBox {
+                min_x: 1282,
+                min_y: 51,
+                min_z: 6,
+                max_x: 1283,
+                max_y: 53,
+                max_z: 10,
+            },
+        ]
+    );
+}

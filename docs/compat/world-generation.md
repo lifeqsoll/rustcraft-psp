@@ -74,6 +74,23 @@ separate structure-start NBT record. The start map is rebuilt from deterministic
 source chunks. Population completion and safe cross-chunk placement still need
 runtime support.
 
+The mineshaft structure-placement stage now has a controlled Java trace for a
+real source start and the shared per-chunk population RNG. Rust composes its
+room, corridor, crossing, and stair planners in Java piece order, applies each
+piece to a staged read overlay, and returns a unique last-write-wins batch.
+One target clip matches all 521 final Java block states and the post-placement
+RNG; the same batch commits atomically across four resident chunks and
+invalidates their lighting. The trace also exposed valid five-block corridors
+created when Java shortens a colliding corridor candidate. This is a
+host/core slice for one controlled start and target only, not runtime
+population.
+
+In 1.5.2 the structure call clips to `[chunkX*16+8 .. chunkX*16+23]` and the
+matching Z interval, which can touch four block chunks. The original chunk
+population callback waits until the three east/south neighbors are available.
+RustCraft does not yet have that population-ready state or complete ordered
+feature queue, so the new planner is not wired into streamed or saved worlds.
+
 The lake-stage entry point expects the shared RNG after structure generation
 and the village-result flag from that stage. Its controlled fixtures exercise
 both village outcomes but do not run mineshaft, village, stronghold, or temple
@@ -96,8 +113,9 @@ and population-aware streaming remain incomplete.
   `mc152-mineshaft-candidates-v1.tsv`,
   `mc152-mineshaft-source-windows-v1.tsv`,
   `mc152-mineshaft-rooms-v1.tsv`, `mc152-mineshaft-corridors-v1.tsv`,
-  `mc152-mineshaft-stairs-v1.tsv`, `mc152-mineshaft-crossings-v1.tsv`, and
-  `mc152-mineshaft-corridor-entities-v1.tsv`.
+  `mc152-mineshaft-stairs-v1.tsv`, `mc152-mineshaft-crossings-v1.tsv`,
+  `mc152-mineshaft-corridor-entities-v1.tsv`, and
+  `mc152-mineshaft-feature-place-v1.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
@@ -112,9 +130,9 @@ Continue the original 1.5.2 structure lifecycle. Starts are reconstructed by
 deterministic source-chunk scans; placed blocks and `TerrainPopulated` are
 stored in Anvil chunks. The mineshaft source scan, six-vector topology, piece
 write kernels, and corridor entity effects now have scoped oracle fixtures.
-Next, capture and implement the mineshaft structure-population call against the
-shared Java population RNG, then connect bounded piece writes through atomic
-chunk batches. Keep the full population stage incomplete until village,
-stronghold, temple, lakes, eight dungeon attempts, biome decoration, and
-snow/ice run in the original order. Add the rare golden-apple loot trace before
-the final compatibility gates.
+Next, add a population job that waits for the original 2×2 destination
+neighborhood, reconstructs all intersecting starts in deterministic source
+order, and stages the complete chunk population transaction. Do not persist
+`TerrainPopulated=true` until the remaining village, stronghold, temple, lake,
+dungeon, biome-decoration, and snow/ice calls run in original order. Add the
+rare golden-apple loot trace before final compatibility gates.

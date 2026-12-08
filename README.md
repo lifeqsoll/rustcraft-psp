@@ -63,8 +63,8 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 | Biome generation | Reference-tested |
 | Terrain density generation | Partial |
 | Mineshaft start topology | Six preserved Java source vectors / 718 pieces match; detached from runtime |
-| Mineshaft placement | Detached stair, crossing, corridor, room, and corridor entity-effect traces match their scoped Java fixtures; runtime placement and persistence remain incomplete |
-| Cross-chunk world block batches | Host-verified atomic storage primitive; not connected to population |
+| Mineshaft placement | One shared-RNG, chunk-clipped start matches 521 Java block states; runtime lifecycle and persistence remain incomplete |
+| Cross-chunk world block batches | Host-verified atomic storage primitive; the mineshaft clip test spans four resident destination chunks |
 | Player movement and camera | Partial |
 | Seeded Creative world selector | Partial playable slice |
 | Generated-world rendering | Seed-3 view visually checked in PPSSPP |
@@ -90,9 +90,9 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 - NBT serialization and compression.
 - Seed-based biome generation.
 - Terrain density calculations.
-- Experimental mineshaft piece topology matching six complete Java start vectors (718 pieces); placement is not connected to generated worlds.
-- Oracle-matched mineshaft stair/crossing, corridor, and room writes, corridor flags, and 14 corridor entity-effect traces; runtime placement and entity persistence remain incomplete.
-- Atomic block-write batches across resident chunks, prepared for future population integration.
+- Experimental mineshaft piece topology matching six complete Java start vectors (718 pieces), plus a controlled 1.5.2 `StructureFeature.place` trace with shared population RNG and the original shifted target clip.
+- A host-side mineshaft start planner matches 521 final block states for one controlled target and commits the unique batch atomically across four resident chunks; runtime world generation does not call it yet.
+- Oracle-matched stair/crossing, corridor, and room pieces, corridor flags, and 14 corridor entity-effect traces; saved population lifecycle, runtime entity persistence, and remaining structure/feature order are incomplete.
 - HeightMap and lighting primitives.
 
 ### Rendering
