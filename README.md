@@ -63,8 +63,8 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 | Biome generation | Reference-tested |
 | Terrain density generation | Partial |
 | Mineshaft start topology | Six preserved Java source vectors / 718 pieces match; detached from runtime |
-| Mineshaft placement | One shared-RNG, chunk-clipped start matches 521 Java block states; runtime lifecycle and persistence remain incomplete |
-| Cross-chunk world block batches | Host-verified atomic storage primitive; the mineshaft clip test spans four resident destination chunks |
+| Mineshaft placement | One-start trace matches 521 states; a three-start Java HashMap-order trace matches 293 states; runtime lifecycle and persistence remain incomplete |
+| Cross-chunk world block batches | Host-verified atomic storage primitive; both mineshaft clips span four resident destination chunks |
 | Player movement and camera | Partial |
 | Seeded Creative world selector | Partial playable slice |
 | Generated-world rendering | Seed-3 view visually checked in PPSSPP |
@@ -91,7 +91,7 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 - Seed-based biome generation.
 - Terrain density calculations.
 - Experimental mineshaft piece topology matching six complete Java start vectors (718 pieces), plus a controlled 1.5.2 `StructureFeature.place` trace with shared population RNG and the original shifted target clip.
-- A host-side mineshaft start planner matches 521 final block states for one controlled target and commits the unique batch atomically across four resident chunks; runtime world generation does not call it yet.
+- Host-side mineshaft planners match 521 final block states for one start and 293 final states for three starts in the captured Java HashMap order; both unique batches commit atomically across four resident chunks. Runtime world generation does not call them yet.
 - Oracle-matched stair/crossing, corridor, and room pieces, corridor flags, and 14 corridor entity-effect traces; saved population lifecycle, runtime entity persistence, and remaining structure/feature order are incomplete.
 - HeightMap and lighting primitives.
 

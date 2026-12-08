@@ -42,11 +42,24 @@ pub struct MineshaftCorridorWritePlan {
 /// Atomic, world-space result of one original mineshaft start intersecting a population clip.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MineshaftStartChunkWritePlan {
-    /// Matches `StructureFeature.place`'s result for this stored start and target clip.
+    /// Whether this stored start's bounding box intersects the target clip.
     pub intersects_clip: bool,
     /// Last-write-wins block updates, sorted and unique for `ChunkStore::set_blocks_atomic`.
     pub writes: Vec<ChunkBlockWrite>,
     pub minecart_chests: Vec<MineshaftMinecartChest>,
+    pub cave_spawners: Vec<MineshaftSpawnerInitialization>,
+}
+
+/// Atomic, world-space result of the original mineshaft feature over ordered starts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MineshaftFeatureChunkWritePlan {
+    /// Matches the structure feature's result when any ordered start intersects the clip.
+    pub intersects_clip: bool,
+    /// Last-write-wins block updates, sorted and unique for `ChunkStore::set_blocks_atomic`.
+    pub writes: Vec<ChunkBlockWrite>,
+    /// Corridor minecart effects in the same order as the supplied Java start iteration.
+    pub minecart_chests: Vec<MineshaftMinecartChest>,
+    /// Corridor CaveSpider effects in the same order as the supplied Java start iteration.
     pub cave_spawners: Vec<MineshaftSpawnerInitialization>,
 }
 
@@ -267,6 +280,57 @@ where
         minecart_chests,
         cave_spawners,
     })
+}
+
+/// Plans one original 1.5.2 mineshaft feature call across starts in Java map order.
+///
+/// `starts_in_java_order` must already be ordered as the original
+/// `StructureFeature`'s `HashMap.values()` iterator. The planner shares the
+/// population RNG across starts and exposes writes from earlier starts to later
+/// piece reads before returning one atomic cross-chunk batch.
+pub fn plan_mineshaft_feature_chunk_writes<F, O>(
+    starts_in_java_order: &[MineshaftStartTopology],
+    clip: MineshaftBoundingBox,
+    random: &mut JavaRandom,
+    mut block_at: F,
+    mut is_opaque: O,
+) -> Result<MineshaftFeatureChunkWritePlan, MineshaftPieceWriteError>
+where
+    F: FnMut(BlockPos) -> Option<BlockState>,
+    O: FnMut(BlockState) -> bool,
+{
+    if !valid_bounds(clip) {
+        return Err(MineshaftPieceWriteError::InvalidBounds);
+    }
+
+    let mut feature = MineshaftFeatureChunkWritePlan {
+        intersects_clip: false,
+        writes: Vec::new(),
+        minecart_chests: Vec::new(),
+        cave_spawners: Vec::new(),
+    };
+    for start in starts_in_java_order {
+        let start_plan = plan_mineshaft_start_chunk_writes(
+            start,
+            clip,
+            random,
+            |position| read_staged_block(&feature.writes, &mut block_at, position),
+            &mut is_opaque,
+        )?;
+        feature.intersects_clip |= start_plan.intersects_clip;
+        feature
+            .minecart_chests
+            .try_reserve(start_plan.minecart_chests.len())
+            .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+        feature.minecart_chests.extend(start_plan.minecart_chests);
+        feature
+            .cave_spawners
+            .try_reserve(start_plan.cave_spawners.len())
+            .map_err(|_| MineshaftPieceWriteError::AllocationFailed)?;
+        feature.cave_spawners.extend(start_plan.cave_spawners);
+        merge_sorted_writes(&mut feature.writes, start_plan.writes)?;
+    }
+    Ok(feature)
 }
 
 /// Plans the block portion of a Java 1.5.2 mineshaft corridor placement.

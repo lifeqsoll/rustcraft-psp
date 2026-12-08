@@ -74,16 +74,29 @@ separate structure-start NBT record. The start map is rebuilt from deterministic
 source chunks. Population completion and safe cross-chunk placement still need
 runtime support.
 
-The mineshaft structure-placement stage now has a controlled Java trace for a
+The mineshaft structure-placement stage has a controlled Java trace for a
 real source start and the shared per-chunk population RNG. Rust composes its
 room, corridor, crossing, and stair planners in Java piece order, applies each
 piece to a staged read overlay, and returns a unique last-write-wins batch.
 One target clip matches all 521 final Java block states and the post-placement
 RNG; the same batch commits atomically across four resident chunks and
 invalidates their lighting. The trace also exposed valid five-block corridors
-created when Java shortens a colliding corridor candidate. This is a
-host/core slice for one controlled start and target only, not runtime
-population.
+created when Java shortens a colliding corridor candidate.
+
+A second controlled trace covers three mineshaft starts intersecting target
+`(90,-77)`. The original `StructureFeature` iterates the starts in its
+`HashMap.values()` order, which differs from source-chunk discovery order.
+Rust's multi-start planner consumes that supplied order, shares population RNG
+across starts, exposes earlier writes to later starts, and returns one atomic
+batch. It matches all 293 final Java block states, the post-placement RNG, and
+the one spawned chest minecart effect for this fresh three-entry Java map.
+These are detached host/core slices; they are not runtime population.
+
+The multi-start fixture models only the three starts discovered in this
+controlled neighborhood and a fresh Java map. Runtime must still model the
+complete structure-map contents and its iteration behavior as generated
+chunks accumulate or load; map capacity, colliding buckets, and persisted
+structure metadata have not been integrated.
 
 In 1.5.2 the structure call clips to `[chunkX*16+8 .. chunkX*16+23]` and the
 matching Z interval, which can touch four block chunks. The original chunk
@@ -129,10 +142,11 @@ and population-aware streaming remain incomplete.
 Continue the original 1.5.2 structure lifecycle. Starts are reconstructed by
 deterministic source-chunk scans; placed blocks and `TerrainPopulated` are
 stored in Anvil chunks. The mineshaft source scan, six-vector topology, piece
-write kernels, and corridor entity effects now have scoped oracle fixtures.
-Next, add a population job that waits for the original 2×2 destination
-neighborhood, reconstructs all intersecting starts in deterministic source
-order, and stages the complete chunk population transaction. Do not persist
-`TerrainPopulated=true` until the remaining village, stronghold, temple, lake,
-dungeon, biome-decoration, and snow/ice calls run in original order. Add the
-rare golden-apple loot trace before final compatibility gates.
+write kernels, corridor entity effects, and scoped one-/three-start placement
+traces now have oracle fixtures. Next, reproduce the complete structure-map
+iteration state, then add a population job that waits for the original 2×2
+destination neighborhood and stages the complete chunk population
+transaction. Do not persist `TerrainPopulated=true` until the remaining
+village, stronghold, temple, lake, dungeon, biome-decoration, and snow/ice
+calls run in original order. Add the rare golden-apple loot trace before final
+compatibility gates.
