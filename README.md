@@ -63,7 +63,7 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 | Biome generation | Reference-tested |
 | Terrain density generation | Partial |
 | Mineshaft start topology | Partial, detached; first two oracle fixtures pass; four source cases remain unresolved |
-| Mineshaft stairs and crossings | Host differential traces pass for four directions and low/tall crossings; detached from runtime |
+| Mineshaft placement | Stair and crossing traces pass; 200 corridor flags match two known starts; room/corridor block placement remains incomplete and detached |
 | Cross-chunk world block batches | Host-verified atomic storage primitive; not connected to population |
 | Player movement and camera | Partial |
 | Seeded Creative world selector | Partial playable slice |
@@ -91,7 +91,7 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 - Seed-based biome generation.
 - Terrain density calculations.
 - Experimental mineshaft piece topology; structure placement is not connected to generated worlds.
-- Oracle-matched mineshaft stair and crossing block writes; room and corridor writes remain incomplete.
+- Oracle-matched mineshaft stair/crossing writes and corridor constructor flags; room/corridor block placement remains incomplete.
 - Atomic block-write batches across resident chunks, prepared for future population integration.
 - HeightMap and lighting primitives.
 

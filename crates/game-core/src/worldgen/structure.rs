@@ -80,6 +80,10 @@ pub struct MineshaftPiece {
     /// Recursion depth stored by the Java structure piece.
     pub depth: i32,
     pub bounds: MineshaftBoundingBox,
+    /// Java 1.5.2 corridor constructor selects rails when its first 1-in-3 roll is zero.
+    pub has_rails: bool,
+    /// Spider-corridor constructor flag, rolled only when rails were not selected.
+    pub has_spiders: bool,
     expansion_direction: i32,
 }
 
@@ -117,6 +121,8 @@ impl MineshaftStartTopology {
                 max_y: 54_i32.wrapping_add(next_int(random, 6)),
                 max_z: room_z.wrapping_add(7).wrapping_add(next_int(random, 6)),
             },
+            has_rails: false,
+            has_spiders: false,
             expansion_direction: -1,
         };
         let mut pieces = Vec::new();
@@ -215,15 +221,16 @@ fn spawn_mineshaft_piece_at_depth(
         return;
     };
 
-    if kind == MineshaftPieceKind::Corridor {
+    let (has_rails, has_spiders) = if kind == MineshaftPieceKind::Corridor {
         // The original corridor constructor rolls the rail flag and, unless
-        // rails were selected, the spawner flag. These draws affect later
-        // pieces even though their block placement belongs to another stage.
+        // rails were selected, the spider-corridor flag. Preserve these values
+        // for later piece placement while consuming the exact Java draws.
         let rails = next_int(random, 3) == 0;
-        if !rails {
-            let _spawner = next_int(random, 23) == 0;
-        }
-    }
+        let spiders = !rails && next_int(random, 23) == 0;
+        (rails, spiders)
+    } else {
+        (false, false)
+    };
 
     let child_index = pieces.len();
     pieces.push(MineshaftPiece {
@@ -235,6 +242,8 @@ fn spawn_mineshaft_piece_at_depth(
         },
         depth,
         bounds,
+        has_rails,
+        has_spiders,
         expansion_direction: direction,
     });
     expand_mineshaft_piece(child_index, pieces, random);
