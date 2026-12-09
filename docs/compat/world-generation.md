@@ -229,13 +229,22 @@ captured completed graph contains no branch road there. That callback result
 is inferred from the graph, not directly captured from Java's biome manager.
 The fifth queue entry (`BOUND 90 = nextInt(1)=0`) drains the last road without
 adding a piece or making a biome query. Its 13 offset draws match through
-`BOUND 103`. The following bounded draw (`BOUND 104 = nextInt(14)=9`) is still
-in the saved pre-ground trace; its call path is not identified by the current
-fixture. Height alignment is a separate later operation: the direct full-start
-oracle records `nextInt(33)=13` and a Y shift of -49 for this vector. These five
-steps match the 20-piece pre-ground graph and exercise six weighted factories
-plus the `ahf` fallback. Other Village classes and seeds, direct biome-source
-results, alignment implementation, terrain placement, and runtime population
+`BOUND 103`. Bytecode identifies `BOUND 104..117` as `aha.<init>` selecting
+from `ahm.i` after the road list `ahm.j` is empty; the list sizes descend from
+14 to 1. This is a second pending-component queue, not the height-alignment
+draw.
+
+The shared `StructureStart` height transform is implemented as a detached
+operation over a completed set of piece boxes. For the pinned graph, Java's
+pre-ground bounds are Y=64..82 and the aligned bounds are Y=15..33. The exact
+bytecode and these observed bounds imply `nextInt(33)=13` and a common Y shift
+of -49 for `verticalOffset=10`. The host fixture applies that draw to all 20
+boxes. It uses a controlled Rust JavaRandom seed that produces 13; it does not
+claim to replay the original start RNG state. The original trace records only
+`nextInt(bound)`: bounded-only replay first diverges at BOUND 24 because a
+`nextBoolean` between BOUND 23 and 24 is omitted. Full RNG continuity and
+runtime integration remain incomplete. Other Village classes and seeds,
+direct biome-source results, terrain placement, and runtime population also
 remain incomplete.
 
 ## Evidence
@@ -261,7 +270,8 @@ remain incomplete.
   `mc152-village-second-road-expansion-v1.tsv`,
   `mc152-village-third-road-expansion-v1.tsv`,
   `mc152-village-fourth-road-expansion-v1.tsv`, and
-  `mc152-village-fifth-road-expansion-v1.tsv`.
+  `mc152-village-fifth-road-expansion-v1.tsv`, and
+  `mc152-village-start-alignment-v1.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
@@ -282,11 +292,11 @@ still detached; the seed-3 route does not exercise tree bins, and the filesystem
 provider was not traced end-to-end. The next missing structure in the original
 population call order is Village, followed by Stronghold and Temple. Village
 candidate spacing and its Plains/Desert gate now have detached oracle
-fixtures; five road expansions match one 20-piece pre-ground Java vector.
-Continue by identifying the remaining pre-ground RNG tail, then implement the
-Village start's vertical height alignment and directly verify the inferred
-branch biome result. Add the remaining component factories and terrain
-placement path. After the Village lifecycle is verified,
+fixtures; five road expansions match one 20-piece pre-ground Java vector, and
+its shared StructureStart height transform is host-tested. Continue by
+capturing every Java Random API needed to replay the full start, directly
+verifying the inferred branch biome result, and implementing the remaining
+component factories and terrain placement path. After the Village lifecycle is verified,
 implement the later structures before wiring the full population order into
 the shared-RNG transaction. Do not persist `TerrainPopulated=true` until the village,
 stronghold, temple, lake, dungeon, biome-decoration, and snow/ice calls and

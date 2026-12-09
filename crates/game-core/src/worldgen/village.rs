@@ -105,6 +105,55 @@ impl VillageBounds {
     }
 }
 
+/// Result of applying a Java 1.5.2 `StructureStart` vertical adjustment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VillageStartAlignment {
+    pub y_shift: i32,
+    pub random_bound: Option<i32>,
+    pub random_value: Option<i32>,
+}
+
+/// Vertically aligns a complete Village start using the 1.5.2 StructureStart rule.
+///
+/// `bounds` must already enclose every accepted piece. The supplied iterator
+/// must yield every piece box in that start. The caller owns the world-specific
+/// biome and placement queries; this operation applies the shared Y shift and
+/// consumes its optional Java random draw.
+pub fn align_village_start_bounds<'a, Pieces>(
+    bounds: &mut VillageBounds,
+    pieces: Pieces,
+    random: &mut JavaRandom,
+    vertical_offset: i32,
+) -> Result<VillageStartAlignment, JavaRandomError>
+where
+    Pieces: IntoIterator<Item = &'a mut VillageBounds>,
+{
+    let mut aligned_height = bounds.max_y.wrapping_sub(bounds.min_y).wrapping_add(2);
+    let target_height = 63_i32.wrapping_sub(vertical_offset);
+    let (random_bound, random_value) = if aligned_height < target_height {
+        let bound = target_height.wrapping_sub(aligned_height);
+        let value = random.next_int_bound(bound)?;
+        aligned_height = aligned_height.wrapping_add(value);
+        (Some(bound), Some(value))
+    } else {
+        (None, None)
+    };
+    let y_shift = aligned_height.wrapping_sub(bounds.max_y);
+
+    bounds.min_y = bounds.min_y.wrapping_add(y_shift);
+    bounds.max_y = bounds.max_y.wrapping_add(y_shift);
+    for piece in pieces {
+        piece.min_y = piece.min_y.wrapping_add(y_shift);
+        piece.max_y = piece.max_y.wrapping_add(y_shift);
+    }
+
+    Ok(VillageStartAlignment {
+        y_shift,
+        random_bound,
+        random_value,
+    })
+}
+
 /// The root or one of its four initial road pieces.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VillageStartPieceKind {
