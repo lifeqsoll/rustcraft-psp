@@ -229,11 +229,14 @@ captured completed graph contains no branch road there. That callback result
 is inferred from the graph, not directly captured from Java's biome manager.
 The fifth queue entry (`BOUND 90 = nextInt(1)=0`) drains the last road without
 adding a piece or making a biome query. Its 13 offset draws match through
-`BOUND 103`, and the next Java draw (`BOUND 104 = nextInt(14)=9`) begins
-vertical alignment. These five steps match the 20-piece pre-ground graph for
-this one seed/source vector and exercise six weighted factories plus the
-`ahf` fallback. Other Village classes and seeds, direct biome-source results,
-ground alignment, terrain placement, and runtime population remain incomplete.
+`BOUND 103`. The following bounded draw (`BOUND 104 = nextInt(14)=9`) is still
+in the saved pre-ground trace; its call path is not identified by the current
+fixture. Height alignment is a separate later operation: the direct full-start
+oracle records `nextInt(33)=13` and a Y shift of -49 for this vector. These five
+steps match the 20-piece pre-ground graph and exercise six weighted factories
+plus the `ahf` fallback. Other Village classes and seeds, direct biome-source
+results, alignment implementation, terrain placement, and runtime population
+remain incomplete.
 
 ## Evidence
 
@@ -280,9 +283,10 @@ provider was not traced end-to-end. The next missing structure in the original
 population call order is Village, followed by Stronghold and Temple. Village
 candidate spacing and its Plains/Desert gate now have detached oracle
 fixtures; five road expansions match one 20-piece pre-ground Java vector.
-Continue with the Village start's vertical height alignment and directly
-verify the inferred branch biome result. Then add the remaining component
-factories and terrain-placement path. After the Village lifecycle is verified,
+Continue by identifying the remaining pre-ground RNG tail, then implement the
+Village start's vertical height alignment and directly verify the inferred
+branch biome result. Add the remaining component factories and terrain
+placement path. After the Village lifecycle is verified,
 implement the later structures before wiring the full population order into
 the shared-RNG transaction. Do not persist `TerrainPopulated=true` until the village,
 stronghold, temple, lake, dungeon, biome-decoration, and snow/ice calls and

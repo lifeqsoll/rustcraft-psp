@@ -1,5 +1,6 @@
 # Derived from the verified Java 1.5.2 full start trace and completed piece graph.
 # Full trace: .agent-private/oracle/1.5.2/worldgen-population/village-start-preground-20261209-r2/oracle-trace.tsv
+# BOUND 104 is recorded before the separate StructureStart alignment call.
 CASE 1522013 -42 51 0
 SELECT 1 0 ahn 1 -698 74 819 -671 76 821
 EMPTY 0

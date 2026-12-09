@@ -65,9 +65,11 @@ playable world changed.
 The final queued road is selected at `BOUND 90 = nextInt(1)=0`. It produces no
 component or branch road, performs no biome query, and drains the queue. Its 13
 `nextInt(5)` offset draws match the saved full Java trace through `BOUND 103`;
-the following draw `BOUND 104 = nextInt(14)=9` matches the transition to
-vertical alignment. This closes the five road steps for one pinned 20-piece
-pre-ground graph only. Height alignment, broader seeds/sizes, direct biome
+the following draw `BOUND 104 = nextInt(14)=9` is still inside that pre-ground
+trace and its call path remains unidentified. A separate full-start oracle
+records the later alignment draw `nextInt(33)=13` and a Y shift of -49. This
+closes the five road steps for one pinned 20-piece pre-ground graph only.
+Height-alignment implementation, broader seeds/sizes, direct biome
 verification, terrain placement, and runtime population remain incomplete.
 
 All seven road-expansion tests and full core debug/release suites passed, as

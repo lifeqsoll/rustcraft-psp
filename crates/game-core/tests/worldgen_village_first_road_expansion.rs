@@ -850,7 +850,7 @@ fn fourth_queued_road_expansion_matches_ahd_factory_and_rng() {
 }
 
 #[test]
-fn fifth_queued_road_drains_without_more_pieces_and_matches_alignment_rng() {
+fn fifth_queued_road_drains_without_more_pieces_and_matches_post_queue_rng() {
     let fixture = road_fixture(JAVA_FIFTH_ROAD);
     let mut bootstrap = village_start_bootstrap(
         fixture.world_seed,
@@ -929,11 +929,11 @@ fn fifth_queued_road_drains_without_more_pieces_and_matches_alignment_rng() {
     }
     let (tail_bound, tail_value) = fixture
         .following_draw
-        .expect("the first height-alignment draw follows the final road");
+        .expect("the pre-ground trace records a draw after the final road");
     assert_eq!(replay.next_int_bound(tail_bound).unwrap(), tail_value);
     assert_eq!(
         bootstrap.random.next_int_bound(tail_bound).unwrap(),
         tail_value,
-        "the fifth expansion must leave Java RNG at height alignment"
+        "the fifth expansion must match the following pre-ground RNG draw"
     );
 }
