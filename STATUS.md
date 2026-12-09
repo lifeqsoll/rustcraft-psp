@@ -27,6 +27,18 @@ The fixture and private oracle output hashes are recorded in the private run
 validation. The root piece graph, structures, runtime population, EBOOT, and
 hardware behavior remain incomplete.
 
+## 2026-12-09 Village chooser control flow
+
+Added a detached weighted chooser that follows the original five-attempt
+`ahb.c` control flow while leaving piece construction to caller-supplied
+factories. Null factory results continue scanning the same ticket; unavailable
+or previous rows end the attempt; success updates counts/removes a full row;
+the separate `ahf` fallback runs only after five failures. Four focused tests,
+full core debug/release, strict Clippy, and the PSP core-target check passed.
+This is a bytecode-verified state machine with injected constructor outcomes;
+the real nine class factories, bounds/terrain acceptance, and start graph are
+still unimplemented. It does not alter runtime generated worlds or the EBOOT.
+
 ## 2026-12-09 Village piece-weight table
 
 The detached `village_piece_weights` kernel now reproduces all nine registered

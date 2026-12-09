@@ -10,6 +10,7 @@ const VILLAGE_GRID_DISTANCE: i32 = 32;
 const VILLAGE_MIN_DISTANCE: i32 = 8;
 const VILLAGE_CANDIDATE_BOUND: i32 = VILLAGE_GRID_DISTANCE - VILLAGE_MIN_DISTANCE;
 const VILLAGE_REGION_SALT: i32 = 10_387_312;
+const VILLAGE_PIECE_ATTEMPTS: usize = 5;
 const WORLD_RANDOM_MULTIPLIER_X: i64 = 341_873_128_712;
 const WORLD_RANDOM_MULTIPLIER_Z: i64 = 132_897_987_541;
 
@@ -67,6 +68,20 @@ pub struct VillageStartBootstrap {
     pub root_direction: i32,
     /// Exact Java RNG state after the root orientation draw, ready to continue.
     pub random: JavaRandom,
+}
+
+/// Result of one original Java Village component chooser call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VillagePieceChoice {
+    /// A registered component factory returned a piece.
+    Weighted {
+        weight_index: usize,
+        piece: VillagePieceClass,
+        total_weight: i32,
+        ticket: i32,
+    },
+    /// All five weighted attempts failed and the `ahf` fallback factory worked.
+    FallbackAhf,
 }
 
 /// Component classes registered by the original 1.5.2 VillagePieces table.
@@ -201,17 +216,9 @@ pub fn draw_village_piece_ticket(
     weights: &[VillagePieceWeight],
     random: &mut JavaRandom,
 ) -> Result<Option<VillagePieceTicket>, JavaRandomError> {
-    let mut has_available_limited_entry = false;
-    let mut total_weight = 0_i32;
-    for weight in weights {
-        if weight.max_count > 0 && weight.placed_count < weight.max_count {
-            has_available_limited_entry = true;
-        }
-        total_weight = total_weight.wrapping_add(weight.weight);
-    }
-    if !has_available_limited_entry || total_weight <= 0 {
+    let Some(total_weight) = active_village_total_weight(weights) else {
         return Ok(None);
-    }
+    };
 
     let drawn_ticket = random.next_int_bound(total_weight)?;
     let mut remaining = drawn_ticket;
@@ -228,6 +235,84 @@ pub fn draw_village_piece_ticket(
         }
     }
     Ok(None)
+}
+
+/// Runs the original 1.5.2 Village chooser control flow with caller-supplied
+/// component factories.
+///
+/// A factory returning `false` matches a Java class factory returning `null`;
+/// the same negative ticket then continues through later weight rows. An
+/// unavailable row or the previous row ends that attempt. The caller supplies
+/// the actual piece construction and fallback bounding-box checks separately.
+pub fn choose_village_piece<Construct, Fallback>(
+    weights: &mut Vec<VillagePieceWeight>,
+    previous: Option<VillagePieceClass>,
+    random: &mut JavaRandom,
+    mut construct: Construct,
+    mut fallback: Fallback,
+) -> Result<Option<VillagePieceChoice>, JavaRandomError>
+where
+    Construct: FnMut(VillagePieceClass, &mut JavaRandom) -> Result<bool, JavaRandomError>,
+    Fallback: FnMut(&mut JavaRandom) -> Result<bool, JavaRandomError>,
+{
+    let Some(total_weight) = active_village_total_weight(weights) else {
+        return Ok(None);
+    };
+
+    for _ in 0..VILLAGE_PIECE_ATTEMPTS {
+        let drawn_ticket = random.next_int_bound(total_weight)?;
+        let mut remaining = drawn_ticket;
+        let mut weight_index = 0;
+        while weight_index < weights.len() {
+            let weight = weights[weight_index];
+            remaining = remaining.wrapping_sub(weight.weight);
+            if remaining < 0 {
+                if !village_weight_available(weight)
+                    || (weights.len() > 1 && previous == Some(weight.piece))
+                {
+                    break;
+                }
+
+                if construct(weight.piece, random)? {
+                    let selected = VillagePieceChoice::Weighted {
+                        weight_index,
+                        piece: weight.piece,
+                        total_weight,
+                        ticket: drawn_ticket,
+                    };
+                    weights[weight_index].placed_count =
+                        weights[weight_index].placed_count.wrapping_add(1);
+                    if !village_weight_available(weights[weight_index]) {
+                        weights.remove(weight_index);
+                    }
+                    return Ok(Some(selected));
+                }
+            }
+            weight_index += 1;
+        }
+    }
+
+    if fallback(random)? {
+        Ok(Some(VillagePieceChoice::FallbackAhf))
+    } else {
+        Ok(None)
+    }
+}
+
+fn active_village_total_weight(weights: &[VillagePieceWeight]) -> Option<i32> {
+    let mut has_available_limited_entry = false;
+    let mut total_weight = 0_i32;
+    for weight in weights {
+        if weight.max_count > 0 && weight.placed_count < weight.max_count {
+            has_available_limited_entry = true;
+        }
+        total_weight = total_weight.wrapping_add(weight.weight);
+    }
+    (has_available_limited_entry && total_weight > 0).then_some(total_weight)
+}
+
+fn village_weight_available(weight: VillagePieceWeight) -> bool {
+    weight.max_count == 0 || weight.placed_count < weight.max_count
 }
 
 fn random_inclusive(

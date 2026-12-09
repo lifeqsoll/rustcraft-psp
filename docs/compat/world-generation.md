@@ -182,6 +182,15 @@ root direction, and following RNG state. This reaches the Village start's RNG
 prefix but does not construct its root bounds, roads, buildings, or terrain
 placement.
 
+The chooser control-flow kernel now covers the five weighted attempts from the
+verified `ahb.c` bytecode: exhausted/previous rows end an attempt, a null
+factory continues scanning later rows with the same ticket, successful rows
+increment and leave the list at their maximum, and the `ahf` fallback runs
+after attempt five. Four host tests cover these branches and Java RNG draw
+consumption. Concrete class factories, candidate boxes, environment checks,
+the first road, and the complete Village graph still require implementations
+and direct differential fixtures.
+
 ## Evidence
 
 - Private pinned-server mapping, bytecode, and oracle records are kept under
