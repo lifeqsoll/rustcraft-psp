@@ -11,9 +11,25 @@ query centers/radii, and the next queued-piece draw. Two focused tests, full
 the `mipsel-sony-psp` core check passed. Fixture SHA-256:
 `a486ee5927b33af25d75248d78acf61f49115f07ab247c458264809d6f4593a9`.
 
-This does not implement the biome source, recursive Village road/building
-factories, full start topology, block placement, or runtime population. No
+This does not implement the biome source, complete recursive Village
+road/building factories, full start topology, block placement, or runtime population. No
 EBOOT or playable world changed; PPSSPP and physical PSP were not run.
+
+## 2026-12-09 Village first road expansion
+
+Added a detached one-step road expansion matching the saved 1.5.2 start trace
+for seed `1522013`, chunk `(-42, 51)`: the east road is selected, four building
+boxes are accepted in Java order, and one north continuation road is queued.
+The RNG matches through the next queue selection, including `ahj`'s
+`nextBoolean`. Unsupported component factories and fallback are explicit and
+the operation preserves its inputs on those errors. The continuation biome
+query matches bytecode-derived center/radius; the accepted result is injected
+from the captured road. This is partial evidence
+for one vector; full recursive Village generation and runtime integration are
+still incomplete. Debug/release core suites, strict Clippy, rustfmt, diff
+hygiene, and the `mipsel-sony-psp` core check passed. Fixture SHA-256:
+`4c17e46cee4ff56cf8e909359a87b2fff5f2ee008688f97458cbbf9b4cfcf7be`. No EBOOT
+or playable world changed.
 
 ## 2026-12-09 Village weighted-ticket slice
 

@@ -196,8 +196,22 @@ bounds from the saved start bootstrap, before `StructureStart` height alignment.
 For seed `1522013` and source chunk `(-42, 51)`, a pinned-server fixture matches
 the root plus west/east/north/south road boxes, road order, four bounded RNG
 draws, and the following queue-selection draw. The biome query remains an
-injected predicate; this does not implement the biome source, recursive road
-expansion, weighted building factories, block placement, or runtime population.
+injected predicate, and this initial geometry pass does not implement the
+biome source, block placement, or runtime population. The separate expansion
+slice below covers only one queued road and four component factories.
+
+The first queued-road expansion is now a separate detached slice. For the same
+seed/source, Rust selects the east road, places the `ahl`, `ahe`, `ahj`, and
+`ahc` component boxes, adds the north continuation road, and leaves the RNG at
+the next queue selection (`nextInt(4) = 3`), matching the preserved full Java
+start trace. The pinned fixture also covers the constructors' hidden
+`nextBoolean` draw and exact component order. Other building factories and the
+`ahf` fallback return explicit unsupported errors; the operation stages its
+state so those errors cannot partially consume RNG or mutate the graph. The
+continuation's biome query center/radius follows the original bytecode; its
+accepted result is injected and is implied by the road present in the captured
+trace. This is one controlled vector, not a complete recursive graph or a
+runtime change.
 
 ## Evidence
 
@@ -217,7 +231,8 @@ expansion, weighted building factories, block placement, or runtime population.
   `mc152-village-candidates-v1.tsv`, and
   `mc152-village-weighted-tickets-v1.tsv`,
   `mc152-village-start-bootstrap-v1.tsv`, and
-  `mc152-village-start-root-roads-v1.tsv`.
+  `mc152-village-start-root-roads-v1.tsv`, and
+  `mc152-village-first-road-expansion-v1.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
@@ -238,10 +253,11 @@ still detached; the seed-3 route does not exercise tree bins, and the filesystem
 provider was not traced end-to-end. The next missing structure in the original
 population call order is Village, followed by Stronghold and Temple. Village
 candidate spacing and its Plains/Desert gate now have a detached oracle
-fixture; build the Village start/topology, then the later structures, before
-wiring them into the shared-RNG transaction. Do not persist `TerrainPopulated=true`
-until the village, stronghold, temple, lake, dungeon, biome-decoration, and
-snow/ice calls and their persistence effects run in original order. Village
-candidate spacing and biome eligibility now have a detached oracle slice; next
-construct and verify the original Village start lifecycle and topology. Add
-the rare golden-apple loot trace before final compatibility gates.
+fixture; continue the Village graph from the next queued road in the preserved
+full Java trace, add the remaining component factories, and only then build its
+terrain-placement path. After the Village lifecycle is verified, implement the
+later structures before wiring the full population order into the shared-RNG
+transaction. Do not persist `TerrainPopulated=true` until the village,
+stronghold, temple, lake, dungeon, biome-decoration, and snow/ice calls and
+their persistence effects run in original order. Add the rare golden-apple
+loot trace before final compatibility gates.

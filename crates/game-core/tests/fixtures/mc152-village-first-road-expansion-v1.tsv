@@ -1,0 +1,31 @@
+# Original Minecraft Java 1.5.2 server; private oracle JAR SHA-256:
+# 4f0c7b79ca2b10716703436550f75fa14e784b999707ffad0ea4e9c38cc256a0
+# Full start oracle: .agent-private/oracle/1.5.2/worldgen-population/village-start-preground-20261209-r2/oracle-trace.tsv
+# One-step oracle: .agent-private/oracle/1.5.2/worldgen-population/village-road-expansion-step-20261209-r1/oracle-trace.tsv
+CASE 1522013 -42 51 0
+SELECT 4 1 ahn 3 -664 74 819 -637 76 821
+CHILD ahl 2 1 -663 74 812 -654 79 818
+CHILD ahe 2 1 -650 74 810 -644 77 818
+CHILD ahj 0 1 -664 74 822 -661 79 826
+CHILD ahc 0 1 -654 74 822 -646 82 827
+ROAD ahn 2 0 -639 74 791 -637 76 818
+BIOME -638 804 17 true
+DRAW 4 1
+DRAW 5 1
+DRAW 48 38
+DRAW 5 1
+DRAW 33 32
+DRAW 5 3
+DRAW 5 4
+DRAW 5 4
+DRAW 5 0
+DRAW 33 25
+BOOL
+DRAW 3 0
+DRAW 5 3
+DRAW 33 20
+DRAW 5 1
+DRAW 3 2
+DRAW 3 1
+DRAW 3 0
+NEXT 4 3

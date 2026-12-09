@@ -64,6 +64,8 @@ pub struct VillageStartBootstrap {
     pub source_skip: i32,
     /// Size-dependent ordered weights created by the Java start constructor.
     pub piece_weights: Vec<VillagePieceWeight>,
+    /// Size stored by the Java Village start and used by expansion depth gates.
+    pub size: i32,
     /// Root orientation drawn by the original `VillageStart` superclass.
     pub root_direction: i32,
     /// Exact Java RNG state after the root orientation draw, ready to continue.
@@ -125,6 +127,66 @@ pub struct VillageStartPiece {
 pub struct VillageStartGeometry {
     pub pieces: Vec<VillageStartPiece>,
     pub bounds: VillageBounds,
+}
+
+/// One weighted component accepted while expanding a Village road.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VillageExpandedPiece {
+    pub class: VillagePieceClass,
+    pub direction: i32,
+    pub depth: i32,
+    pub bounds: VillageBounds,
+}
+
+/// Observable result of processing one queued `ahn` road.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VillageRoadExpansion {
+    pub selected_queue_index: usize,
+    pub selected_road: VillageStartPiece,
+    pub children: Vec<VillageExpandedPiece>,
+    pub roads_added: Vec<VillageStartPiece>,
+}
+
+/// A Java Village component factory not yet represented by this scoped slice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VillageRoadExpansionError {
+    Random(JavaRandomError),
+    UnsupportedFactory(VillagePieceClass),
+    UnsupportedFallback,
+    InvalidQueueSize,
+    InvalidQueueEntry,
+}
+
+impl From<JavaRandomError> for VillageRoadExpansionError {
+    fn from(error: JavaRandomError) -> Self {
+        Self::Random(error)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VillageRoadSite {
+    x: i32,
+    y: i32,
+    z: i32,
+    direction: i32,
+    depth: i32,
+}
+
+struct VillagePieceFactoryContext<'a> {
+    occupied_bounds: &'a [VillageBounds],
+    staged_bounds: &'a [VillageBounds],
+    random: &'a mut JavaRandom,
+}
+
+struct VillageRoadBranchContext<'a> {
+    root_bounds: VillageBounds,
+    road_queue: &'a mut Vec<VillageStartPiece>,
+    occupied_bounds: &'a [VillageBounds],
+    staged_bounds: &'a mut Vec<VillageBounds>,
+    roads_added: &'a mut Vec<VillageStartPiece>,
+    random: &'a mut JavaRandom,
+    structure_size: i32,
+    biome_allowed: &'a mut dyn FnMut(i32, i32, i32) -> bool,
 }
 
 /// Result of one original Java Village component chooser call.
@@ -255,6 +317,7 @@ pub fn village_start_bootstrap(
         source_seed,
         source_skip,
         piece_weights,
+        size,
         root_direction,
         random,
     })
@@ -365,6 +428,363 @@ where
         pieces,
         bounds: aggregate,
     })
+}
+
+/// Expands the next queued Village road using the original one-step chooser.
+///
+/// The queue contains road pieces only; `occupied_bounds` contains every
+/// already accepted start, road, and component box. This scoped implementation
+/// has concrete factories for `ahc`, `ahj`, `ahe`, and `ahl`; encountering any
+/// other selected class or the `ahf` fallback returns an explicit error and
+/// leaves all supplied state unchanged. The callback supplies the original
+/// biome-source result for a road continuation.
+pub fn expand_village_road_once<BiomeAllowed>(
+    road_queue: &mut Vec<VillageStartPiece>,
+    occupied_bounds: &mut Vec<VillageBounds>,
+    root_bounds: VillageBounds,
+    bootstrap: &mut VillageStartBootstrap,
+    previous_piece: &mut Option<VillagePieceClass>,
+    mut biome_allowed: BiomeAllowed,
+) -> Result<Option<VillageRoadExpansion>, VillageRoadExpansionError>
+where
+    BiomeAllowed: FnMut(i32, i32, i32) -> bool,
+{
+    if road_queue.is_empty() {
+        return Ok(None);
+    }
+
+    // Java mutates its start, component list, and random stream together. Stage
+    // this one step so an unsupported factory cannot leave a half-expanded graph.
+    let mut staged_queue = road_queue.clone();
+    let mut staged_bounds = Vec::with_capacity(8);
+    let mut staged_bootstrap = bootstrap.clone();
+    let mut staged_previous = *previous_piece;
+    let expansion = expand_village_road_staged(
+        &mut staged_queue,
+        occupied_bounds,
+        &mut staged_bounds,
+        root_bounds,
+        &mut staged_bootstrap,
+        &mut staged_previous,
+        &mut biome_allowed,
+    )?;
+
+    *road_queue = staged_queue;
+    occupied_bounds.extend(staged_bounds);
+    *bootstrap = staged_bootstrap;
+    *previous_piece = staged_previous;
+    Ok(Some(expansion))
+}
+
+fn expand_village_road_staged<BiomeAllowed>(
+    road_queue: &mut Vec<VillageStartPiece>,
+    occupied_bounds: &[VillageBounds],
+    staged_bounds: &mut Vec<VillageBounds>,
+    root_bounds: VillageBounds,
+    bootstrap: &mut VillageStartBootstrap,
+    previous_piece: &mut Option<VillagePieceClass>,
+    biome_allowed: &mut BiomeAllowed,
+) -> Result<VillageRoadExpansion, VillageRoadExpansionError>
+where
+    BiomeAllowed: FnMut(i32, i32, i32) -> bool,
+{
+    let queue_len =
+        i32::try_from(road_queue.len()).map_err(|_| VillageRoadExpansionError::InvalidQueueSize)?;
+    let selected_queue_index = usize::try_from(bootstrap.random.next_int_bound(queue_len)?)
+        .map_err(|_| VillageRoadExpansionError::InvalidQueueSize)?;
+    let selected_road = road_queue.remove(selected_queue_index);
+    if selected_road.kind != VillageStartPieceKind::Road {
+        return Err(VillageRoadExpansionError::InvalidQueueEntry);
+    }
+    let mut children = Vec::new();
+    let mut roads_added = Vec::new();
+    let road_length = match selected_road.direction {
+        0 | 2 => selected_road
+            .bounds
+            .max_z
+            .wrapping_sub(selected_road.bounds.min_z)
+            .wrapping_add(1),
+        1 | 3 => selected_road
+            .bounds
+            .max_x
+            .wrapping_sub(selected_road.bounds.min_x)
+            .wrapping_add(1),
+        _ => return Err(VillageRoadExpansionError::InvalidQueueEntry),
+    };
+    let mut any_child = false;
+
+    for side in 0..2 {
+        let mut offset = bootstrap.random.next_int_bound(5)?;
+        while offset < road_length.wrapping_sub(8) {
+            let site = village_road_side_anchor(selected_road, side, offset);
+            let child = {
+                let mut factory_context = VillagePieceFactoryContext {
+                    occupied_bounds,
+                    staged_bounds,
+                    random: &mut bootstrap.random,
+                };
+                choose_village_road_component(
+                    site,
+                    &mut factory_context,
+                    &mut bootstrap.piece_weights,
+                    previous_piece,
+                )?
+            };
+            if let Some(child) = child {
+                offset = offset.wrapping_add(village_bounds_horizontal_span(child.bounds));
+                staged_bounds.push(child.bounds);
+                children.push(child);
+                any_child = true;
+            }
+            offset = offset
+                .wrapping_add(2)
+                .wrapping_add(bootstrap.random.next_int_bound(5)?);
+        }
+    }
+
+    if any_child {
+        let mut branch_context = VillageRoadBranchContext {
+            root_bounds,
+            road_queue,
+            occupied_bounds,
+            staged_bounds,
+            roads_added: &mut roads_added,
+            random: &mut bootstrap.random,
+            structure_size: bootstrap.size,
+            biome_allowed,
+        };
+        if branch_context.random.next_int_bound(3)? > 0 {
+            append_village_road_branch(selected_road, false, &mut branch_context)?;
+        }
+        if branch_context.random.next_int_bound(3)? > 0 {
+            append_village_road_branch(selected_road, true, &mut branch_context)?;
+        }
+    }
+
+    Ok(VillageRoadExpansion {
+        selected_queue_index,
+        selected_road,
+        children,
+        roads_added,
+    })
+}
+
+fn village_road_side_anchor(road: VillageStartPiece, side: usize, offset: i32) -> VillageRoadSite {
+    let bounds = road.bounds;
+    match (road.direction, side) {
+        (0 | 2, 0) => VillageRoadSite {
+            x: bounds.min_x.wrapping_sub(1),
+            y: bounds.min_y,
+            z: bounds.min_z.wrapping_add(offset),
+            direction: 1,
+            depth: road.depth.wrapping_add(1),
+        },
+        (0 | 2, 1) => VillageRoadSite {
+            x: bounds.max_x.wrapping_add(1),
+            y: bounds.min_y,
+            z: bounds.min_z.wrapping_add(offset),
+            direction: 3,
+            depth: road.depth.wrapping_add(1),
+        },
+        (1 | 3, 0) => VillageRoadSite {
+            x: bounds.min_x.wrapping_add(offset),
+            y: bounds.min_y,
+            z: bounds.min_z.wrapping_sub(1),
+            direction: 2,
+            depth: road.depth.wrapping_add(1),
+        },
+        (1 | 3, 1) => VillageRoadSite {
+            x: bounds.min_x.wrapping_add(offset),
+            y: bounds.min_y,
+            z: bounds.max_z.wrapping_add(1),
+            direction: 0,
+            depth: road.depth.wrapping_add(1),
+        },
+        _ => unreachable!("a Village road side uses one of two sides and four facings"),
+    }
+}
+
+fn choose_village_road_component(
+    site: VillageRoadSite,
+    context: &mut VillagePieceFactoryContext<'_>,
+    weights: &mut Vec<VillagePieceWeight>,
+    previous_piece: &mut Option<VillagePieceClass>,
+) -> Result<Option<VillageExpandedPiece>, VillageRoadExpansionError> {
+    let Some(total_weight) = active_village_total_weight(weights) else {
+        return Ok(None);
+    };
+
+    for _ in 0..VILLAGE_PIECE_ATTEMPTS {
+        let drawn_ticket = context.random.next_int_bound(total_weight)?;
+        let mut remaining = drawn_ticket;
+        let mut weight_index = 0;
+        while weight_index < weights.len() {
+            let weight = weights[weight_index];
+            remaining = remaining.wrapping_sub(weight.weight);
+            if remaining < 0 {
+                if !village_weight_available(weight)
+                    || (weights.len() > 1 && *previous_piece == Some(weight.piece))
+                {
+                    break;
+                }
+
+                let Some(piece) = construct_village_road_piece(weight.piece, site, context)? else {
+                    weight_index += 1;
+                    continue;
+                };
+
+                weights[weight_index].placed_count =
+                    weights[weight_index].placed_count.wrapping_add(1);
+                if !village_weight_available(weights[weight_index]) {
+                    weights.remove(weight_index);
+                }
+                *previous_piece = Some(weight.piece);
+                return Ok(Some(piece));
+            }
+            weight_index += 1;
+        }
+    }
+
+    Err(VillageRoadExpansionError::UnsupportedFallback)
+}
+
+fn construct_village_road_piece(
+    class: VillagePieceClass,
+    site: VillageRoadSite,
+    context: &mut VillagePieceFactoryContext<'_>,
+) -> Result<Option<VillageExpandedPiece>, VillageRoadExpansionError> {
+    let (width, height, length) = match class {
+        VillagePieceClass::Ahl => (10, 6, 7),
+        VillagePieceClass::Ahe => (7, 4, 9),
+        VillagePieceClass::Ahj => (4, 6, 5),
+        VillagePieceClass::Ahc => (9, 9, 6),
+        _ => return Err(VillageRoadExpansionError::UnsupportedFactory(class)),
+    };
+    let bounds = village_oriented_bounds(
+        site.x,
+        site.y,
+        site.z,
+        width,
+        height,
+        length,
+        site.direction,
+    );
+    if context
+        .occupied_bounds
+        .iter()
+        .chain(context.staged_bounds)
+        .any(|existing| existing.intersects(bounds))
+    {
+        return Ok(None);
+    }
+
+    match class {
+        VillagePieceClass::Ahe => {
+            context.random.next_int_bound(5)?;
+            context.random.next_int_bound(5)?;
+        }
+        VillagePieceClass::Ahj => {
+            context.random.next_boolean();
+            context.random.next_int_bound(3)?;
+        }
+        VillagePieceClass::Ahl | VillagePieceClass::Ahc => {}
+        _ => unreachable!("only supported Village factories reach constructor RNG"),
+    }
+
+    Ok(Some(VillageExpandedPiece {
+        class,
+        direction: site.direction,
+        depth: site.depth,
+        bounds,
+    }))
+}
+
+fn append_village_road_branch(
+    parent: VillageStartPiece,
+    second_branch: bool,
+    context: &mut VillageRoadBranchContext<'_>,
+) -> Result<(), VillageRoadExpansionError> {
+    if parent.depth > context.structure_size.wrapping_add(3) {
+        return Ok(());
+    }
+    let parent_bounds = parent.bounds;
+    let (x, z, direction) = match (parent.direction, second_branch) {
+        (2, false) => (parent_bounds.min_x.wrapping_sub(1), parent_bounds.min_z, 1),
+        (0, false) => (
+            parent_bounds.min_x.wrapping_sub(1),
+            parent_bounds.max_z.wrapping_sub(2),
+            1,
+        ),
+        (3, false) => (
+            parent_bounds.max_x.wrapping_sub(2),
+            parent_bounds.min_z.wrapping_sub(1),
+            2,
+        ),
+        (1, false) => (parent_bounds.min_x, parent_bounds.min_z.wrapping_sub(1), 2),
+        (2, true) => (parent_bounds.max_x.wrapping_add(1), parent_bounds.min_z, 3),
+        (0, true) => (
+            parent_bounds.max_x.wrapping_add(1),
+            parent_bounds.max_z.wrapping_sub(2),
+            3,
+        ),
+        (3, true) => (
+            parent_bounds.max_x.wrapping_sub(2),
+            parent_bounds.max_z.wrapping_add(1),
+            0,
+        ),
+        (1, true) => (parent_bounds.min_x, parent_bounds.max_z.wrapping_add(1), 0),
+        _ => return Err(VillageRoadExpansionError::InvalidQueueEntry),
+    };
+    if x.wrapping_sub(context.root_bounds.min_x).wrapping_abs() > 112
+        || z.wrapping_sub(context.root_bounds.min_z).wrapping_abs() > 112
+    {
+        return Ok(());
+    }
+
+    let mut length = context
+        .random
+        .next_int_bound(3)?
+        .wrapping_add(3)
+        .wrapping_mul(7);
+    while length >= 7 {
+        let bounds = village_oriented_bounds(x, parent_bounds.min_y, z, 3, 3, length, direction);
+        if !context
+            .occupied_bounds
+            .iter()
+            .chain(context.staged_bounds.iter())
+            .any(|existing| existing.intersects(bounds))
+        {
+            if bounds.min_y <= 10 {
+                return Ok(());
+            }
+            let center_x = bounds.min_x.wrapping_add(bounds.max_x) / 2;
+            let center_z = bounds.min_z.wrapping_add(bounds.max_z) / 2;
+            let width = bounds.max_x.wrapping_sub(bounds.min_x);
+            let depth = bounds.max_z.wrapping_sub(bounds.min_z);
+            let radius = width.max(depth) / 2 + 4;
+            if !(context.biome_allowed)(center_x, center_z, radius) {
+                return Ok(());
+            }
+            let road = VillageStartPiece {
+                kind: VillageStartPieceKind::Road,
+                direction,
+                depth: parent.depth,
+                bounds,
+            };
+            context.road_queue.push(road);
+            context.staged_bounds.push(bounds);
+            context.roads_added.push(road);
+            return Ok(());
+        }
+        length = length.wrapping_sub(7);
+    }
+    Ok(())
+}
+
+fn village_bounds_horizontal_span(bounds: VillageBounds) -> i32 {
+    let x_span = bounds.max_x.wrapping_sub(bounds.min_x).wrapping_add(1);
+    let z_span = bounds.max_z.wrapping_sub(bounds.min_z).wrapping_add(1);
+    x_span.max(z_span)
 }
 
 fn first_village_road_bounds(
