@@ -43,6 +43,23 @@ Fixture SHA-256: `29d2255f372681759f84ec29c56643c1b63e9dc95c901922646dae99c95c09
 Full core debug/release tests, strict Clippy, rustfmt, diff hygiene, and the
 PSP-target core check passed.
 
+## 2026-12-09 Village third and fourth queued-road expansions
+
+Added fixtures for the third selection (`BOUND 52`, queue length 3) and fourth
+selection (`BOUND 71`, queue length 2). The third accepts `ahi`, `ahe`, `ahi`,
+and `ahj`; the fourth accepts `ahi` and `ahd`, including its four bounded
+constructor draws, then reaches the single remaining queued road. The fourth
+step queries biome `(-652, 850, 17)`; its callback result is injected as false
+because the captured graph has no corresponding branch road. Java did not
+directly log that callback result, so this remains inferred evidence.
+
+All six road-expansion tests and the full core debug/release suites passed, as
+did strict Clippy, rustfmt/diff checks, and the PSP-target core check. Fixture
+SHA-256 values: third `100337b98092c80f06a33f0393ccbe7b40428efe1f8e55cff77115a0aa548b7a`,
+fourth `4c9b74b70a1a64d158d440af98bf5cd50af3412334aee566592111af6291f64a`.
+Other Village classes and runtime population remain incomplete; no EBOOT or
+playable world changed.
+
 ## 2026-12-09 Village weighted-ticket slice
 
 The detached first-ticket kernel uses the original Java 1.5.2 RNG draw and

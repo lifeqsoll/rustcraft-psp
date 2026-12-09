@@ -197,8 +197,9 @@ For seed `1522013` and source chunk `(-42, 51)`, a pinned-server fixture matches
 the root plus west/east/north/south road boxes, road order, four bounded RNG
 draws, and the following queue-selection draw. The biome query remains an
 injected predicate, and this initial geometry pass does not implement the
-biome source, block placement, or runtime population. The separate expansion
-slice below covers only one queued road and four component factories.
+biome source, block placement, or runtime population. The detached expansion
+slice below now covers four queued roads on this controlled graph; it is not
+complete recursive Village generation.
 
 The first queued-road expansion is now a separate detached slice. For the same
 seed/source, Rust selects the east road, places the `ahl`, `ahe`, `ahj`, and
@@ -217,9 +218,18 @@ The same vector now covers the next queued north road. Its accepted children
 are `ahe`, the `ahf` fallback, `ahi`, and `ahj`; both hidden `nextBoolean`
 draws and the following `nextInt(3)=1` queue selection match the full Java
 trace. The road branch attempted by that expansion shortens against the
-`ahi` component and is rejected before biome lookup. These two road steps now
-have six concrete weighted factories plus the fallback, but no other Village
-classes are implemented and the graph remains detached from runtime.
+`ahi` component and is rejected before biome lookup.
+
+The third queued-road step consumes the saved `BOUND 52` selection, accepts
+`ahi`, `ahe`, `ahi`, and `ahj`, and matches the next queue selection at
+`BOUND 71`. The fourth step consumes that selection and accepts `ahi` and
+`ahd`, including the four constructor draws. It reaches one biome query at
+`(-652, 850)` with radius `17`; the callback is injected as false because the
+captured completed graph contains no branch road there. That callback result
+is inferred from the graph, not directly captured from Java's biome manager.
+Together the four steps exercise six weighted factories plus the `ahf`
+fallback. Other Village classes, full graph behavior, and runtime integration
+remain incomplete.
 
 ## Evidence
 

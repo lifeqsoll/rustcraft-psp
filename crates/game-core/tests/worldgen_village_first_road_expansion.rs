@@ -7,6 +7,8 @@ use rustcraft_core::worldgen::village::{
 
 const JAVA_FIRST_ROAD: &str = include_str!("fixtures/mc152-village-first-road-expansion-v1.tsv");
 const JAVA_SECOND_ROAD: &str = include_str!("fixtures/mc152-village-second-road-expansion-v1.tsv");
+const JAVA_THIRD_ROAD: &str = include_str!("fixtures/mc152-village-third-road-expansion-v1.tsv");
+const JAVA_FOURTH_ROAD: &str = include_str!("fixtures/mc152-village-fourth-road-expansion-v1.tsv");
 
 #[derive(Debug, Eq, PartialEq)]
 struct Piece {
@@ -40,7 +42,7 @@ struct Fixture {
     next_queue_index: i32,
 }
 
-struct SecondFixture {
+struct RoadFixture {
     world_seed: i64,
     source_chunk: ChunkPos,
     size: i32,
@@ -54,6 +56,7 @@ struct SecondFixture {
     next_queue_len: i32,
     next_queue_index: i32,
     biome_calls: usize,
+    biome_queries: Vec<(i32, i32, i32, bool)>,
 }
 
 fn fixture() -> Fixture {
@@ -154,15 +157,16 @@ fn fixture() -> Fixture {
     }
 }
 
-fn second_fixture() -> SecondFixture {
+fn road_fixture(contents: &str) -> RoadFixture {
     let mut case = None;
     let mut selected = None;
     let mut pieces = Vec::new();
     let mut random_events = Vec::new();
     let mut next = None;
     let mut biome_calls = None;
+    let mut biome_queries = Vec::new();
 
-    for line in JAVA_SECOND_ROAD
+    for line in contents
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
@@ -211,20 +215,29 @@ fn second_fixture() -> SecondFixture {
                 assert_eq!(fields.len(), 2, "fixture row: {line}");
                 biome_calls = Some(fields[1].parse().unwrap());
             }
-            other => panic!("unexpected second-road fixture row {other}"),
+            "BIOME" => {
+                assert_eq!(fields.len(), 5, "fixture row: {line}");
+                biome_queries.push((
+                    fields[1].parse().unwrap(),
+                    fields[2].parse().unwrap(),
+                    fields[3].parse().unwrap(),
+                    fields[4].parse().unwrap(),
+                ));
+            }
+            other => panic!("unexpected road fixture row {other}"),
         }
     }
 
-    let (world_seed, source_chunk, size) = case.expect("second fixture CASE row");
+    let (world_seed, source_chunk, size) = case.expect("road fixture CASE row");
     let (
         selected_queue_len,
         selected_queue_index,
         selected_class,
         selected_direction,
         selected_bounds,
-    ) = selected.expect("second fixture SELECT row");
-    let (next_queue_len, next_queue_index) = next.expect("second fixture NEXT row");
-    SecondFixture {
+    ) = selected.expect("road fixture SELECT row");
+    let (next_queue_len, next_queue_index) = next.expect("road fixture NEXT row");
+    RoadFixture {
         world_seed,
         source_chunk,
         size,
@@ -237,7 +250,8 @@ fn second_fixture() -> SecondFixture {
         random_events,
         next_queue_len,
         next_queue_index,
-        biome_calls: biome_calls.expect("second fixture BIOME_CALLS row"),
+        biome_calls: biome_calls.expect("road fixture BIOME_CALLS row"),
+        biome_queries,
     }
 }
 
@@ -494,7 +508,7 @@ fn rejected_continuation_biome_does_not_enqueue_a_road_or_consume_rng() {
 
 #[test]
 fn second_queued_road_expansion_matches_java_fallback_and_rng() {
-    let fixture = second_fixture();
+    let fixture = road_fixture(JAVA_SECOND_ROAD);
     let mut bootstrap = village_start_bootstrap(
         fixture.world_seed,
         fixture.source_chunk.x,
@@ -603,5 +617,222 @@ fn second_queued_road_expansion_matches_java_fallback_and_rng() {
             .unwrap(),
         fixture.next_queue_index,
         "the second expansion must leave Java RNG at the next queue boundary"
+    );
+}
+
+#[test]
+fn third_queued_road_expansion_matches_java_children_and_rng() {
+    let fixture = road_fixture(JAVA_THIRD_ROAD);
+    let mut bootstrap = village_start_bootstrap(
+        fixture.world_seed,
+        fixture.source_chunk.x,
+        fixture.source_chunk.z,
+        fixture.size,
+    )
+    .unwrap();
+    let geometry =
+        village_start_geometry(fixture.source_chunk, &mut bootstrap, |_, _, _| true).unwrap();
+    let mut queue: Vec<_> = geometry
+        .pieces
+        .iter()
+        .copied()
+        .filter(|piece| piece.kind == VillageStartPieceKind::Road)
+        .collect();
+    let mut occupied: Vec<_> = geometry.pieces.iter().map(|piece| piece.bounds).collect();
+    let root_bounds = geometry.pieces[0].bounds;
+    let mut previous_piece = None;
+    for _ in 0..2 {
+        expand_village_road_once(
+            &mut queue,
+            &mut occupied,
+            root_bounds,
+            &mut bootstrap,
+            &mut previous_piece,
+            |_, _, _| true,
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    let mut replay = bootstrap.random;
+    let mut biome_calls = 0;
+    let expansion = expand_village_road_once(
+        &mut queue,
+        &mut occupied,
+        root_bounds,
+        &mut bootstrap,
+        &mut previous_piece,
+        |_, _, _| {
+            biome_calls += 1;
+            true
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(fixture.selected_queue_len, 3);
+    assert_eq!(fixture.selected_class, "ahn");
+    assert_eq!(expansion.selected_queue_index, fixture.selected_queue_index);
+    assert_eq!(
+        expansion.selected_road.direction,
+        fixture.selected_direction
+    );
+    assert_eq!(
+        expansion.selected_road.bounds,
+        bounds(fixture.selected_bounds)
+    );
+    let actual: Vec<_> = expansion
+        .children
+        .iter()
+        .map(|piece| Piece {
+            class: piece.class.java_class_id().to_owned(),
+            direction: piece.direction,
+            depth: piece.depth,
+            bounds: [
+                piece.bounds.min_x,
+                piece.bounds.min_y,
+                piece.bounds.min_z,
+                piece.bounds.max_x,
+                piece.bounds.max_y,
+                piece.bounds.max_z,
+            ],
+        })
+        .collect();
+    assert_eq!(actual, fixture.pieces);
+    assert!(expansion.roads_added.is_empty());
+    assert_eq!(biome_calls, fixture.biome_calls);
+    assert_eq!(queue.len() as i32, fixture.next_queue_len);
+
+    for event in fixture.random_events {
+        match event {
+            RandomEvent::Bounded { bound, value } => {
+                assert_eq!(replay.next_int_bound(bound).unwrap(), value);
+            }
+            RandomEvent::Boolean => {
+                replay.next_boolean();
+            }
+        }
+    }
+    assert_eq!(
+        replay.next_int_bound(fixture.next_queue_len).unwrap(),
+        fixture.next_queue_index
+    );
+    assert_eq!(
+        bootstrap
+            .random
+            .next_int_bound(fixture.next_queue_len)
+            .unwrap(),
+        fixture.next_queue_index,
+        "the third expansion must leave Java RNG at the next queue boundary"
+    );
+}
+
+#[test]
+fn fourth_queued_road_expansion_matches_ahd_factory_and_rng() {
+    let fixture = road_fixture(JAVA_FOURTH_ROAD);
+    let mut bootstrap = village_start_bootstrap(
+        fixture.world_seed,
+        fixture.source_chunk.x,
+        fixture.source_chunk.z,
+        fixture.size,
+    )
+    .unwrap();
+    let geometry =
+        village_start_geometry(fixture.source_chunk, &mut bootstrap, |_, _, _| true).unwrap();
+    let mut queue: Vec<_> = geometry
+        .pieces
+        .iter()
+        .copied()
+        .filter(|piece| piece.kind == VillageStartPieceKind::Road)
+        .collect();
+    let mut occupied: Vec<_> = geometry.pieces.iter().map(|piece| piece.bounds).collect();
+    let root_bounds = geometry.pieces[0].bounds;
+    let mut previous_piece = None;
+    for _ in 0..3 {
+        expand_village_road_once(
+            &mut queue,
+            &mut occupied,
+            root_bounds,
+            &mut bootstrap,
+            &mut previous_piece,
+            |_, _, _| true,
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    let mut replay = bootstrap.random;
+    let mut biome_calls = 0;
+    let mut biome_queries = Vec::new();
+    let expansion = expand_village_road_once(
+        &mut queue,
+        &mut occupied,
+        root_bounds,
+        &mut bootstrap,
+        &mut previous_piece,
+        |x, z, radius| {
+            biome_calls += 1;
+            biome_queries.push((x, z, radius, false));
+            false
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(fixture.selected_queue_len, 2);
+    assert_eq!(fixture.selected_class, "ahn");
+    assert_eq!(expansion.selected_queue_index, fixture.selected_queue_index);
+    assert_eq!(
+        expansion.selected_road.direction,
+        fixture.selected_direction
+    );
+    assert_eq!(
+        expansion.selected_road.bounds,
+        bounds(fixture.selected_bounds)
+    );
+    let actual: Vec<_> = expansion
+        .children
+        .iter()
+        .map(|piece| Piece {
+            class: piece.class.java_class_id().to_owned(),
+            direction: piece.direction,
+            depth: piece.depth,
+            bounds: [
+                piece.bounds.min_x,
+                piece.bounds.min_y,
+                piece.bounds.min_z,
+                piece.bounds.max_x,
+                piece.bounds.max_y,
+                piece.bounds.max_z,
+            ],
+        })
+        .collect();
+    assert_eq!(actual, fixture.pieces);
+    assert!(expansion.roads_added.is_empty());
+    assert_eq!(biome_calls, fixture.biome_calls);
+    assert_eq!(biome_queries, fixture.biome_queries);
+    assert_eq!(queue.len() as i32, fixture.next_queue_len);
+
+    for event in fixture.random_events {
+        match event {
+            RandomEvent::Bounded { bound, value } => {
+                assert_eq!(replay.next_int_bound(bound).unwrap(), value);
+            }
+            RandomEvent::Boolean => {
+                replay.next_boolean();
+            }
+        }
+    }
+    assert_eq!(
+        replay.next_int_bound(fixture.next_queue_len).unwrap(),
+        fixture.next_queue_index
+    );
+    assert_eq!(
+        bootstrap
+            .random
+            .next_int_bound(fixture.next_queue_len)
+            .unwrap(),
+        fixture.next_queue_index,
+        "the fourth expansion must leave Java RNG at the next queue boundary"
     );
 }

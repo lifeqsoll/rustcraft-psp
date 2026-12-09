@@ -1,0 +1,29 @@
+# Derived from the verified Java 1.5.2 full start trace and component bytecode.
+# Full trace: .agent-private/oracle/1.5.2/worldgen-population/village-start-preground-20261209-r2/oracle-trace.tsv
+CASE 1522013 -42 51 0
+SELECT 2 1 ahn 0 -669 74 824 -667 76 851
+PIECE ahi 1 1 -674 74 826 -670 79 830
+PIECE ahd 1 1 -678 74 837 -670 77 849
+NEXT 1 0
+BIOME_CALLS 1
+BIOME -652 850 17 false
+DRAW 2 1
+DRAW 5 2
+DRAW 7 0
+BOOL
+DRAW 5 4
+DRAW 3 0
+DRAW 5 3
+DRAW 5 2
+DRAW 5 1
+DRAW 5 3
+DRAW 5 0
+DRAW 5 4
+DRAW 5 0
+DRAW 5 4
+DRAW 5 3
+DRAW 5 4
+DRAW 3 2
+DRAW 3 0
+DRAW 3 2
+DRAW 3 1
