@@ -16,9 +16,12 @@ pub mod population;
 pub mod structure;
 pub mod terrain;
 pub mod tree;
+pub mod village;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+
+use crate::world::ChunkPos;
 
 const MAX_BIOME_AREA: usize = 65_536;
 const JAVA_LAYER_MULTIPLIER: i64 = 6_364_136_223_846_793_005;
@@ -130,6 +133,22 @@ impl BiomeSource {
         source.noise_root.set_world_seed(seed);
         source.block_root.set_world_seed(seed);
         source
+    }
+
+    /// Checks the 1.5.2 village biome whitelist at a chunk center.
+    ///
+    /// The original `WorldChunkManager.areBiomesViable` query uses the
+    /// generation-resolution biome layer after shifting block coordinates
+    /// right by two, even when its radius is zero. Village candidates are
+    /// allowed only in plains and desert (legacy IDs 1 and 2).
+    pub fn is_village_biome_at_chunk(
+        &mut self,
+        chunk: ChunkPos,
+    ) -> Result<bool, BiomeGenerationError> {
+        let block_x = chunk.x.wrapping_mul(16).wrapping_add(8);
+        let block_z = chunk.z.wrapping_mul(16).wrapping_add(8);
+        let biome = self.biome_ids(BiomeQuery::Noise, block_x >> 2, block_z >> 2, 1, 1)?[0];
+        Ok(matches!(i32::from(biome), PLAINS | DESERT))
     }
 
     /// Returns row-major biome IDs for a signed-coordinate rectangle.

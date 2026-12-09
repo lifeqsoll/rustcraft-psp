@@ -1,5 +1,18 @@
 # RustCraft PSP status
 
+## 2026-12-09 Village candidate oracle slice
+
+The detached Rust Village candidate kernel matches 16,641 Java 1.5.2 server
+source-coordinate cases for seed `1522013`, including negative spacing regions,
+candidate coordinates, the plains/desert generation-biome whitelist, and the
+independent structure-source RNG state after its skip draw. The scan's one
+accepted candidate is chunk `(-42, 51)`. Debug/release `rustcraft-core`, strict
+Clippy, formatting, and the pinned PSP core target check passed. This is only
+candidate selection: Village starts/topology, map lifecycle, placement,
+runtime population, EBOOT behavior, PPSSPP, and physical PSP behavior remain
+unverified or incomplete. Evidence: `.agent-private/runs/worldgen-village-candidates-20261209-r1/validation.json`;
+public fixture: `crates/game-core/tests/fixtures/mc152-village-candidates-v1.tsv`.
+
 ## 2026-12-09 population readiness barrier
 
 `ChunkStore` now exposes an allocation-free query for the 1.5.2 population

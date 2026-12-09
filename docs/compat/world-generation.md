@@ -147,6 +147,14 @@ change the playable world or current PSP EBOOT. Structures, dungeon attempts,
 the remaining biome decoration and snow/ice stages, saved population state,
 and population-aware streaming remain incomplete.
 
+The Village source-candidate kernel now matches the pinned Java 1.5.2 server
+over 16,641 source coordinates for seed `1522013`, including negative spacing
+regions. It reproduces the 32-chunk region mapping, 8-chunk minimum separation,
+seeded candidate selection, and the plains/desert biome gate using the same
+generation-resolution biome lookup. The scan contains one accepted candidate
+at `(-42, 51)`. This does not construct Village starts or pieces, update the
+Java structure map, place blocks/entities, or affect runtime generation.
+
 ## Evidence
 
 - Private pinned-server mapping, bytecode, and oracle records are kept under
@@ -161,7 +169,8 @@ and population-aware streaming remain incomplete.
   `mc152-mineshaft-rooms-v1.tsv`, `mc152-mineshaft-corridors-v1.tsv`,
   `mc152-mineshaft-stairs-v1.tsv`, `mc152-mineshaft-crossings-v1.tsv`,
   `mc152-mineshaft-corridor-entities-v1.tsv`, and
-  `mc152-mineshaft-feature-place-v1.tsv`.
+  `mc152-mineshaft-feature-place-v1.tsv`, and
+  `mc152-village-candidates-v1.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
@@ -180,9 +189,12 @@ ordering model now have scoped oracle fixtures. The allocation-free 2×2
 destination readiness query also exists, but runtime map reconstruction is
 still detached; the seed-3 route does not exercise tree bins, and the filesystem
 provider was not traced end-to-end. The next missing structure in the original
-population call order is Village, followed by Stronghold and Temple. Build
-their Java candidate/start fixtures and exact start generation before wiring
-them into the shared-RNG transaction. Do not persist `TerrainPopulated=true`
+population call order is Village, followed by Stronghold and Temple. Village
+candidate spacing and its Plains/Desert gate now have a detached oracle
+fixture; build the Village start/topology, then the later structures, before
+wiring them into the shared-RNG transaction. Do not persist `TerrainPopulated=true`
 until the village, stronghold, temple, lake, dungeon, biome-decoration, and
-snow/ice calls and their persistence effects run in original order. Add the
-rare golden-apple loot trace before final compatibility gates.
+snow/ice calls and their persistence effects run in original order. Village
+candidate spacing and biome eligibility now have a detached oracle slice; next
+construct and verify the original Village start lifecycle and topology. Add
+the rare golden-apple loot trace before final compatibility gates.
