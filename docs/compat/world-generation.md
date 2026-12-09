@@ -155,6 +155,14 @@ generation-resolution biome lookup. The scan contains one accepted candidate
 at `(-42, 51)`. This does not construct Village starts or pieces, update the
 Java structure map, place blocks/entities, or affect runtime generation.
 
+The next Village-start prerequisite is its weighted piece registry. Rust now
+reproduces the nine registered class IDs, each size-dependent inclusive count
+range, and removal of entries whose rolled maximum is zero. A standalone
+oracle compares 35 seed/size pairs (294 surviving weight rows) and the Java
+RNG state after all rolls. This still does not choose or construct village
+components; the captured live-server start trace is only a private reference
+for that next stage.
+
 ## Evidence
 
 - Private pinned-server mapping, bytecode, and oracle records are kept under

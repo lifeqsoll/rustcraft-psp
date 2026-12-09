@@ -1,5 +1,14 @@
 # RustCraft PSP status
 
+## 2026-12-09 Village piece-weight table
+
+The detached `village_piece_weights` kernel now reproduces all nine registered
+component classes, Java's inclusive size-based count draws, zero-limit
+filtering, and final RNG state. Its Java 1.5.2 fixture covers 35 seed/size
+pairs and 294 surviving entries. Four focused tests, full core debug/release,
+strict Clippy, rustfmt, diff checks, and the pinned PSP core-target check pass.
+This does not choose or instantiate pieces and does not alter runtime worlds.
+
 ## 2026-12-09 Village candidate oracle slice
 
 The detached Rust Village candidate kernel matches 16,641 Java 1.5.2 server

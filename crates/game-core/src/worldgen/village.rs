@@ -1,6 +1,8 @@
 //! Exact 1.5.2 VillageStructure source-chunk candidate selection.
 
-use crate::java_compat::JavaRandom;
+use alloc::vec::Vec;
+
+use crate::java_compat::{JavaRandom, JavaRandomError};
 use crate::world::ChunkPos;
 
 const VILLAGE_GRID_DISTANCE: i32 = 32;
@@ -21,6 +23,123 @@ pub struct VillageStartCandidate {
     pub biome_allowed: bool,
     /// Whether the supplied source chunk is the selected, biome-valid start.
     pub is_start_chunk: bool,
+}
+
+/// One entry in the 1.5.2 village component-weight list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VillagePieceWeight {
+    /// Obfuscated class identifier in the verified 1.5.2 server.
+    pub piece: VillagePieceClass,
+    /// Relative selection weight used by the component planner.
+    pub weight: i32,
+    /// Number of instances placed so far; starts at zero.
+    pub placed_count: i32,
+    /// Maximum count rolled for this village size.
+    pub max_count: i32,
+}
+
+/// Component classes registered by the original 1.5.2 VillagePieces table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VillagePieceClass {
+    Ahi,
+    Ahk,
+    Ahc,
+    Ahj,
+    Ahh,
+    Ahd,
+    Ahe,
+    Ahl,
+    Aho,
+}
+
+impl VillagePieceClass {
+    /// Returns the original class identifier for fixture comparisons.
+    pub const fn java_class_id(self) -> &'static str {
+        match self {
+            Self::Ahi => "ahi",
+            Self::Ahk => "ahk",
+            Self::Ahc => "ahc",
+            Self::Ahj => "ahj",
+            Self::Ahh => "ahh",
+            Self::Ahd => "ahd",
+            Self::Ahe => "ahe",
+            Self::Ahl => "ahl",
+            Self::Aho => "aho",
+        }
+    }
+}
+
+/// Creates the 1.5.2 village component weights and consumes their size rolls.
+///
+/// The class order and inclusive count ranges follow `ahb.a(Random, size)`.
+/// Entries whose rolled maximum is zero are removed after all nine RNG draws,
+/// matching Java's list construction and filtering order.
+pub fn village_piece_weights(
+    random: &mut JavaRandom,
+    size: i32,
+) -> Result<Vec<VillagePieceWeight>, JavaRandomError> {
+    let definitions = [
+        (
+            VillagePieceClass::Ahi,
+            4,
+            size.wrapping_add(2),
+            size.wrapping_mul(2).wrapping_add(4),
+        ),
+        (VillagePieceClass::Ahk, 20, size, size.wrapping_add(1)),
+        (VillagePieceClass::Ahc, 20, size, size.wrapping_add(2)),
+        (
+            VillagePieceClass::Ahj,
+            3,
+            size.wrapping_add(2),
+            size.wrapping_mul(3).wrapping_add(5),
+        ),
+        (VillagePieceClass::Ahh, 15, size, size.wrapping_add(2)),
+        (
+            VillagePieceClass::Ahd,
+            3,
+            size.wrapping_add(1),
+            size.wrapping_add(4),
+        ),
+        (
+            VillagePieceClass::Ahe,
+            3,
+            size.wrapping_add(2),
+            size.wrapping_mul(2).wrapping_add(4),
+        ),
+        (VillagePieceClass::Ahl, 15, 0, size.wrapping_add(1)),
+        (
+            VillagePieceClass::Aho,
+            8,
+            size,
+            size.wrapping_mul(2).wrapping_add(3),
+        ),
+    ];
+
+    let mut weights = Vec::with_capacity(definitions.len());
+    for (piece, weight, minimum, maximum) in definitions {
+        let max_count = random_inclusive(random, minimum, maximum)?;
+        if max_count != 0 {
+            weights.push(VillagePieceWeight {
+                piece,
+                weight,
+                placed_count: 0,
+                max_count,
+            });
+        }
+    }
+    Ok(weights)
+}
+
+fn random_inclusive(
+    random: &mut JavaRandom,
+    minimum: i32,
+    maximum: i32,
+) -> Result<i32, JavaRandomError> {
+    if minimum >= maximum {
+        return Ok(minimum);
+    }
+    let bound = maximum.wrapping_sub(minimum).wrapping_add(1);
+    Ok(minimum.wrapping_add(random.next_int_bound(bound)?))
 }
 
 /// Reproduces `VillageStructure.canSpawnAt` for a known biome query result.
