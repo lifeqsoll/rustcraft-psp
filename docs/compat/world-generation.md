@@ -227,9 +227,13 @@ The third queued-road step consumes the saved `BOUND 52` selection, accepts
 `(-652, 850)` with radius `17`; the callback is injected as false because the
 captured completed graph contains no branch road there. That callback result
 is inferred from the graph, not directly captured from Java's biome manager.
-Together the four steps exercise six weighted factories plus the `ahf`
-fallback. Other Village classes, full graph behavior, and runtime integration
-remain incomplete.
+The fifth queue entry (`BOUND 90 = nextInt(1)=0`) drains the last road without
+adding a piece or making a biome query. Its 13 offset draws match through
+`BOUND 103`, and the next Java draw (`BOUND 104 = nextInt(14)=9`) begins
+vertical alignment. These five steps match the 20-piece pre-ground graph for
+this one seed/source vector and exercise six weighted factories plus the
+`ahf` fallback. Other Village classes and seeds, direct biome-source results,
+ground alignment, terrain placement, and runtime population remain incomplete.
 
 ## Evidence
 
@@ -250,7 +254,11 @@ remain incomplete.
   `mc152-village-weighted-tickets-v1.tsv`,
   `mc152-village-start-bootstrap-v1.tsv`, and
   `mc152-village-start-root-roads-v1.tsv`, and
-  `mc152-village-first-road-expansion-v1.tsv`.
+  `mc152-village-first-road-expansion-v1.tsv`,
+  `mc152-village-second-road-expansion-v1.tsv`,
+  `mc152-village-third-road-expansion-v1.tsv`,
+  `mc152-village-fourth-road-expansion-v1.tsv`, and
+  `mc152-village-fifth-road-expansion-v1.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
@@ -270,12 +278,13 @@ destination readiness query also exists, but runtime map reconstruction is
 still detached; the seed-3 route does not exercise tree bins, and the filesystem
 provider was not traced end-to-end. The next missing structure in the original
 population call order is Village, followed by Stronghold and Temple. Village
-candidate spacing and its Plains/Desert gate now have a detached oracle
-fixture; continue the Village graph from the third queued road in the preserved
-full Java trace, add the remaining component factories, and only then build its
-terrain-placement path. After the Village lifecycle is verified, implement the
-later structures before wiring the full population order into the shared-RNG
-transaction. Do not persist `TerrainPopulated=true` until the village,
+candidate spacing and its Plains/Desert gate now have detached oracle
+fixtures; five road expansions match one 20-piece pre-ground Java vector.
+Continue with the Village start's vertical height alignment and directly
+verify the inferred branch biome result. Then add the remaining component
+factories and terrain-placement path. After the Village lifecycle is verified,
+implement the later structures before wiring the full population order into
+the shared-RNG transaction. Do not persist `TerrainPopulated=true` until the village,
 stronghold, temple, lake, dungeon, biome-decoration, and snow/ice calls and
 their persistence effects run in original order. Add the rare golden-apple
 loot trace before final compatibility gates.

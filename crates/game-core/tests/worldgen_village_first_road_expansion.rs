@@ -9,6 +9,7 @@ const JAVA_FIRST_ROAD: &str = include_str!("fixtures/mc152-village-first-road-ex
 const JAVA_SECOND_ROAD: &str = include_str!("fixtures/mc152-village-second-road-expansion-v1.tsv");
 const JAVA_THIRD_ROAD: &str = include_str!("fixtures/mc152-village-third-road-expansion-v1.tsv");
 const JAVA_FOURTH_ROAD: &str = include_str!("fixtures/mc152-village-fourth-road-expansion-v1.tsv");
+const JAVA_FIFTH_ROAD: &str = include_str!("fixtures/mc152-village-fifth-road-expansion-v1.tsv");
 
 #[derive(Debug, Eq, PartialEq)]
 struct Piece {
@@ -57,6 +58,7 @@ struct RoadFixture {
     next_queue_index: i32,
     biome_calls: usize,
     biome_queries: Vec<(i32, i32, i32, bool)>,
+    following_draw: Option<(i32, i32)>,
 }
 
 fn fixture() -> Fixture {
@@ -165,6 +167,7 @@ fn road_fixture(contents: &str) -> RoadFixture {
     let mut next = None;
     let mut biome_calls = None;
     let mut biome_queries = Vec::new();
+    let mut following_draw = None;
 
     for line in contents
         .lines()
@@ -215,6 +218,14 @@ fn road_fixture(contents: &str) -> RoadFixture {
                 assert_eq!(fields.len(), 2, "fixture row: {line}");
                 biome_calls = Some(fields[1].parse().unwrap());
             }
+            "EMPTY" => {
+                assert_eq!(fields.len(), 2, "fixture row: {line}");
+                next = Some((fields[1].parse().unwrap(), -1));
+            }
+            "TAIL" => {
+                assert_eq!(fields.len(), 3, "fixture row: {line}");
+                following_draw = Some((fields[1].parse().unwrap(), fields[2].parse().unwrap()));
+            }
             "BIOME" => {
                 assert_eq!(fields.len(), 5, "fixture row: {line}");
                 biome_queries.push((
@@ -236,7 +247,7 @@ fn road_fixture(contents: &str) -> RoadFixture {
         selected_direction,
         selected_bounds,
     ) = selected.expect("road fixture SELECT row");
-    let (next_queue_len, next_queue_index) = next.expect("road fixture NEXT row");
+    let (next_queue_len, next_queue_index) = next.expect("road fixture NEXT or EMPTY row");
     RoadFixture {
         world_seed,
         source_chunk,
@@ -252,6 +263,7 @@ fn road_fixture(contents: &str) -> RoadFixture {
         next_queue_index,
         biome_calls: biome_calls.expect("road fixture BIOME_CALLS row"),
         biome_queries,
+        following_draw,
     }
 }
 
@@ -834,5 +846,94 @@ fn fourth_queued_road_expansion_matches_ahd_factory_and_rng() {
             .unwrap(),
         fixture.next_queue_index,
         "the fourth expansion must leave Java RNG at the next queue boundary"
+    );
+}
+
+#[test]
+fn fifth_queued_road_drains_without_more_pieces_and_matches_alignment_rng() {
+    let fixture = road_fixture(JAVA_FIFTH_ROAD);
+    let mut bootstrap = village_start_bootstrap(
+        fixture.world_seed,
+        fixture.source_chunk.x,
+        fixture.source_chunk.z,
+        fixture.size,
+    )
+    .unwrap();
+    let geometry =
+        village_start_geometry(fixture.source_chunk, &mut bootstrap, |_, _, _| true).unwrap();
+    let mut queue: Vec<_> = geometry
+        .pieces
+        .iter()
+        .copied()
+        .filter(|piece| piece.kind == VillageStartPieceKind::Road)
+        .collect();
+    let mut occupied: Vec<_> = geometry.pieces.iter().map(|piece| piece.bounds).collect();
+    let root_bounds = geometry.pieces[0].bounds;
+    let mut previous_piece = None;
+    for step in 0..4 {
+        expand_village_road_once(
+            &mut queue,
+            &mut occupied,
+            root_bounds,
+            &mut bootstrap,
+            &mut previous_piece,
+            |_, _, _| step != 3,
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    let mut replay = bootstrap.random;
+    let mut biome_calls = 0;
+    let expansion = expand_village_road_once(
+        &mut queue,
+        &mut occupied,
+        root_bounds,
+        &mut bootstrap,
+        &mut previous_piece,
+        |_, _, _| {
+            biome_calls += 1;
+            false
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(fixture.selected_queue_len, 1);
+    assert_eq!(fixture.selected_class, "ahn");
+    assert_eq!(expansion.selected_queue_index, fixture.selected_queue_index);
+    assert_eq!(
+        expansion.selected_road.direction,
+        fixture.selected_direction
+    );
+    assert_eq!(
+        expansion.selected_road.bounds,
+        bounds(fixture.selected_bounds)
+    );
+    assert!(expansion.children.is_empty());
+    assert!(expansion.roads_added.is_empty());
+    assert_eq!(biome_calls, fixture.biome_calls);
+    assert!(queue.is_empty());
+    assert_eq!(fixture.next_queue_len, 0);
+    assert_eq!(fixture.next_queue_index, -1);
+
+    for event in fixture.random_events {
+        match event {
+            RandomEvent::Bounded { bound, value } => {
+                assert_eq!(replay.next_int_bound(bound).unwrap(), value);
+            }
+            RandomEvent::Boolean => {
+                replay.next_boolean();
+            }
+        }
+    }
+    let (tail_bound, tail_value) = fixture
+        .following_draw
+        .expect("the first height-alignment draw follows the final road");
+    assert_eq!(replay.next_int_bound(tail_bound).unwrap(), tail_value);
+    assert_eq!(
+        bootstrap.random.next_int_bound(tail_bound).unwrap(),
+        tail_value,
+        "the fifth expansion must leave Java RNG at height alignment"
     );
 }

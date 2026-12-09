@@ -60,6 +60,21 @@ fourth `4c9b74b70a1a64d158d440af98bf5cd50af3412334aee566592111af6291f64a`.
 Other Village classes and runtime population remain incomplete; no EBOOT or
 playable world changed.
 
+## 2026-12-10 Village fifth queued-road expansion
+
+The final queued road is selected at `BOUND 90 = nextInt(1)=0`. It produces no
+component or branch road, performs no biome query, and drains the queue. Its 13
+`nextInt(5)` offset draws match the saved full Java trace through `BOUND 103`;
+the following draw `BOUND 104 = nextInt(14)=9` matches the transition to
+vertical alignment. This closes the five road steps for one pinned 20-piece
+pre-ground graph only. Height alignment, broader seeds/sizes, direct biome
+verification, terrain placement, and runtime population remain incomplete.
+
+All seven road-expansion tests and full core debug/release suites passed, as
+did strict Clippy, rustfmt/diff checks, and the PSP-target core check. Fixture
+SHA-256: `a7c1948c6293caa8f0217c59feabb4655533a9770b2624b3c6e843fae385e7fd`.
+No EBOOT or playable-world code changed.
+
 ## 2026-12-09 Village weighted-ticket slice
 
 The detached first-ticket kernel uses the original Java 1.5.2 RNG draw and
