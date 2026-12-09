@@ -1,5 +1,18 @@
 # RustCraft PSP status
 
+## 2026-12-09 population readiness barrier
+
+`ChunkStore` now exposes an allocation-free query for the 1.5.2 population
+2×2 area in target/east/south/southeast order. It waits until all four chunks
+have block data, accepts already-ready neighbors, and rejects chunks that are
+still requested, loading, generating, or failed. Four host tests cover missing
+and not-yet-published chunks, signed coordinates, handle order, ready neighbors,
+and loading rejection. Full `rustcraft-core` debug/release suites, strict
+Clippy, formatting, diff checks, and the pinned PSP core target check passed.
+This does not execute population features or mark chunks populated; there is
+still no runtime population queue, and the EBOOT/PPSSPP/hardware build is
+unchanged.
+
 ## 2026-12-09 streamed mineshaft map-order slice
 
 Source commit [`d3a6193ac7b48cf81c8e565d200b661a2b0ad037`](https://github.com/lifeqsoll/rustcraft-psp/commit/d3a6193ac7b48cf81c8e565d200b661a2b0ad037) adds a route fixture for the detached Java 8 mineshaft start map. It replays a radius-two seed-3 window followed by 100 one-chunk shifts east, south, west, and north. The original server's mapped `ServerChunkCache` bytecode calls `placeStructures` after Anvil reads; the Overworld generator then scans mineshaft starts. The Java oracle covers all 2,025 stream loads, including 25 reloads of old coordinates, and matches the six map snapshots from the unique-coordinate trace: 61 starts, capacity 128, maximum bin length 3, no tree bins in this bounded case. Rust reproduces the load order, source-window scans, insertions, and `HashMap.values()` iteration for each checkpoint.

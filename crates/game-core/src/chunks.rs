@@ -1162,6 +1162,62 @@ impl ChunkStore {
         Ok(self.chunk(handle)?.lifecycle)
     }
 
+    /// Resolves the 2×2 chunk area required by the 1.5.2 population callback.
+    ///
+    /// The returned order is target, east, south, southeast. A chunk is
+    /// eligible once generation has published its block data; already-lit or
+    /// ready neighbors also qualify because their contents are resident. The
+    /// caller must still stage the complete ordered feature transaction before
+    /// marking the target populated.
+    pub fn population_chunk_square(
+        &self,
+        target: ChunkPos,
+    ) -> Result<Option<[ChunkHandle; 4]>, ChunkError> {
+        let east_x = target
+            .x
+            .checked_add(1)
+            .ok_or(ChunkError::ChunkCoordinateOutOfRange)?;
+        let south_z = target
+            .z
+            .checked_add(1)
+            .ok_or(ChunkError::ChunkCoordinateOutOfRange)?;
+        let positions = [
+            target,
+            ChunkPos::new(east_x, target.z),
+            ChunkPos::new(target.x, south_z),
+            ChunkPos::new(east_x, south_z),
+        ];
+
+        let mut handles = [None; 4];
+        for (index, position) in positions.into_iter().enumerate() {
+            position
+                .block_origin()
+                .map_err(|_| ChunkError::ChunkCoordinateOutOfRange)?;
+            let Some(slot_index) = self.find_chunk_slot(position) else {
+                return Ok(None);
+            };
+            let chunk = self.chunks[slot_index]
+                .chunk
+                .as_ref()
+                .ok_or(ChunkError::ChunkNotResident)?;
+            if !matches!(
+                chunk.lifecycle,
+                ChunkLifecycle::AwaitingPopulation
+                    | ChunkLifecycle::Lighting
+                    | ChunkLifecycle::MeshPending
+                    | ChunkLifecycle::Ready
+            ) {
+                return Ok(None);
+            }
+            handles[index] = Some(self.handle_for_slot(slot_index));
+        }
+
+        let [Some(target), Some(east), Some(south), Some(southeast)] = handles else {
+            return Err(ChunkError::ChunkNotResident);
+        };
+        Ok(Some([target, east, south, southeast]))
+    }
+
     pub fn advance_lifecycle(
         &mut self,
         handle: ChunkHandle,

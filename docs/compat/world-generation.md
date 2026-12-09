@@ -128,8 +128,14 @@ load call was not instrumented end-to-end.
 In 1.5.2 the structure call clips to `[chunkX*16+8 .. chunkX*16+23]` and the
 matching Z interval, which can touch four block chunks. The original chunk
 population callback waits until the three east/south neighbors are available.
-RustCraft does not yet have that population-ready state or complete ordered
-feature queue, so the new planner is not wired into streamed or saved worlds.
+`ChunkStore::population_chunk_square` now resolves those four handles in
+target/east/south/southeast order without allocating, and reports no result
+until every chunk has published block data. It accepts generated chunks from
+`AwaitingPopulation` onward and rejects missing, requested, loading, generating,
+or failed chunks. This is a readiness primitive only: no feature queue invokes
+it yet, and it does not set `TerrainPopulated` or publish partial population.
+The complete ordered transaction is still not wired into streamed or saved
+worlds.
 
 The lake-stage entry point expects the shared RNG after structure generation
 and the village-result flag from that stage. Its controlled fixtures exercise
@@ -170,11 +176,13 @@ Continue the original 1.5.2 structure lifecycle. Starts are reconstructed by
 source-chunk scans; placed blocks and `TerrainPopulated` are stored in Anvil
 chunks. The mineshaft source scan, six-vector topology, piece write kernels,
 corridor entity effects, scoped placement traces, and the linked-bin Java map
-ordering model now have oracle fixtures. Next, reconstruct the actual map
-contents and insertion history used during streamed generation, including
-tree-bin behavior where it occurs. Then add a population job that waits for
-the original 2×2 destination neighborhood and stages the complete chunk
-population transaction. Do not persist `TerrainPopulated=true` until the
-remaining village, stronghold, temple, lake, dungeon, biome-decoration, and
-snow/ice calls run in original order. Add the rare golden-apple loot trace
-before final compatibility gates.
+ordering model now have scoped oracle fixtures. The allocation-free 2×2
+destination readiness query also exists, but runtime map reconstruction is
+still detached; the seed-3 route does not exercise tree bins, and the filesystem
+provider was not traced end-to-end. The next missing structure in the original
+population call order is Village, followed by Stronghold and Temple. Build
+their Java candidate/start fixtures and exact start generation before wiring
+them into the shared-RNG transaction. Do not persist `TerrainPopulated=true`
+until the village, stronghold, temple, lake, dungeon, biome-decoration, and
+snow/ice calls and their persistence effects run in original order. Add the
+rare golden-apple loot trace before final compatibility gates.
