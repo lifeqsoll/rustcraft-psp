@@ -1,0 +1,15 @@
+# Minecraft Java 1.5.2 server, seed 1522013, source chunk (-42, 51), size 0.
+# Captured before StructureStart vertical alignment; coordinates are inclusive.
+# The first four roads are emitted west/east/north/south, then the next graph-selection draw is recorded.
+CASE 1522013 -42 51 0 1
+PIECE 0 ROOT 1 -670 64 818 -665 78 823
+PIECE 1 ROAD 1 -698 74 819 -671 76 821
+PIECE 2 ROAD 3 -664 74 819 -637 76 821
+PIECE 3 ROAD 2 -669 74 797 -667 76 817
+PIECE 4 ROAD 0 -669 74 824 -667 76 851
+ROADROLL 0 1
+ROADROLL 1 1
+ROADROLL 2 0
+ROADROLL 3 1
+NEXT 4 1
+BOUNDS -698 64 797 -637 78 851

@@ -70,6 +70,63 @@ pub struct VillageStartBootstrap {
     pub random: JavaRandom,
 }
 
+/// Inclusive world-space bounds for one Village structure piece.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VillageBounds {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub max_z: i32,
+}
+
+impl VillageBounds {
+    const fn new(min_x: i32, min_y: i32, min_z: i32, max_x: i32, max_y: i32, max_z: i32) -> Self {
+        Self {
+            min_x,
+            min_y,
+            min_z,
+            max_x,
+            max_y,
+            max_z,
+        }
+    }
+
+    const fn intersects(self, other: Self) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+            && self.min_z <= other.max_z
+            && self.max_z >= other.min_z
+    }
+}
+
+/// The root or one of its four initial road pieces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VillageStartPieceKind {
+    Root,
+    Road,
+}
+
+/// Geometry and orientation for the Village root or one initial road.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VillageStartPiece {
+    pub kind: VillageStartPieceKind,
+    /// Original orientation: 0 south, 1 west, 2 north, 3 east.
+    pub direction: i32,
+    pub depth: i32,
+    pub bounds: VillageBounds,
+}
+
+/// The root and up to four initial roads before the start is moved vertically.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VillageStartGeometry {
+    pub pieces: Vec<VillageStartPiece>,
+    pub bounds: VillageBounds,
+}
+
 /// Result of one original Java Village component chooser call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VillagePieceChoice {
@@ -201,6 +258,182 @@ pub fn village_start_bootstrap(
         root_direction,
         random,
     })
+}
+
+/// Builds the 1.5.2 root and its four first road pieces before height alignment.
+///
+/// `biome_allowed` supplies the result of the original biome-source query for
+/// each road's center and radius. This function covers only root/road geometry;
+/// it does not recursively expand roads, select buildings, place blocks, or
+/// perform `StructureStart`'s later vertical adjustment.
+pub fn village_start_geometry<BiomeAllowed>(
+    source_chunk: ChunkPos,
+    bootstrap: &mut VillageStartBootstrap,
+    mut biome_allowed: BiomeAllowed,
+) -> Result<VillageStartGeometry, JavaRandomError>
+where
+    BiomeAllowed: FnMut(i32, i32, i32) -> bool,
+{
+    let root_x = source_chunk.x.wrapping_shl(4).wrapping_add(2);
+    let root_z = source_chunk.z.wrapping_shl(4).wrapping_add(2);
+    let root_bounds = VillageBounds::new(
+        root_x,
+        64,
+        root_z,
+        root_x.wrapping_add(5),
+        78,
+        root_z.wrapping_add(5),
+    );
+    let root = VillageStartPiece {
+        kind: VillageStartPieceKind::Root,
+        direction: bootstrap.root_direction,
+        depth: 0,
+        bounds: root_bounds,
+    };
+    let mut pieces = Vec::with_capacity(5);
+    pieces.push(root);
+
+    // `VillagePiece.a(root, list, random)` opens the four exits in this order.
+    let road_anchors = [
+        (
+            root_bounds.min_x.wrapping_sub(1),
+            root_bounds.max_y.wrapping_sub(4),
+            root_bounds.min_z.wrapping_add(1),
+            1,
+        ),
+        (
+            root_bounds.max_x.wrapping_add(1),
+            root_bounds.max_y.wrapping_sub(4),
+            root_bounds.min_z.wrapping_add(1),
+            3,
+        ),
+        (
+            root_bounds.min_x.wrapping_add(1),
+            root_bounds.max_y.wrapping_sub(4),
+            root_bounds.min_z.wrapping_sub(1),
+            2,
+        ),
+        (
+            root_bounds.min_x.wrapping_add(1),
+            root_bounds.max_y.wrapping_sub(4),
+            root_bounds.max_z.wrapping_add(1),
+            0,
+        ),
+    ];
+
+    for (x, y, z, direction) in road_anchors {
+        if x.wrapping_sub(root_bounds.min_x).wrapping_abs() > 112
+            || z.wrapping_sub(root_bounds.min_z).wrapping_abs() > 112
+        {
+            continue;
+        }
+
+        let Some(bounds) = first_village_road_bounds(x, y, z, direction, &pieces, bootstrap)?
+        else {
+            continue;
+        };
+        if bounds.min_y <= 10 {
+            continue;
+        }
+
+        let center_x = bounds.min_x.wrapping_add(bounds.max_x) / 2;
+        let center_z = bounds.min_z.wrapping_add(bounds.max_z) / 2;
+        let width = bounds.max_x.wrapping_sub(bounds.min_x);
+        let depth = bounds.max_z.wrapping_sub(bounds.min_z);
+        let biome_radius = width.max(depth) / 2 + 4;
+        if biome_allowed(center_x, center_z, biome_radius) {
+            pieces.push(VillageStartPiece {
+                kind: VillageStartPieceKind::Road,
+                direction,
+                depth: 0,
+                bounds,
+            });
+        }
+    }
+
+    let mut aggregate = root_bounds;
+    for piece in pieces.iter().skip(1) {
+        aggregate.min_x = aggregate.min_x.min(piece.bounds.min_x);
+        aggregate.min_y = aggregate.min_y.min(piece.bounds.min_y);
+        aggregate.min_z = aggregate.min_z.min(piece.bounds.min_z);
+        aggregate.max_x = aggregate.max_x.max(piece.bounds.max_x);
+        aggregate.max_y = aggregate.max_y.max(piece.bounds.max_y);
+        aggregate.max_z = aggregate.max_z.max(piece.bounds.max_z);
+    }
+
+    Ok(VillageStartGeometry {
+        pieces,
+        bounds: aggregate,
+    })
+}
+
+fn first_village_road_bounds(
+    x: i32,
+    y: i32,
+    z: i32,
+    direction: i32,
+    existing: &[VillageStartPiece],
+    bootstrap: &mut VillageStartBootstrap,
+) -> Result<Option<VillageBounds>, JavaRandomError> {
+    let mut length = bootstrap
+        .random
+        .next_int_bound(3)?
+        .wrapping_add(3)
+        .wrapping_mul(7);
+    while length >= 7 {
+        let bounds = village_oriented_bounds(x, y, z, 3, 3, length, direction);
+        if !existing.iter().any(|piece| piece.bounds.intersects(bounds)) {
+            return Ok(Some(bounds));
+        }
+        length = length.wrapping_sub(7);
+    }
+    Ok(None)
+}
+
+fn village_oriented_bounds(
+    x: i32,
+    y: i32,
+    z: i32,
+    width: i32,
+    height: i32,
+    length: i32,
+    direction: i32,
+) -> VillageBounds {
+    match direction {
+        0 => VillageBounds::new(
+            x,
+            y,
+            z,
+            x.wrapping_add(width).wrapping_sub(1),
+            y.wrapping_add(height).wrapping_sub(1),
+            z.wrapping_add(length).wrapping_sub(1),
+        ),
+        1 => VillageBounds::new(
+            x.wrapping_sub(length).wrapping_add(1),
+            y,
+            z,
+            x,
+            y.wrapping_add(height).wrapping_sub(1),
+            z.wrapping_add(width).wrapping_sub(1),
+        ),
+        2 => VillageBounds::new(
+            x,
+            y,
+            z.wrapping_sub(length).wrapping_add(1),
+            x.wrapping_add(width).wrapping_sub(1),
+            y.wrapping_add(height).wrapping_sub(1),
+            z,
+        ),
+        3 => VillageBounds::new(
+            x,
+            y,
+            z,
+            x.wrapping_add(length).wrapping_sub(1),
+            y.wrapping_add(height).wrapping_sub(1),
+            z.wrapping_add(width).wrapping_sub(1),
+        ),
+        _ => unreachable!("Village road direction is one of four cardinal facings"),
+    }
 }
 
 /// Draws and maps one 1.5.2 Village component ticket from the current list.

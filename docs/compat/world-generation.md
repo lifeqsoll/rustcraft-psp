@@ -187,9 +187,17 @@ verified `ahb.c` bytecode: exhausted/previous rows end an attempt, a null
 factory continues scanning later rows with the same ticket, successful rows
 increment and leave the list at their maximum, and the `ahf` fallback runs
 after attempt five. Four host tests cover these branches and Java RNG draw
-consumption. Concrete class factories, candidate boxes, environment checks,
-the first road, and the complete Village graph still require implementations
-and direct differential fixtures.
+consumption. Concrete class factories, recursive candidate boxes, full
+environment checks, and the complete Village graph still require
+implementations and direct differential fixtures.
+
+The root/initial-road geometry slice now builds the Village root and its four initial road
+bounds from the saved start bootstrap, before `StructureStart` height alignment.
+For seed `1522013` and source chunk `(-42, 51)`, a pinned-server fixture matches
+the root plus west/east/north/south road boxes, road order, four bounded RNG
+draws, and the following queue-selection draw. The biome query remains an
+injected predicate; this does not implement the biome source, recursive road
+expansion, weighted building factories, block placement, or runtime population.
 
 ## Evidence
 
@@ -208,7 +216,8 @@ and direct differential fixtures.
   `mc152-mineshaft-feature-place-v1.tsv`,
   `mc152-village-candidates-v1.tsv`, and
   `mc152-village-weighted-tickets-v1.tsv`,
-  `mc152-village-start-bootstrap-v1.tsv`.
+  `mc152-village-start-bootstrap-v1.tsv`, and
+  `mc152-village-start-root-roads-v1.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and

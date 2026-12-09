@@ -1,5 +1,20 @@
 # RustCraft PSP status
 
+## 2026-12-09 Village root and initial roads
+
+Added a detached geometry slice that consumes the verified Village start
+bootstrap and produces the root plus its four initial cardinal roads before
+height alignment. The seed-1522013, source `(-42, 51)` fixture matches all five
+piece bounds, road order/directions, the four Java road-length draws, biome
+query centers/radii, and the next queued-piece draw. Two focused tests, full
+`rustcraft-core` debug/release suites, strict Clippy, rustfmt/diff checks, and
+the `mipsel-sony-psp` core check passed. Fixture SHA-256:
+`a486ee5927b33af25d75248d78acf61f49115f07ab247c458264809d6f4593a9`.
+
+This does not implement the biome source, recursive Village road/building
+factories, full start topology, block placement, or runtime population. No
+EBOOT or playable world changed; PPSSPP and physical PSP were not run.
+
 ## 2026-12-09 Village weighted-ticket slice
 
 The detached first-ticket kernel uses the original Java 1.5.2 RNG draw and

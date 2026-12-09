@@ -63,6 +63,7 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 | Biome generation | Reference-tested |
 | Terrain density generation | Partial |
 | Mineshaft start topology | Six preserved Java source vectors / 718 pieces match; detached from runtime |
+| Village start geometry | One Java pre-ground vector matches the root and four initial roads; detached from runtime |
 | Mineshaft placement | One-start trace matches 521 states; a three-start Java HashMap-order trace matches 293 states; bounded JDK 8 map-order model matches three 38-start traces and a seed-3 streamed-window route; runtime lifecycle and persistence remain incomplete |
 | Cross-chunk world block batches | Host-verified atomic storage primitive; both mineshaft clips span four resident destination chunks |
 | Player movement and camera | Partial |
@@ -91,6 +92,7 @@ RustCraft is currently an experimental engine, not a complete Minecraft port.
 - Seed-based biome generation.
 - Terrain density calculations.
 - Experimental mineshaft piece topology matching six complete Java start vectors (718 pieces), plus a controlled 1.5.2 `StructureFeature.place` trace with shared population RNG and the original shifted target clip.
+- Experimental Village generation now reaches the root plus its four initial road bounds for one pinned Java seed/source vector; recursive road/building expansion, terrain placement, and runtime population remain unimplemented.
 - Host-side mineshaft planners match 521 final block states for one start and 293 final states for three starts in the captured Java HashMap order; both unique batches commit atomically across four resident chunks. A separate JDK 8 map model matches three 38-start traces and the seed-3 radius-two streaming route (2,025 structure callbacks, 61 starts, 128 buckets, maximum linked bin 3). Tree bins beyond this bounded route and runtime population remain incomplete; world generation does not call these planners yet.
 - Oracle-matched stair/crossing, corridor, and room pieces, corridor flags, and 14 corridor entity-effect traces; saved population lifecycle, runtime entity persistence, and remaining structure/feature order are incomplete.
 - HeightMap and lighting primitives.
