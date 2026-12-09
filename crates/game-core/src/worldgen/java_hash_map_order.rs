@@ -66,6 +66,25 @@ impl JavaLongHashMapOrder {
         self.buckets.len()
     }
 
+    /// Length of the longest linked bucket chain currently in the map.
+    pub fn max_bin_len(&self) -> usize {
+        self.buckets
+            .iter()
+            .filter_map(|head| *head)
+            .map(|mut entry| {
+                let mut length = 0;
+                loop {
+                    length += 1;
+                    match self.entries[entry].next {
+                        Some(next) => entry = next,
+                        None => return length,
+                    }
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Inserts a packed Java chunk key, returning `false` for an existing key.
     pub fn insert(&mut self, key: i64) -> Result<bool, JavaLongHashMapOrderError> {
         let hash = java_hash(key);

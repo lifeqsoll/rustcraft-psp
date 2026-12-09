@@ -108,6 +108,23 @@ unsupported tree-bin insertion instead of returning a guessed order. It is
 still detached from runtime, and these controlled traversals do not establish
 the actual map history used by streamed or reloaded worlds.
 
+A route-specific fixture follows the RustCraft radius-two `ChunkWindow` order:
+a 5×5 seed-3 start, then 100 one-chunk center shifts east, south, west, and
+north. Feather-mapped 1.5.2 bytecode shows that `ServerChunkCache` calls the
+generator's `placeStructures` method after a successful Anvil read; the
+Overworld generator then runs the mineshaft `MapGenBase` scan. The private Java
+oracle therefore invokes that original scan for all 2,025 stream loads,
+including the 25 coordinates loaded again on returning to the start. There
+are 2,000 unique destination coordinates. Repeated scans add no map entries,
+and their final iteration order is identical to a trace that omits those
+repeats. Java inserts 61 starts; its table reaches 128 buckets, with a longest
+bin of 3 and no tree bins. Rust replays the same `ChunkWindow` plan, source
+scan, and bounded map model against all six snapshots, including insertions
+and `values()` order. This remains a bounded seed and route; tree-bin behavior
+is unsupported outside this measured case, and the structure map is still
+detached from runtime population. The original provider's actual filesystem
+load call was not instrumented end-to-end.
+
 In 1.5.2 the structure call clips to `[chunkX*16+8 .. chunkX*16+23]` and the
 matching Z interval, which can touch four block chunks. The original chunk
 population callback waits until the three east/south neighbors are available.
