@@ -174,6 +174,14 @@ separately: constructors can reject candidates, so this slice does not claim
 to reproduce retries, piece construction, graph expansion, or final Village
 topology. It remains detached from runtime population.
 
+The start-bootstrap kernel now composes the source-chunk seed, the
+unconditional structure skip draw, the size-dependent weight registry, and the
+root direction draw. Its controlled seed-`1522013` fixture for source chunk
+`(-42, 51)` matches the verified server's size-zero registry (total weight 48),
+root direction, and following RNG state. This reaches the Village start's RNG
+prefix but does not construct its root bounds, roads, buildings, or terrain
+placement.
+
 ## Evidence
 
 - Private pinned-server mapping, bytecode, and oracle records are kept under
@@ -190,7 +198,8 @@ topology. It remains detached from runtime population.
   `mc152-mineshaft-corridor-entities-v1.tsv`, and
   `mc152-mineshaft-feature-place-v1.tsv`,
   `mc152-village-candidates-v1.tsv`, and
-  `mc152-village-weighted-tickets-v1.tsv`.
+  `mc152-village-weighted-tickets-v1.tsv`,
+  `mc152-village-start-bootstrap-v1.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and

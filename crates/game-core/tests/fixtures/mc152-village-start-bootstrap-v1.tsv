@@ -1,0 +1,11 @@
+# Original Java 1.5.2 server, source world seed 1522013, chunk (-42,51), village size 0.
+# Captured by VillageStartBootstrapOracle against server SHA-256 4f0c7b79ca2b10716703436550f75fa14e784b999707ffad0ea4e9c38cc256a0.
+# CASE world_seed source_x source_z size source_seed source_skip root_direction total_weight next_long_after_direction
+CASE 1522013 -42 51 0 843968068538782918 -569935391 1 48 799369455425558687
+# WEIGHT registry_index java_class_id weight placed_count rolled_max
+WEIGHT 0 ahi 4 0 4
+WEIGHT 1 ahc 20 0 1
+WEIGHT 2 ahj 3 0 3
+WEIGHT 3 ahd 3 0 1
+WEIGHT 4 ahe 3 0 3
+WEIGHT 5 ahl 15 0 1

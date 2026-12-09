@@ -15,6 +15,18 @@ private raw trace SHA-256:
 `cc3d3a0bacc1486f837229d06166be8b3861fe67a00dc5c999ef36edc1339acb`.
 No EBOOT or runtime world changed; PPSSPP and physical PSP were not run.
 
+## 2026-12-09 Village start RNG bootstrap
+
+The detached bootstrap now connects the original MapGenBase source seed and
+skip draw to the Village size-zero weight list and root direction. Its one
+controlled Java-server vector for seed `1522013`, chunk `(-42, 51)`, matches
+the 48-point weight sum, all six surviving rows, root direction, and the next
+Java RNG value. The full `rustcraft-core` debug/release suites, strict Clippy,
+the PSP core target check, focused test, formatting, and diff check passed.
+The fixture and private oracle output hashes are recorded in the private run
+validation. The root piece graph, structures, runtime population, EBOOT, and
+hardware behavior remain incomplete.
+
 ## 2026-12-09 Village piece-weight table
 
 The detached `village_piece_weights` kernel now reproduces all nine registered

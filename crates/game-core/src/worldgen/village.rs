@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use crate::java_compat::{JavaRandom, JavaRandomError};
 use crate::world::ChunkPos;
+use crate::worldgen::population::MapGeneratorSourceSeed;
 
 const VILLAGE_GRID_DISTANCE: i32 = 32;
 const VILLAGE_MIN_DISTANCE: i32 = 8;
@@ -51,6 +52,21 @@ pub struct VillagePieceTicket {
     pub ticket: i32,
     /// Whether `VillagePieceWeight` permits this class to spawn again.
     pub available: bool,
+}
+
+/// RNG and component-weight state at the start of 1.5.2 Village root expansion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VillageStartBootstrap {
+    /// Java `MapGenBase` source seed for this source chunk.
+    pub source_seed: i64,
+    /// Unconditional source-start skip draw consumed before construction.
+    pub source_skip: i32,
+    /// Size-dependent ordered weights created by the Java start constructor.
+    pub piece_weights: Vec<VillagePieceWeight>,
+    /// Root orientation drawn by the original `VillageStart` superclass.
+    pub root_direction: i32,
+    /// Exact Java RNG state after the root orientation draw, ready to continue.
+    pub random: JavaRandom,
 }
 
 /// Component classes registered by the original 1.5.2 VillagePieces table.
@@ -143,6 +159,33 @@ pub fn village_piece_weights(
         }
     }
     Ok(weights)
+}
+
+/// Reproduces the RNG prefix through the original Village root direction draw.
+///
+/// Call this only after the source chunk has passed Village candidate and biome
+/// eligibility. Java's source structure generator consumes an unconditional
+/// `nextInt()` before constructing the start. The constructor then builds the
+/// size-dependent piece-weight list and the root's `nextInt(4)` direction.
+pub fn village_start_bootstrap(
+    world_seed: i64,
+    source_x: i32,
+    source_z: i32,
+    size: i32,
+) -> Result<VillageStartBootstrap, JavaRandomError> {
+    let source_seed = MapGeneratorSourceSeed::new(world_seed).for_source_chunk(source_x, source_z);
+    let mut random = JavaRandom::new(source_seed);
+    let source_skip = random.next_int();
+    let piece_weights = village_piece_weights(&mut random, size)?;
+    let root_direction = random.next_int_bound(4)?;
+
+    Ok(VillageStartBootstrap {
+        source_seed,
+        source_skip,
+        piece_weights,
+        root_direction,
+        random,
+    })
 }
 
 /// Draws and maps one 1.5.2 Village component ticket from the current list.
