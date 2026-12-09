@@ -159,9 +159,20 @@ The next Village-start prerequisite is its weighted piece registry. Rust now
 reproduces the nine registered class IDs, each size-dependent inclusive count
 range, and removal of entries whose rolled maximum is zero. A standalone
 oracle compares 35 seed/size pairs (294 surviving weight rows) and the Java
-RNG state after all rolls. This still does not choose or construct village
-components; the captured live-server start trace is only a private reference
-for that next stage.
+RNG state after all rolls. That registry alone does not construct Village
+components; the captured live-server start trace is a private reference for
+the construction and expansion stage.
+
+The detached first-ticket kernel now reproduces the original ordered weighted
+scan for 256 controlled Java-server chooser calls. Each trace records the
+original `nextInt(91)` draw, and the Rust scan maps it through the nine class
+weights in list order; the fixture covers all nine first-ticket classes.
+Exhausted entries remain in the sum and can receive a rejected ticket, while
+an unlimited entry is available only after another positive-limit entry keeps
+the chooser active. The Java factory's eventual returned component is recorded
+separately: constructors can reject candidates, so this slice does not claim
+to reproduce retries, piece construction, graph expansion, or final Village
+topology. It remains detached from runtime population.
 
 ## Evidence
 
@@ -177,8 +188,9 @@ for that next stage.
   `mc152-mineshaft-rooms-v1.tsv`, `mc152-mineshaft-corridors-v1.tsv`,
   `mc152-mineshaft-stairs-v1.tsv`, `mc152-mineshaft-crossings-v1.tsv`,
   `mc152-mineshaft-corridor-entities-v1.tsv`, and
-  `mc152-mineshaft-feature-place-v1.tsv`, and
-  `mc152-village-candidates-v1.tsv`.
+  `mc152-mineshaft-feature-place-v1.tsv`,
+  `mc152-village-candidates-v1.tsv`, and
+  `mc152-village-weighted-tickets-v1.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and

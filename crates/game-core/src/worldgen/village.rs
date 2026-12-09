@@ -38,6 +38,21 @@ pub struct VillagePieceWeight {
     pub max_count: i32,
 }
 
+/// The first class mapped from one Java Village weight ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VillagePieceTicket {
+    /// Index in the current component-weight list.
+    pub weight_index: usize,
+    /// Selected component class.
+    pub piece: VillagePieceClass,
+    /// Sum of every entry's weight, including entries already at their limit.
+    pub total_weight: i32,
+    /// The `nextInt(total_weight)` value used to choose this entry.
+    pub ticket: i32,
+    /// Whether `VillagePieceWeight` permits this class to spawn again.
+    pub available: bool,
+}
+
 /// Component classes registered by the original 1.5.2 VillagePieces table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VillagePieceClass {
@@ -128,6 +143,48 @@ pub fn village_piece_weights(
         }
     }
     Ok(weights)
+}
+
+/// Draws and maps one 1.5.2 Village component ticket from the current list.
+///
+/// Java computes the total from all entries when at least one positive-limit
+/// entry remains under its limit. It does not remove exhausted entries from
+/// that sum; an exhausted entry may therefore receive the ticket and be
+/// rejected by its per-entry availability check. A zero maximum is unlimited
+/// for that per-entry check, but does not by itself make the list selectable.
+/// The caller owns retries, component construction, and the five-attempt
+/// fallback behavior.
+pub fn draw_village_piece_ticket(
+    weights: &[VillagePieceWeight],
+    random: &mut JavaRandom,
+) -> Result<Option<VillagePieceTicket>, JavaRandomError> {
+    let mut has_available_limited_entry = false;
+    let mut total_weight = 0_i32;
+    for weight in weights {
+        if weight.max_count > 0 && weight.placed_count < weight.max_count {
+            has_available_limited_entry = true;
+        }
+        total_weight = total_weight.wrapping_add(weight.weight);
+    }
+    if !has_available_limited_entry || total_weight <= 0 {
+        return Ok(None);
+    }
+
+    let drawn_ticket = random.next_int_bound(total_weight)?;
+    let mut remaining = drawn_ticket;
+    for (weight_index, weight) in weights.iter().enumerate() {
+        remaining = remaining.wrapping_sub(weight.weight);
+        if remaining < 0 {
+            return Ok(Some(VillagePieceTicket {
+                weight_index,
+                piece: weight.piece,
+                total_weight,
+                ticket: drawn_ticket,
+                available: weight.max_count == 0 || weight.placed_count < weight.max_count,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn random_inclusive(

@@ -1,5 +1,20 @@
 # RustCraft PSP status
 
+## 2026-12-09 Village weighted-ticket slice
+
+The detached first-ticket kernel uses the original Java 1.5.2 RNG draw and
+ordered Village weight scan. Its fixture covers 256 controlled calls to the
+verified server chooser and all nine classes. The original factory's returned
+component is stored separately because constructors can reject a ticket; this
+work does not reproduce retries, constructors, Village graph expansion, or
+runtime population. Three focused tests, the full core debug and release
+suites, strict Clippy, formatting, and the pinned PSP core-target check passed.
+Fixture SHA-256:
+`5eab845ba5b392429924b1049afb476766bc0d3567de78a5b62f426bf1f4ba94`;
+private raw trace SHA-256:
+`cc3d3a0bacc1486f837229d06166be8b3861fe67a00dc5c999ef36edc1339acb`.
+No EBOOT or runtime world changed; PPSSPP and physical PSP were not run.
+
 ## 2026-12-09 Village piece-weight table
 
 The detached `village_piece_weights` kernel now reproduces all nine registered
