@@ -31,6 +31,18 @@ hygiene, and the `mipsel-sony-psp` core check passed. Fixture SHA-256:
 `4c17e46cee4ff56cf8e909359a87b2fff5f2ee008688f97458cbbf9b4cfcf7be`. No EBOOT
 or playable world changed.
 
+## 2026-12-09 Village second queued-road expansion
+
+Extended the same detached seed/source trace through the next queue entry. Rust
+matches `ahe`, the `ahf` fallback, `ahi`, and `ahj`, including hidden Boolean
+draws and the following queue selection (`nextInt(3)=1`). The branch road is
+rejected by the original bounding-box collision rule before biome lookup. The
+fixture covers this one continuation only; other Village factories and the
+complete graph remain incomplete. No EBOOT or playable world changed.
+Fixture SHA-256: `29d2255f372681759f84ec29c56643c1b63e9dc95c901922646dae99c95c09ed`.
+Full core debug/release tests, strict Clippy, rustfmt, diff hygiene, and the
+PSP-target core check passed.
+
 ## 2026-12-09 Village weighted-ticket slice
 
 The detached first-ticket kernel uses the original Java 1.5.2 RNG draw and

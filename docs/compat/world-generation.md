@@ -205,13 +205,21 @@ seed/source, Rust selects the east road, places the `ahl`, `ahe`, `ahj`, and
 `ahc` component boxes, adds the north continuation road, and leaves the RNG at
 the next queue selection (`nextInt(4) = 3`), matching the preserved full Java
 start trace. The pinned fixture also covers the constructors' hidden
-`nextBoolean` draw and exact component order. Other building factories and the
-`ahf` fallback return explicit unsupported errors; the operation stages its
-state so those errors cannot partially consume RNG or mutate the graph. The
+`nextBoolean` draw and exact component order. Remaining unimplemented building
+factories return explicit unsupported errors; the operation stages its state
+so those errors cannot partially consume RNG or mutate the graph. The
 continuation's biome query center/radius follows the original bytecode; its
 accepted result is injected and is implied by the road present in the captured
 trace. This is one controlled vector, not a complete recursive graph or a
 runtime change.
+
+The same vector now covers the next queued north road. Its accepted children
+are `ahe`, the `ahf` fallback, `ahi`, and `ahj`; both hidden `nextBoolean`
+draws and the following `nextInt(3)=1` queue selection match the full Java
+trace. The road branch attempted by that expansion shortens against the
+`ahi` component and is rejected before biome lookup. These two road steps now
+have six concrete weighted factories plus the fallback, but no other Village
+classes are implemented and the graph remains detached from runtime.
 
 ## Evidence
 
@@ -253,7 +261,7 @@ still detached; the seed-3 route does not exercise tree bins, and the filesystem
 provider was not traced end-to-end. The next missing structure in the original
 population call order is Village, followed by Stronghold and Temple. Village
 candidate spacing and its Plains/Desert gate now have a detached oracle
-fixture; continue the Village graph from the next queued road in the preserved
+fixture; continue the Village graph from the third queued road in the preserved
 full Java trace, add the remaining component factories, and only then build its
 terrain-placement path. After the Village lifecycle is verified, implement the
 later structures before wiring the full population order into the shared-RNG

@@ -132,10 +132,27 @@ pub struct VillageStartGeometry {
 /// One weighted component accepted while expanding a Village road.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VillageExpandedPiece {
-    pub class: VillagePieceClass,
+    pub class: VillageExpandedPieceClass,
     pub direction: i32,
     pub depth: i32,
     pub bounds: VillageBounds,
+}
+
+/// Weighted Village component or the `ahf` default-house fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VillageExpandedPieceClass {
+    Weighted(VillagePieceClass),
+    FallbackAhf,
+}
+
+impl VillageExpandedPieceClass {
+    /// Returns the original 1.5.2 class identifier for fixture comparisons.
+    pub const fn java_class_id(self) -> &'static str {
+        match self {
+            Self::Weighted(class) => class.java_class_id(),
+            Self::FallbackAhf => "ahf",
+        }
+    }
 }
 
 /// Observable result of processing one queued `ahn` road.
@@ -152,7 +169,6 @@ pub struct VillageRoadExpansion {
 pub enum VillageRoadExpansionError {
     Random(JavaRandomError),
     UnsupportedFactory(VillagePieceClass),
-    UnsupportedFallback,
     InvalidQueueSize,
     InvalidQueueEntry,
 }
@@ -434,10 +450,10 @@ where
 ///
 /// The queue contains road pieces only; `occupied_bounds` contains every
 /// already accepted start, road, and component box. This scoped implementation
-/// has concrete factories for `ahc`, `ahj`, `ahe`, and `ahl`; encountering any
-/// other selected class or the `ahf` fallback returns an explicit error and
-/// leaves all supplied state unchanged. The callback supplies the original
-/// biome-source result for a road continuation.
+/// has concrete factories for `ahc`, `ahj`, `ahe`, `ahl`, `ahi`, and the `ahf`
+/// fallback; encountering any other selected weighted class returns an
+/// explicit error and leaves all supplied state unchanged. The callback
+/// supplies the original biome-source result for a road continuation.
 pub fn expand_village_road_once<BiomeAllowed>(
     road_queue: &mut Vec<VillageStartPiece>,
     occupied_bounds: &mut Vec<VillageBounds>,
@@ -645,7 +661,21 @@ fn choose_village_road_component(
         }
     }
 
-    Err(VillageRoadExpansionError::UnsupportedFallback)
+    let fallback_bounds = village_oriented_bounds(site.x, site.y, site.z, 3, 4, 2, site.direction);
+    if context
+        .occupied_bounds
+        .iter()
+        .chain(context.staged_bounds)
+        .any(|existing| existing.intersects(fallback_bounds))
+    {
+        return Ok(None);
+    }
+    Ok(Some(VillageExpandedPiece {
+        class: VillageExpandedPieceClass::FallbackAhf,
+        direction: site.direction,
+        depth: site.depth,
+        bounds: fallback_bounds,
+    }))
 }
 
 fn construct_village_road_piece(
@@ -654,12 +684,17 @@ fn construct_village_road_piece(
     context: &mut VillagePieceFactoryContext<'_>,
 ) -> Result<Option<VillageExpandedPiece>, VillageRoadExpansionError> {
     let (width, height, length) = match class {
+        VillagePieceClass::Ahd => (13, 4, 9),
+        VillagePieceClass::Ahi => (5, 6, 5),
         VillagePieceClass::Ahl => (10, 6, 7),
         VillagePieceClass::Ahe => (7, 4, 9),
         VillagePieceClass::Ahj => (4, 6, 5),
         VillagePieceClass::Ahc => (9, 9, 6),
         _ => return Err(VillageRoadExpansionError::UnsupportedFactory(class)),
     };
+    if class == VillagePieceClass::Ahd && site.y <= 10 {
+        return Ok(None);
+    }
     let bounds = village_oriented_bounds(
         site.x,
         site.y,
@@ -679,6 +714,14 @@ fn construct_village_road_piece(
     }
 
     match class {
+        VillagePieceClass::Ahi => {
+            context.random.next_boolean();
+        }
+        VillagePieceClass::Ahd => {
+            for _ in 0..4 {
+                context.random.next_int_bound(5)?;
+            }
+        }
         VillagePieceClass::Ahe => {
             context.random.next_int_bound(5)?;
             context.random.next_int_bound(5)?;
@@ -692,7 +735,7 @@ fn construct_village_road_piece(
     }
 
     Ok(Some(VillageExpandedPiece {
-        class,
+        class: VillageExpandedPieceClass::Weighted(class),
         direction: site.direction,
         depth: site.depth,
         bounds,
