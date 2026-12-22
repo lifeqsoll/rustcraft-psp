@@ -648,6 +648,18 @@ impl LegacyWorldPaths {
         nbt_limits: NbtLimits,
         compression_limits: CompressionLimits,
     ) -> Result<LegacyWorldTime, WorldDirectoryError> {
+        self.load_world_time_and_spawn(storage, nbt_limits, compression_limits)
+            .map(|(time, _)| time)
+    }
+
+    /// Read spawn from the same metadata snapshot as the clock, without another file open.
+    /// Older minimal records may omit spawn. Never mix axes from different files.
+    pub fn load_world_time_and_spawn<S: Storage>(
+        &self,
+        storage: &mut S,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<(LegacyWorldTime, Option<[i32; 3]>), WorldDirectoryError> {
         let primary =
             read_level_time_file(storage, &self.level_dat, nbt_limits, compression_limits);
         if let Ok(time) = primary {
@@ -973,7 +985,7 @@ fn read_level_time_file<S: Storage>(
     path: &str,
     nbt_limits: NbtLimits,
     compression_limits: CompressionLimits,
-) -> Result<LegacyWorldTime, WorldFileReadError> {
+) -> Result<(LegacyWorldTime, Option<[i32; 3]>), WorldFileReadError> {
     let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
     let Tag::Compound(root_fields) = document.payload else {
         return Err(WorldFileReadError::InvalidRoot);
@@ -1044,14 +1056,30 @@ fn read_level_time_file<S: Storage>(
         }
     }
     let time = time.ok_or(WorldFileReadError::MissingTime)?;
-    Ok(LegacyWorldTime {
-        time,
-        day_time: day_time.unwrap_or(time),
-        rain_time: rain_time.unwrap_or(0),
-        raining: raining.unwrap_or(false),
-        thunder_time: thunder_time.unwrap_or(0),
-        thundering: thundering.unwrap_or(false),
-    })
+    let axis = |name| {
+        let mut matches = data_fields
+            .iter()
+            .filter(|field| nbt_name_is(&field.name, name));
+        match (&matches.next()?.payload, matches.next()) {
+            (Tag::Int(value), None) => Some(*value),
+            _ => None,
+        }
+    };
+    let spawn = match (axis("SpawnX"), axis("SpawnY"), axis("SpawnZ")) {
+        (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+        _ => None,
+    };
+    Ok((
+        LegacyWorldTime {
+            time,
+            day_time: day_time.unwrap_or(time),
+            rain_time: rain_time.unwrap_or(0),
+            raining: raining.unwrap_or(false),
+            thunder_time: thunder_time.unwrap_or(0),
+            thundering: thundering.unwrap_or(false),
+        },
+        spawn,
+    ))
 }
 
 fn nbt_name_is(name: &crate::NbtString, expected: &str) -> bool {

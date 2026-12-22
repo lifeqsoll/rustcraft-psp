@@ -1963,3 +1963,68 @@ fn chunk_position(document: &rustcraft_save_anvil::NamedTag) -> ChunkPos {
     };
     ChunkPos::new(x, z)
 }
+
+#[test]
+fn startup_reads_world_spawn_independently_of_saved_player() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let mut data = world_data(Vec::new());
+    data.spawn_x = -17;
+    data.spawn_y = 76;
+    data.spawn_z = 535;
+    data.time = 1234;
+    paths
+        .save_world_data(
+            &mut storage,
+            data,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    let player = LegacyPlayerSaveState {
+        motion: LegacyPlayerMotionState {
+            position: [-512.25, 82.0, 512.5],
+            motion: [0.0; 3],
+            rotation: [0.0; 2],
+            on_ground: false,
+            fall_distance: 0.0,
+        },
+        inventory: None,
+    };
+    paths
+        .save_player_state(
+            &mut storage,
+            "RustCraft",
+            player,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    drop(storage);
+    let mut storage = HostStorage::new(&temp.0);
+    let saved = paths
+        .load_player_state(
+            &mut storage,
+            "RustCraft",
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap()
+        .unwrap();
+    let [x, _, z] = saved.motion.position;
+    let mut loads = [ChunkPos::new(0, 0); 25];
+    let center = ChunkWindow::new(2)
+        .unwrap()
+        .plan_startup(x, z, &mut loads)
+        .unwrap();
+    assert_eq!(center, ChunkPos::new(-33, 32));
+    assert_eq!(loads[12], center);
+    assert!(!loads.contains(&ChunkPos::new(0, 0)));
+    let (clock, spawn) = paths
+        .load_world_time_and_spawn(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        .unwrap();
+    assert_eq!(spawn, Some([-17, 76, 535]));
+    assert_eq!(clock.time, 1234);
+}

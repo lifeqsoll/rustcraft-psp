@@ -679,6 +679,7 @@ struct PendingLightRebuild {
 }
 
 struct GeneratedWorldSession {
+    world_spawn: Option<[i32; 3]>,
     paths: LegacyWorldPaths,
     seed: i64,
     world_time: WorldClock,
@@ -955,17 +956,17 @@ impl InteractiveWorld {
     }
 
     fn build_generated(
-        seed: i64,
-        day_time: i64,
-        weather: WorldWeather,
-        paths: LegacyWorldPaths,
+        session: &GeneratedWorldSession,
         storage: &mut PspStorage,
         heap: &mut HeapAccounting,
         log: &mut SessionLog,
         renderer: &mut HardwareRenderer,
         loading: &mut WorldLoadingScreen,
     ) -> PlatformResult<(Self, DVec3)> {
-        let center = ChunkPos::new(0, 0);
+        let seed = session.seed;
+        let paths = session.paths.clone();
+        let day_time = session.world_time.day_time();
+        let weather = session.world_weather;
         let window =
             ChunkWindow::new(CHUNK_WINDOW_RADIUS).map_err(|_| invalid_error(Operation::Memory))?;
         let mut chunks = ChunkStore::new(
@@ -990,145 +991,155 @@ impl InteractiveWorld {
         loading.present(renderer, "terrain", 0, CHUNK_WINDOW_CHUNKS)?;
         log.line(storage, format_args!("generation,stage=begin,seed={seed}"));
         log.flush(storage);
-        let window_radius = i32::from(CHUNK_WINDOW_RADIUS);
-        for z_offset in -window_radius..=window_radius {
-            for x_offset in -window_radius..=window_radius {
-                let position = ChunkPos::new(x_offset, z_offset);
-                log.line(
+        let saved_spawn = session.world_spawn.filter(|_| !session.created);
+        let [spawn_x, spawn_y, spawn_z] = saved_spawn.unwrap_or([0, 64, 0]);
+        let [x, _, z] = session.player.map_or(
+            [f64::from(spawn_x), f64::from(spawn_y), f64::from(spawn_z)],
+            |player| player.motion.position,
+        );
+        let mut positions = [ChunkPos::new(0, 0); CHUNK_WINDOW_CHUNKS];
+        let center = window
+            .plan_startup(x, z, &mut positions)
+            .map_err(|_| invalid_error(Operation::Read))?;
+        log.line(
+            storage,
+            format_args!(
+                "generation,stage=window,center_x={},center_z={},restored={}",
+                center.x,
+                center.z,
+                session.player.is_some()
+            ),
+        );
+        for position in positions {
+            log.line(
+                storage,
+                format_args!(
+                    "generation,stage=chunk_begin,seed={seed},x={},z={}",
+                    position.x, position.z
+                ),
+            );
+            log.flush(storage);
+            let region_position = position.region_and_local().0;
+            if paths
+                .region_exists(storage, region_position)
+                .map_err(|error| world_directory_error(error, Operation::Read))?
+            {
+                let region_paths = paths
+                    .region_paths(region_position)
+                    .map_err(|error| world_directory_error(error, Operation::Read))?;
+                ensure_region_cached_at(
                     storage,
-                    format_args!(
-                        "generation,stage=chunk_begin,seed={seed},x={},z={}",
-                        position.x, position.z
-                    ),
-                );
-                log.flush(storage);
-                let region_position = position.region_and_local().0;
-                if paths
-                    .region_exists(storage, region_position)
-                    .map_err(|error| world_directory_error(error, Operation::Read))?
-                {
-                    let region_paths = paths
-                        .region_paths(region_position)
-                        .map_err(|error| world_directory_error(error, Operation::Read))?;
-                    ensure_region_cached_at(
-                        storage,
-                        heap,
-                        &mut region_cache,
-                        region_position,
-                        &region_paths,
+                    heap,
+                    &mut region_cache,
+                    region_position,
+                    &region_paths,
+                )?;
+                let region_bytes = &region_cache
+                    .as_ref()
+                    .ok_or_else(|| invalid_error(Operation::Read))?
+                    .bytes();
+                if region_contains_chunk(region_bytes, position)? {
+                    let report = import_region_chunk(region_bytes, position, &mut chunks)
+                        .map_err(|_| invalid_error(Operation::Read))?;
+                    for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+                        chunks
+                            .advance_lifecycle(report.handle, state)
+                            .map_err(chunk_error)?;
+                    }
+                    chunk_handles.push(report.handle);
+                    loading.present(
+                        renderer,
+                        "terrain",
+                        chunk_handles.len(),
+                        CHUNK_WINDOW_CHUNKS,
                     )?;
-                    let region_bytes = &region_cache
-                        .as_ref()
-                        .ok_or_else(|| invalid_error(Operation::Read))?
-                        .bytes();
-                    if region_contains_chunk(region_bytes, position)? {
-                        let report = import_region_chunk(region_bytes, position, &mut chunks)
-                            .map_err(|_| invalid_error(Operation::Read))?;
-                        for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
-                            chunks
-                                .advance_lifecycle(report.handle, state)
-                                .map_err(chunk_error)?;
-                        }
-                        chunk_handles.push(report.handle);
-                        loading.present(
-                            renderer,
-                            "terrain",
-                            chunk_handles.len(),
-                            CHUNK_WINDOW_CHUNKS,
-                        )?;
-                        log.line(
-                            storage,
-                            format_args!(
-                                "generation,stage=chunk_loaded,seed={seed},x={},z={},source=anvil",
-                                position.x, position.z
-                            ),
-                        );
-                        log.flush(storage);
-                        continue;
-                    }
+                    log.line(
+                        storage,
+                        format_args!(
+                            "generation,stage=chunk_loaded,seed={seed},x={},z={},source=anvil",
+                            position.x, position.z
+                        ),
+                    );
+                    log.flush(storage);
+                    continue;
                 }
-                let handle = chunks.request_chunk(position).map_err(chunk_error)?;
-                let generation_started = PspClock.now_micros()?;
-                let mut pending = match generator.begin_chunk_generation(position) {
-                    Ok(pending) => pending,
-                    Err(error) => {
-                        let _ = chunks.evict_clean(handle);
-                        return Err(terrain_error(error));
-                    }
-                };
-                let preparation_us =
-                    PspClock.now_micros()?.saturating_sub(generation_started);
-                let mut generation_slices = 0_u32;
-                let mut max_generation_slice_us = 0_u64;
-                let mut total_generation_slice_us = 0_u64;
-                loop {
-                    let slice_started = PspClock.now_micros()?;
-                    let generation_budget = pending
-                        .recommended_work_budget(GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME);
-                    let complete = match generator.advance_chunk_generation(
-                        &mut pending,
-                        generation_budget,
-                    ) {
+            }
+            let handle = chunks.request_chunk(position).map_err(chunk_error)?;
+            let generation_started = PspClock.now_micros()?;
+            let mut pending = match generator.begin_chunk_generation(position) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    let _ = chunks.evict_clean(handle);
+                    return Err(terrain_error(error));
+                }
+            };
+            let preparation_us = PspClock.now_micros()?.saturating_sub(generation_started);
+            let mut generation_slices = 0_u32;
+            let mut max_generation_slice_us = 0_u64;
+            let mut total_generation_slice_us = 0_u64;
+            loop {
+                let slice_started = PspClock.now_micros()?;
+                let generation_budget =
+                    pending.recommended_work_budget(GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME);
+                let complete =
+                    match generator.advance_chunk_generation(&mut pending, generation_budget) {
                         Ok(complete) => complete,
                         Err(error) => {
                             let _ = chunks.evict_clean(handle);
                             return Err(terrain_error(error));
                         }
                     };
-                    let slice_us = PspClock
-                        .now_micros()?
-                        .saturating_sub(slice_started);
-                    generation_slices = generation_slices.saturating_add(1);
-                    max_generation_slice_us = max_generation_slice_us.max(slice_us);
-                    total_generation_slice_us = total_generation_slice_us.saturating_add(slice_us);
-                    if complete {
-                        break;
-                    }
+                let slice_us = PspClock.now_micros()?.saturating_sub(slice_started);
+                generation_slices = generation_slices.saturating_add(1);
+                max_generation_slice_us = max_generation_slice_us.max(slice_us);
+                total_generation_slice_us = total_generation_slice_us.saturating_add(slice_us);
+                if complete {
+                    break;
                 }
-                let publish_started = PspClock.now_micros()?;
-                if let Err(error) = generator.publish_chunk_generation(&mut chunks, handle, &pending) {
-                    let _ = chunks.evict_clean(handle);
-                    return Err(terrain_error(error));
-                }
-                let publish_us = PspClock.now_micros()?.saturating_sub(publish_started);
-                for state in [
-                    ChunkLifecycle::Lighting,
-                    ChunkLifecycle::MeshPending,
-                    ChunkLifecycle::Ready,
-                ] {
-                    chunks
-                        .advance_lifecycle(handle, state)
-                        .map_err(chunk_error)?;
-                }
-                let lighting_started = PspClock.now_micros()?;
-                rebuild_runtime_skylight_sections(&mut chunks, &[handle], heap)?;
-                let lighting_us = PspClock.now_micros()?.saturating_sub(lighting_started);
-                generated_any_chunk = true;
-                chunk_handles.push(handle);
-                loading.present(
-                    renderer,
-                    "terrain",
-                    chunk_handles.len(),
-                    CHUNK_WINDOW_CHUNKS,
-                )?;
-                log.line(
-                    storage,
-                    format_args!(
-                        "generation,stage=chunk_ready,seed={seed},x={},z={},sections={},prepare_us={},slices={},slice_total_us={},max_slice_us={},publish_us={},lighting_us={},elapsed_us={}",
-                        position.x,
-                        position.z,
-                        chunks.section_count(),
-                        preparation_us,
-                        generation_slices,
-                        total_generation_slice_us,
-                        max_generation_slice_us,
-                        publish_us,
-                        lighting_us,
-                        PspClock.now_micros()?.saturating_sub(generation_started)
-                    ),
-                );
-                log.flush(storage);
             }
+            let publish_started = PspClock.now_micros()?;
+            if let Err(error) = generator.publish_chunk_generation(&mut chunks, handle, &pending) {
+                let _ = chunks.evict_clean(handle);
+                return Err(terrain_error(error));
+            }
+            let publish_us = PspClock.now_micros()?.saturating_sub(publish_started);
+            for state in [
+                ChunkLifecycle::Lighting,
+                ChunkLifecycle::MeshPending,
+                ChunkLifecycle::Ready,
+            ] {
+                chunks
+                    .advance_lifecycle(handle, state)
+                    .map_err(chunk_error)?;
+            }
+            let lighting_started = PspClock.now_micros()?;
+            rebuild_runtime_skylight_sections(&mut chunks, &[handle], heap)?;
+            let lighting_us = PspClock.now_micros()?.saturating_sub(lighting_started);
+            generated_any_chunk = true;
+            chunk_handles.push(handle);
+            loading.present(
+                renderer,
+                "terrain",
+                chunk_handles.len(),
+                CHUNK_WINDOW_CHUNKS,
+            )?;
+            log.line(
+                storage,
+                format_args!(
+                    "generation,stage=chunk_ready,seed={seed},x={},z={},sections={},prepare_us={},slices={},slice_total_us={},max_slice_us={},publish_us={},lighting_us={},elapsed_us={}",
+                    position.x,
+                    position.z,
+                    chunks.section_count(),
+                    preparation_us,
+                    generation_slices,
+                    total_generation_slice_us,
+                    max_generation_slice_us,
+                    publish_us,
+                    lighting_us,
+                    PspClock.now_micros()?.saturating_sub(generation_started)
+                ),
+            );
+            log.flush(storage);
         }
 
         // New in-memory terrain has no Anvil light arrays yet. Start with a
@@ -1141,7 +1152,19 @@ impl InteractiveWorld {
             rebuild_runtime_skylight_sections(&mut chunks, &spawn_neighborhood, heap)?;
         }
 
-        let spawn = find_safe_spawn(&chunks, 0, 0)?;
+        // The player can resume far from the original world spawn. Never derive
+        // level.dat spawn from the terrain under a returning player.
+        let spawn = if session.player.is_none() {
+            find_safe_spawn(&chunks, spawn_x, spawn_z)?
+        } else if saved_spawn.is_some() {
+            DVec3::new(
+                f64::from(spawn_x) + 0.5,
+                f64::from(spawn_y),
+                f64::from(spawn_z) + 0.5,
+            )
+        } else {
+            return Err(invalid_error(Operation::Read));
+        };
         if cfg!(any(
             feature = "glass-preview",
             feature = "glass-preview-opaque"
@@ -5932,8 +5955,8 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             )
             .map_err(|error| world_directory_error(error, Operation::Open))?;
         log.startup_stage(storage, "world_metadata_opened");
-        let world_time = paths
-            .load_world_time(storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        let (world_time, world_spawn) = paths
+            .load_world_time_and_spawn(storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
             .map_err(|error| world_directory_error(error, Operation::Read))?;
         paths
             .write_session_lock(storage, now_millis)
@@ -5957,6 +5980,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             ),
         );
         Some(GeneratedWorldSession {
+            world_spawn,
             paths,
             seed: opened.seed,
             world_time: WorldClock::new(world_time.time, world_time.day_time),
@@ -5986,21 +6010,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             .as_mut()
             .ok_or_else(|| invalid_error(Operation::Render))?;
         let built = InteractiveWorld::build_generated(
-            generated_seed,
             generated_session
                 .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Open))?
-                .world_time
-                .day_time(),
-            generated_session
-                .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Open))?
-                .world_weather,
-            generated_session
-                .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Open))?
-                .paths
-                .clone(),
+                .ok_or_else(|| invalid_error(Operation::Open))?,
             storage,
             &mut heap,
             log,
