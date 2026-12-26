@@ -256,3 +256,33 @@ fn rejected_tree_preserves_rng_and_prior_staged_writes() {
         matches!(chunks.block(origin),BlockQuery::Loaded(state) if state.legacy_id().raw()==17)
     );
 }
+
+#[test]
+fn interrupted_ore_stage_cannot_publish_or_continue_after_a_player_edit() {
+    use rustcraft_core::{
+        blocks::BlockState,
+        java_compat::JavaRandom,
+        world::BlockPos,
+        worldgen::{
+            carver::LegacyOverworldCarver,
+            population::{PopulationBatch, PopulationError},
+        },
+    };
+    let mut chunks = surface_square();
+    let target = ChunkPos::new(-1, -1);
+    let mut stage = PopulationBatch::begin(&chunks, target)
+        .unwrap()
+        .unwrap()
+        .begin_ores(JavaRandom::new(3));
+    let math = LegacyOverworldCarver::new().unwrap();
+    assert!(!stage.advance(&chunks, &math, 19).unwrap());
+    chunks
+        .set_block(BlockPos::new(0, 60, 0), BlockState::from_raw(1))
+        .unwrap();
+    assert_eq!(
+        stage.advance(&chunks, &math, usize::MAX),
+        Err(PopulationError::StaleSquare)
+    );
+    assert_eq!(stage.attempted(), 19);
+    assert!(stage.finish().is_none());
+}

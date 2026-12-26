@@ -256,11 +256,27 @@ fn resident_ore_transaction_matches_all_java_stage_fixtures() {
             }
         }
         let target = ChunkPos::new(case.chunk_x, case.chunk_z);
+        let mut job = PopulationBatch::begin(&chunks, target)
+            .unwrap()
+            .unwrap()
+            .begin_ores(JavaRandom::new(case.seed));
+        assert!(!job.advance(&chunks, &math, 0).unwrap());
+        assert_eq!(job.attempted(), 0);
+        let mut n = 0;
+        for budget in [1, 19, 1, 9, 1, 19, 1, 19, 2, 8, 1, 1] {
+            n += budget;
+            assert_eq!(job.advance(&chunks, &math, budget).unwrap(), n == 82);
+            assert_eq!(job.attempted(), n);
+        }
+        assert!(job.advance(&chunks, &math, usize::MAX).unwrap());
+        let (sliced, mut after) = job.finish().unwrap();
+        assert_eq!(after.next_int(), case.next_random_int);
         let mut batch = PopulationBatch::begin(&chunks, target).unwrap().unwrap();
         let mut random = JavaRandom::new(case.seed);
         assert_eq!(batch.stage_ores(&chunks, &math, &mut random).unwrap(), 82);
         assert_eq!(random.next_int(), case.next_random_int);
-        assert_eq!(batch.commit(&mut chunks).unwrap(), case.expected.len());
+        assert_eq!(sliced.pending_writes(), batch.pending_writes());
+        assert_eq!(sliced.commit(&mut chunks).unwrap(), case.expected.len());
         for (x, y, z, id, metadata) in case.expected {
             let BlockQuery::Loaded(state) = chunks.block(BlockPos::new(x, y, z)) else {
                 panic!()

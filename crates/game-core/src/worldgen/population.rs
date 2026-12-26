@@ -86,7 +86,10 @@ fn odd_population_multiplier(value: i64) -> i64 {
 
 use super::{
     carver::LegacyOverworldCarver,
-    ore::{OreBlockAccess, OreVeinError, generate_standard_ore_stage},
+    ore::{
+        OreBlockAccess, OreVeinError, STANDARD_ORE_ATTEMPTS, generate_standard_ore_stage,
+        standard_ore_attempt,
+    },
     tree::{LegacyTreeKind, TreeBlockAccess, TreeFeatureError, generate_tree},
 };
 use crate::{
@@ -223,6 +226,20 @@ impl PopulationBatch {
         Ok(tree.placed)
     }
 
+    /// Transfer exclusive ownership until the entire stage is ready. Dropping
+    /// an interrupted job cannot publish part of a vein or advance caller RNG.
+    pub fn begin_ores(self, random: JavaRandom) -> PendingOreStage {
+        PendingOreStage {
+            batch: self,
+            random,
+            attempted: 0,
+        }
+    }
+
+    pub fn pending_writes(&self) -> &[ChunkBlockWrite] {
+        &self.writes
+    }
+
     pub fn stage_ores(
         &mut self,
         chunks: &ChunkStore,
@@ -293,5 +310,58 @@ impl TreeBlockAccess for PopulationView<'_> {
 impl OreBlockAccess for PopulationView<'_> {
     fn block_id_at(&self, position: BlockPos) -> Option<u8> {
         self.read(position)
+    }
+}
+
+/// Work budget is measured in whole vein attempts, not milliseconds.
+pub struct PendingOreStage {
+    batch: PopulationBatch,
+    random: JavaRandom,
+    attempted: usize,
+}
+
+impl PendingOreStage {
+    pub fn attempted(&self) -> usize {
+        self.attempted
+    }
+
+    pub fn advance(
+        &mut self,
+        chunks: &ChunkStore,
+        math: &LegacyOverworldCarver,
+        budget: usize,
+    ) -> Result<bool, PopulationError> {
+        self.batch.validate(chunks)?;
+        let end = self
+            .attempted
+            .saturating_add(budget)
+            .min(STANDARD_ORE_ATTEMPTS);
+        while self.attempted < end {
+            let mut next = self.random;
+            let vein = standard_ore_attempt(
+                math,
+                &mut next,
+                self.batch.target.x,
+                self.batch.target.z,
+                self.attempted,
+                &PopulationView {
+                    batch: &self.batch,
+                    chunks,
+                },
+            )
+            .map_err(PopulationError::Ore)?;
+            self.batch.merge(
+                vein.writes
+                    .iter()
+                    .map(|w| (w.position, w.block_id, w.metadata)),
+            )?;
+            self.random = next;
+            self.attempted += 1;
+        }
+        Ok(self.attempted == STANDARD_ORE_ATTEMPTS)
+    }
+
+    pub fn finish(self) -> Option<(PopulationBatch, JavaRandom)> {
+        (self.attempted == STANDARD_ORE_ATTEMPTS).then_some((self.batch, self.random))
     }
 }
