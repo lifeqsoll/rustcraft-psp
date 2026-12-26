@@ -86,7 +86,7 @@ pub use transaction::{
 };
 pub use world_directory::{
     CreativeWorldCatalog, CreativeWorldSlot, CreativeWorldSlots, LegacyRegionPaths,
-    LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError,
+    LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError, WorldStartup,
 };
 pub use world_metadata::{
     LegacyWorldData, LegacyWorldTime, WorldMetadataBuildError, build_legacy_level_dat,

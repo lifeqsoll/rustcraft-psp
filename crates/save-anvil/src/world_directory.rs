@@ -39,6 +39,53 @@ const CREATIVE_WORLD_SLOT_DIRECTORIES: [&str; 8] = [
     "CREATIVE_08",
 ];
 
+/// Metadata selected for gameplay. Keep the recovery state until the first
+/// successful replacement so a bad primary cannot displace the only good copy.
+#[derive(Debug)]
+pub struct WorldStartup {
+    pub time: LegacyWorldTime,
+    pub spawn: [i32; 3],
+    recovered: bool,
+}
+
+impl WorldStartup {
+    pub fn recovered(&self) -> bool {
+        self.recovered
+    }
+
+    pub fn save<S: Storage>(
+        &mut self,
+        paths: &LegacyWorldPaths,
+        storage: &mut S,
+        world: LegacyWorldData,
+        limits: NbtLimits,
+        compression: CompressionLimits,
+    ) -> Result<(), WorldDirectoryError> {
+        if !self.recovered {
+            return paths.save_world_data(storage, world, limits, compression);
+        }
+        // Recheck the backup before touching either name. This extra read
+        // happens only after a recovery, never during normal autosaves.
+        let current = paths.load_world_startup(storage, world.seed, limits, compression)?;
+        if !current.recovered || current.time != self.time || current.spawn != self.spawn {
+            return Err(WorldDirectoryError::RecoveryConflict);
+        }
+        let bytes = build_legacy_level_dat(world, limits, compression)
+            .map_err(WorldDirectoryError::MetadataBuild)?;
+        stage_file(storage, &paths.level_dat_temp, &bytes)?;
+        if path_exists(storage, &paths.level_dat)? {
+            let bad = child_path(paths.root(), "level.dat.invalid")?;
+            if path_exists(storage, &bad)? {
+                return Err(WorldDirectoryError::RecoveryConflict);
+            }
+            storage.rename(&paths.level_dat, &bad)?;
+        }
+        storage.rename(&paths.level_dat_temp, &paths.level_dat)?;
+        self.recovered = false;
+        Ok(())
+    }
+}
+
 /// Minecraft save paths for one world. The parent directory of `root` must
 /// already exist; [`create_layout`](Self::create_layout) creates the world and
 /// its standard 1.5.2 child directories.
@@ -233,6 +280,7 @@ impl CreativeWorldCatalog {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorldDirectoryError {
     InvalidWorldPath,
+    RecoveryConflict,
     InvalidPlayerName,
     AllocationFailed,
     Storage(PlatformError),
@@ -685,18 +733,22 @@ impl LegacyWorldPaths {
         expected_seed: i64,
         nbt_limits: NbtLimits,
         compression_limits: CompressionLimits,
-    ) -> Result<(LegacyWorldTime, [i32; 3]), WorldDirectoryError> {
-        let mut read = |path: &str| {
+    ) -> Result<WorldStartup, WorldDirectoryError> {
+        let mut read = |path: &str, recovered| {
             let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
             let fields = level_fields(&document)?;
             if level_seed(fields)? != expected_seed {
                 return Err(WorldFileReadError::SeedMismatch);
             }
             let (time, spawn) = level_time(fields)?;
-            Ok((time, spawn.ok_or(WorldFileReadError::InvalidSpawn)?))
+            Ok(WorldStartup {
+                time,
+                spawn: spawn.ok_or(WorldFileReadError::InvalidSpawn)?,
+                recovered,
+            })
         };
-        read(&self.level_dat).or_else(|primary| {
-            read(&self.level_dat_old)
+        read(&self.level_dat, false).or_else(|primary| {
+            read(&self.level_dat_old, true)
                 .map_err(|backup| WorldDirectoryError::PrimaryAndBackupInvalid { primary, backup })
         })
     }
@@ -1162,11 +1214,9 @@ fn read_compound_file<S: Storage>(
     }
 }
 
-fn replace_with_backup<S: Storage>(
+fn stage_file<S: Storage>(
     storage: &mut S,
     temp_path: &str,
-    primary_path: &str,
-    backup_path: &str,
     bytes: &[u8],
 ) -> Result<(), WorldDirectoryError> {
     let file = storage.open(
@@ -1189,6 +1239,17 @@ fn replace_with_backup<S: Storage>(
         (Ok(()), Ok(())) => {}
     }
 
+    Ok(())
+}
+
+fn replace_with_backup<S: Storage>(
+    storage: &mut S,
+    temp_path: &str,
+    primary_path: &str,
+    backup_path: &str,
+    bytes: &[u8],
+) -> Result<(), WorldDirectoryError> {
+    stage_file(storage, temp_path, bytes)?;
     if path_exists(storage, primary_path)? {
         if path_exists(storage, backup_path)? {
             storage.remove_file(backup_path)?;

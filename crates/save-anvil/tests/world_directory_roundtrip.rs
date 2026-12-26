@@ -2069,15 +2069,47 @@ fn startup_rejects_partial_spawn_and_recovers_only_a_matching_snapshot() {
     );
     old.seed = 3;
     write_backup(old);
-    let (time, spawn) = paths
+    let mut startup = paths
         .load_world_startup(&mut storage, 3, limits, compression)
         .unwrap();
-    assert_eq!(time.time, 901);
-    assert_eq!(spawn, [-513, 65, 0]);
+    assert!(startup.recovered());
+    assert_eq!(startup.time.time, 901);
+    assert_eq!(startup.spawn, [-513, 65, 0]);
     assert_eq!(std::fs::read(&primary).unwrap(), partial);
-    std::fs::write(&primary, record).unwrap();
-    let (time, spawn) = paths
+    let good = std::fs::read(&backup).unwrap();
+    let invalid = primary.with_file_name("level.dat.invalid");
+    std::fs::write(&invalid, b"previous damage").unwrap();
+    let mut save = || {
+        startup.save(
+            &paths,
+            &mut storage,
+            world_data(Vec::new()),
+            limits,
+            compression,
+        )
+    };
+    assert!(save().is_err());
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"previous damage");
+    assert_eq!(std::fs::read(&primary).unwrap(), partial);
+    std::fs::remove_file(&invalid).unwrap();
+    save().unwrap();
+    assert!(!startup.recovered());
+    assert_eq!(std::fs::read(&invalid).unwrap(), partial);
+    assert_eq!(std::fs::read(&backup).unwrap(), good);
+    assert_eq!(std::fs::read(&primary).unwrap(), record);
+    let loaded = paths
         .load_world_startup(&mut storage, 3, limits, compression)
         .unwrap();
-    assert_eq!((time.time, spawn), (17, [0, 65, 0]));
+    assert!(!loaded.recovered());
+    assert_eq!((loaded.time.time, loaded.spawn), (17, [0, 65, 0]));
+    startup
+        .save(
+            &paths,
+            &mut storage,
+            world_data(Vec::new()),
+            limits,
+            compression,
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), record);
 }

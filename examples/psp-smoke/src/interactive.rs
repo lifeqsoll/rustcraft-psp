@@ -679,7 +679,7 @@ struct PendingLightRebuild {
 }
 
 struct GeneratedWorldSession {
-    world_spawn: [i32; 3],
+    startup: rustcraft_save_anvil::WorldStartup,
     paths: LegacyWorldPaths,
     seed: i64,
     world_time: WorldClock,
@@ -991,7 +991,7 @@ impl InteractiveWorld {
         loading.present(renderer, "terrain", 0, CHUNK_WINDOW_CHUNKS)?;
         log.line(storage, format_args!("generation,stage=begin,seed={seed}"));
         log.flush(storage);
-        let [spawn_x, spawn_y, spawn_z] = session.world_spawn;
+        let [spawn_x, spawn_y, spawn_z] = session.startup.spawn;
         let [x, _, z] = session.player.map_or(
             [f64::from(spawn_x), f64::from(spawn_y), f64::from(spawn_z)],
             |player| player.motion.position,
@@ -4786,13 +4786,14 @@ fn restore_creative_hotbar(inventory: LegacyPlayerInventory) -> PlatformResult<C
 
 fn save_generated_world_metadata(
     storage: &mut PspStorage,
-    session: &GeneratedWorldSession,
+    session: &mut GeneratedWorldSession,
     spawn: DVec3,
     last_played: i64,
 ) -> PlatformResult<()> {
     session
-        .paths
-        .save_world_data(
+        .startup
+        .save(
+            &session.paths,
             storage,
             generated_world_data(
                 session.seed,
@@ -4817,7 +4818,7 @@ fn save_generated_session(
     storage: &mut PspStorage,
     world: &mut InteractiveWorld,
     heap: &mut HeapAccounting,
-    session: &GeneratedWorldSession,
+    session: &mut GeneratedWorldSession,
     spawn: DVec3,
     player: &PlayerController,
     hotbar: &CreativeHotbar,
@@ -5952,7 +5953,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             )
             .map_err(|error| world_directory_error(error, Operation::Open))?;
         log.startup_stage(storage, "world_metadata_opened");
-        let (world_time, world_spawn) = paths
+        let startup = paths
             .load_world_startup(
                 storage,
                 opened.seed,
@@ -5960,6 +5961,10 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 CompressionLimits::DEFAULT,
             )
             .map_err(|error| world_directory_error(error, Operation::Read))?;
+        let world_time = startup.time;
+        if startup.recovered() {
+            log.line(storage, "world_metadata,recovered=level.dat_old");
+        }
         paths
             .write_session_lock(storage, now_millis)
             .map_err(|error| world_directory_error(error, Operation::Write))?;
@@ -5982,7 +5987,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             ),
         );
         Some(GeneratedWorldSession {
-            world_spawn,
+            startup,
             paths,
             seed: opened.seed,
             world_time: WorldClock::new(world_time.time, world_time.day_time),
@@ -6037,7 +6042,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         log.line(storage, "session,world_mode=saved_anvil");
         InteractiveWorld::build_saved(storage, &mut heap, log)?
     };
-    if let Some(session) = generated_session.as_ref()
+    if let Some(session) = generated_session.as_mut()
         && session.created
     {
         let now_millis = wall_clock_unix_millis()?;
@@ -7652,7 +7657,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         last_frame_started = frame_end;
         stats.frames_in_window = stats.frames_in_window.saturating_add(1);
 
-        if let Some(session) = generated_session.as_ref()
+        if let Some(session) = generated_session.as_mut()
             && generated_autosave.due(frame_end)
         {
             let save_started = clock.now_micros()?;
@@ -7734,8 +7739,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     }
 
     let snapshot = player.snapshot().map_err(player_error)?;
-    if let Some(session) = generated_session.as_ref() {
-        log.line(storage, "shutdown_save,stage=begin,reason=home_exit");
+    if let Some(session) = generated_session.as_mut() {
+        let reason = if exit_requested { "start_hold" } else { "home_exit" };
+        log.line(storage, format_args!("shutdown_save,stage=begin,reason={reason}"));
         log.flush(storage);
         let save_started = clock.now_micros()?;
         if let Err(error) = save_generated_session(
