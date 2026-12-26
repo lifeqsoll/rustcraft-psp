@@ -302,3 +302,23 @@ the shared-RNG transaction. Do not persist `TerrainPopulated=true` until the vil
 stronghold, temple, lake, dungeon, biome-decoration, and snow/ice calls and
 their persistence effects run in original order. Add the rare golden-apple
 loot trace before final compatibility gates.
+
+### Population transactions and save ownership
+
+`PopulationBatch` stages ordinary oak, birch and standard ore writes against
+a resident 2×2 square. Later feature reads see earlier staged changes.
+Publication checks all four handle generations and block revisions before
+one atomic write. Callers must scope batches to a single world and discard
+the batch and its working RNG together on cancellation. The four Java ore
+stage fixtures also run against resident stone chunks, checking changed
+block counts, coordinates, IDs, metadata and the next RNG draw.
+
+Gameplay saves update the existing Anvil document when one is present.
+The runtime replaces block data, heights and supplied light arrays while
+retaining the original population flag, biome map, entity lists, pending
+ticks and extension fields. This preserves data without simulating entities
+or ticking the stored entries. New terrain still starts unpopulated.
+
+The PSP generator does not yet invoke the complete ordered population pass.
+The transaction tests do not establish stage eligibility, an adequate PSP
+frame budget, or crash-safe multi-chunk publication.

@@ -83,3 +83,215 @@ impl OverworldPopulationSeed {
 fn odd_population_multiplier(value: i64) -> i64 {
     (value / 2).wrapping_mul(2).wrapping_add(1)
 }
+
+use super::{
+    carver::LegacyOverworldCarver,
+    ore::{OreBlockAccess, OreVeinError, generate_standard_ore_stage},
+    tree::{LegacyTreeKind, TreeBlockAccess, TreeFeatureError, generate_tree},
+};
+use crate::{
+    blocks::{BlockState, LegacyBlockId},
+    chunks::{BlockQuery, ChunkBlockWrite, ChunkError, ChunkHandle, ChunkStore},
+    world::{BlockPos, ChunkPos},
+};
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PopulationError {
+    Chunk(ChunkError),
+    Tree(TreeFeatureError),
+    Ore(OreVeinError),
+    StaleSquare,
+    InvalidWrite,
+    AllocationFailed,
+}
+
+impl From<ChunkError> for PopulationError {
+    fn from(value: ChunkError) -> Self {
+        Self::Chunk(value)
+    }
+}
+
+/// A bounded transaction over one resident 2x2 footprint. The caller supplies
+/// the RNG at the proper stage of the shared sequence and owns eligibility.
+/// No stage here sets TerrainPopulated or commits an incomplete decoration pass.
+pub struct PopulationBatch {
+    target: ChunkPos,
+    handles: [ChunkHandle; 4],
+    revisions: [u64; 4],
+    writes: Vec<ChunkBlockWrite>,
+}
+
+impl PopulationBatch {
+    pub fn begin(chunks: &ChunkStore, target: ChunkPos) -> Result<Option<Self>, ChunkError> {
+        let Some(handles) = chunks.population_chunk_square(target)? else {
+            return Ok(None);
+        };
+        let mut revisions = [0; 4];
+        for (revision, handle) in revisions.iter_mut().zip(handles) {
+            *revision = chunks.revision(handle)?;
+        }
+        Ok(Some(Self {
+            target,
+            handles,
+            revisions,
+            writes: Vec::new(),
+        }))
+    }
+
+    fn validate(&self, chunks: &ChunkStore) -> Result<(), PopulationError> {
+        if chunks.population_chunk_square(self.target)? != Some(self.handles) {
+            return Err(PopulationError::StaleSquare);
+        }
+        for (handle, revision) in self.handles.into_iter().zip(self.revisions) {
+            if chunks.revision(handle)? != revision {
+                return Err(PopulationError::StaleSquare);
+            }
+        }
+        Ok(())
+    }
+
+    fn index(&self, pos: BlockPos) -> Option<usize> {
+        let chunk = pos.chunk();
+        let x = chunk.x.checked_sub(self.target.x)?;
+        let z = chunk.z.checked_sub(self.target.z)?;
+        ((0..2).contains(&x) && (0..2).contains(&z) && (0..256).contains(&pos.y))
+            .then(|| (x + 2 * z) as usize)
+    }
+
+    fn lookup(&self, pos: BlockPos) -> Result<usize, usize> {
+        self.writes
+            .binary_search_by_key(&(pos.y, pos.z, pos.x), |w| {
+                (w.position.y, w.position.z, w.position.x)
+            })
+    }
+
+    // Validate the whole stage before altering the overlay or consuming RNG.
+    fn merge(
+        &mut self,
+        writes: impl ExactSizeIterator<Item = (BlockPos, u8, u8)> + Clone,
+    ) -> Result<(), PopulationError> {
+        if writes
+            .clone()
+            .any(|(pos, _, meta)| self.index(pos).is_none() || meta > 15)
+        {
+            return Err(PopulationError::InvalidWrite);
+        }
+        self.writes
+            .try_reserve(writes.len())
+            .map_err(|_| PopulationError::AllocationFailed)?;
+        for (pos, id, meta) in writes {
+            let state = BlockState::new(
+                LegacyBlockId::new(u16::from(id)).expect("byte block ID"),
+                meta,
+            )
+            .expect("validated metadata");
+            let entry = ChunkBlockWrite::new(pos, state);
+            match self.lookup(pos) {
+                Ok(i) => self.writes[i] = entry,
+                Err(i) => self.writes.insert(i, entry),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stage_tree(
+        &mut self,
+        chunks: &ChunkStore,
+        kind: LegacyTreeKind,
+        random: &mut JavaRandom,
+        origin: BlockPos,
+    ) -> Result<bool, PopulationError> {
+        self.validate(chunks)?;
+        let mut next = *random;
+        let tree = generate_tree(
+            kind,
+            &mut next,
+            origin,
+            &PopulationView {
+                batch: self,
+                chunks,
+            },
+        )
+        .map_err(PopulationError::Tree)?;
+        self.merge(
+            tree.writes
+                .iter()
+                .map(|w| (w.position, w.block_id, w.metadata)),
+        )?;
+        *random = next;
+        Ok(tree.placed)
+    }
+
+    pub fn stage_ores(
+        &mut self,
+        chunks: &ChunkStore,
+        math: &LegacyOverworldCarver,
+        random: &mut JavaRandom,
+    ) -> Result<u16, PopulationError> {
+        self.validate(chunks)?;
+        let mut next = *random;
+        let ores = generate_standard_ore_stage(
+            math,
+            &mut next,
+            self.target.x,
+            self.target.z,
+            &PopulationView {
+                batch: self,
+                chunks,
+            },
+        )
+        .map_err(PopulationError::Ore)?;
+        self.merge(
+            ores.writes
+                .iter()
+                .map(|w| (w.position, w.block_id, w.metadata)),
+        )?;
+        *random = next;
+        Ok(ores.attempted_veins)
+    }
+
+    pub fn commit(self, chunks: &mut ChunkStore) -> Result<usize, PopulationError> {
+        self.validate(chunks)?;
+        Ok(chunks.set_blocks_atomic(&self.writes)?)
+    }
+}
+
+struct PopulationView<'a> {
+    batch: &'a PopulationBatch,
+    chunks: &'a ChunkStore,
+}
+
+impl PopulationView<'_> {
+    fn read(&self, position: BlockPos) -> Option<u8> {
+        // Vein ellipsoids can extend below bedrock. Vertical out-of-world
+        // reads are air, unlike horizontal reads into a missing neighbor.
+        if !(0..256).contains(&position.y) {
+            return Some(0);
+        }
+        let index = self.batch.index(position)?;
+        let state = if let Ok(i) = self.batch.lookup(position) {
+            self.batch.writes[i].state
+        } else {
+            let BlockQuery::Loaded(state) = self
+                .chunks
+                .resident_block(self.batch.handles[index], position)
+                .ok()?
+            else {
+                return None;
+            };
+            state
+        };
+        u8::try_from(state.legacy_id().raw()).ok()
+    }
+}
+impl TreeBlockAccess for PopulationView<'_> {
+    fn block_id_at(&self, position: BlockPos) -> Option<u8> {
+        self.read(position)
+    }
+}
+impl OreBlockAccess for PopulationView<'_> {
+    fn block_id_at(&self, position: BlockPos) -> Option<u8> {
+        self.read(position)
+    }
+}

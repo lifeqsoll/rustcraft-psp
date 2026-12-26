@@ -215,3 +215,60 @@ fn parse_ore_stage_fixture(contents: &str) -> Vec<OreStageCase> {
     }
     cases
 }
+
+#[test]
+fn resident_ore_transaction_matches_all_java_stage_fixtures() {
+    use rustcraft_core::{
+        blocks::BlockState,
+        chunks::{BlockQuery, ChunkLifecycle, ChunkStore, ChunkStoreConfig},
+        world::ChunkPos,
+        worldgen::population::PopulationBatch,
+    };
+    let math = LegacyOverworldCarver::new().unwrap();
+    let cases = parse_ore_stage_fixture(JAVA_ORE_STAGES);
+    assert_eq!(cases.len(), 4);
+    for case in cases {
+        let mut chunks = ChunkStore::new(ChunkStoreConfig::new(4, 32, 32 * 8192, 1)).unwrap();
+        for z in case.chunk_z..=case.chunk_z + 1 {
+            for x in case.chunk_x..=case.chunk_x + 1 {
+                let h = chunks.request_chunk(ChunkPos::new(x, z)).unwrap();
+                chunks.begin_chunk_load(h).unwrap();
+                for y in 0..128 {
+                    for dz in 0..16 {
+                        for dx in 0..16 {
+                            chunks
+                                .load_block(
+                                    h,
+                                    BlockPos::new(x * 16 + dx, y, z * 16 + dz),
+                                    BlockState::from_raw(1),
+                                )
+                                .unwrap();
+                        }
+                    }
+                }
+                for phase in [
+                    ChunkLifecycle::Lighting,
+                    ChunkLifecycle::MeshPending,
+                    ChunkLifecycle::Ready,
+                ] {
+                    chunks.advance_lifecycle(h, phase).unwrap();
+                }
+            }
+        }
+        let target = ChunkPos::new(case.chunk_x, case.chunk_z);
+        let mut batch = PopulationBatch::begin(&chunks, target).unwrap().unwrap();
+        let mut random = JavaRandom::new(case.seed);
+        assert_eq!(batch.stage_ores(&chunks, &math, &mut random).unwrap(), 82);
+        assert_eq!(random.next_int(), case.next_random_int);
+        assert_eq!(batch.commit(&mut chunks).unwrap(), case.expected.len());
+        for (x, y, z, id, metadata) in case.expected {
+            let BlockQuery::Loaded(state) = chunks.block(BlockPos::new(x, y, z)) else {
+                panic!()
+            };
+            assert_eq!(
+                (state.legacy_id().raw(), state.metadata()),
+                (u16::from(id), metadata)
+            );
+        }
+    }
+}
