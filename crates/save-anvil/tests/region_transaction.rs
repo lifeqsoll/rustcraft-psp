@@ -1512,7 +1512,8 @@ fn commits_and_reloads_a_vanilla_chunk_edit_in_memory() {
     let (chunk_position, old_timestamp) = selected.expect("reference region contains a chunk");
     let chunk_origin = chunk_position.block_origin().unwrap();
 
-    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 1)).unwrap();
+    let config = ChunkStoreConfig::new(1, 16, 16 * 8192, 1).with_light_budget(16, 16 * 4096);
+    let mut chunks = ChunkStore::new(config).unwrap();
     let imported = import_region_chunk(&source_region, chunk_position, &mut chunks).unwrap();
     for next in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
         chunks.advance_lifecycle(imported.handle, next).unwrap();
@@ -1617,7 +1618,7 @@ fn commits_and_reloads_a_vanilla_chunk_edit_in_memory() {
         }
     }
 
-    let mut reloaded = ChunkStore::new(ChunkStoreConfig::new(1, 16, 16 * 8192, 1)).unwrap();
+    let mut reloaded = ChunkStore::new(config).unwrap();
     let reloaded_chunk = import_region_chunk(edited_region, chunk_position, &mut reloaded).unwrap();
     assert_eq!(
         reloaded
