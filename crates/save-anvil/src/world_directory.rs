@@ -259,7 +259,7 @@ impl CreativeWorldCatalog {
                     continue;
                 }
                 for (index, name) in CREATIVE_WORLD_SLOT_DIRECTORIES.iter().enumerate() {
-                    if entry.name() == name.as_bytes() {
+                    if storage.matches_entry(entry.name(), name.as_bytes()) {
                         existing[index] = true;
                         break;
                     }
@@ -1269,7 +1269,7 @@ fn path_exists<S: Storage>(storage: &mut S, path: &str) -> Result<bool, WorldDir
             if !storage.read_dir(directory, &mut entry)? {
                 return Ok(false);
             }
-            if entry.name() == name.as_bytes() {
+            if storage.matches_entry(entry.name(), name.as_bytes()) {
                 return Ok(true);
             }
         }
@@ -1294,7 +1294,7 @@ fn ensure_directory<S: Storage>(storage: &mut S, path: &str) -> Result<(), World
             if !storage.read_dir(directory, &mut entry)? {
                 return Ok(None);
             }
-            if entry.name() == name.as_bytes() {
+            if storage.matches_entry(entry.name(), name.as_bytes()) {
                 return Ok(Some(entry.is_directory));
             }
         }
@@ -1326,7 +1326,7 @@ fn directory_contains<S: Storage>(
             if !storage.read_dir(directory, &mut entry)? {
                 return Ok(false);
             }
-            if entry.name() == name.as_bytes() {
+            if storage.matches_entry(entry.name(), name.as_bytes()) {
                 return Ok(entry.is_directory);
             }
         }

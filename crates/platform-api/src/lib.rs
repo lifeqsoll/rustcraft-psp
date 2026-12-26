@@ -574,6 +574,12 @@ impl Default for DirectoryEntry {
 /// Files, directories, rename and explicit flush operations required by the
 /// persistence layer. Implementations preserve raw backend codes in errors.
 pub trait Storage {
+    /// Match a directory listing against the spelling used for open/rename.
+    /// Case-sensitive backends must keep the exact comparison.
+    fn matches_entry(&self, listed: &[u8], requested: &[u8]) -> bool {
+        listed == requested
+    }
+
     type File: Copy;
     type Directory: Copy;
 

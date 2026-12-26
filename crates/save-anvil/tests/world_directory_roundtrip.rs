@@ -63,6 +63,7 @@ impl Drop for TempWorld {
 
 struct HostStorage {
     root: PathBuf,
+    uppercase_listing: bool,
     files: Vec<Option<FsFile>>,
     directories: Vec<Option<fs::ReadDir>>,
 }
@@ -71,6 +72,7 @@ impl HostStorage {
     fn new(root: &std::path::Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            uppercase_listing: false,
             files: Vec::new(),
             directories: Vec::new(),
         }
@@ -94,6 +96,14 @@ impl HostStorage {
 }
 
 impl Storage for HostStorage {
+    fn matches_entry(&self, listed: &[u8], requested: &[u8]) -> bool {
+        if self.uppercase_listing {
+            listed.eq_ignore_ascii_case(requested)
+        } else {
+            listed == requested
+        }
+    }
+
     type File = usize;
     type Directory = usize;
 
@@ -193,7 +203,11 @@ impl Storage for HostStorage {
         let item = item.map_err(|error| Self::io_error(Operation::ReadDirectory, error))?;
         let name = item.file_name();
         let name = name.to_string_lossy();
-        entry.set_name(name.as_bytes())?;
+        if self.uppercase_listing {
+            entry.set_name(name.to_ascii_uppercase().as_bytes())?;
+        } else {
+            entry.set_name(name.as_bytes())?;
+        }
         entry.is_directory = item
             .file_type()
             .map_err(|error| Self::io_error(Operation::ReadDirectory, error))?
@@ -2112,4 +2126,36 @@ fn startup_rejects_partial_spawn_and_recovers_only_a_matching_snapshot() {
         )
         .unwrap();
     assert_eq!(std::fs::read(&backup).unwrap(), record);
+}
+
+#[test]
+fn short_fat_names_in_directory_listing_still_rotate_level_dat() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    storage.uppercase_listing = true;
+    for time in [1, 2, 3] {
+        let mut data = world_data(Vec::new());
+        data.time = time;
+        paths
+            .save_world_data(
+                &mut storage,
+                data,
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .unwrap();
+    }
+    std::fs::remove_file(temp.0.join(paths.level_dat())).unwrap();
+    let backup = paths
+        .load_world_startup(
+            &mut storage,
+            3,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(backup.time.time, 2);
+    assert!(backup.recovered());
 }

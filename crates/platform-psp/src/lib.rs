@@ -276,6 +276,11 @@ impl Lifecycle for PspLifecycle {
 pub struct PspStorage;
 
 impl Storage for PspStorage {
+    // FAT may return uppercase short names even for lowercase paths.
+    fn matches_entry(&self, listed: &[u8], requested: &[u8]) -> bool {
+        listed.eq_ignore_ascii_case(requested)
+    }
+
     type File = i32;
     type Directory = i32;
 
