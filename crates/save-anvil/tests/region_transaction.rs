@@ -742,6 +742,54 @@ fn saves_and_reloads_a_block_edit_in_a_copied_synthetic_region() {
     assert!(!chunks.is_dirty(handle).unwrap());
 }
 
+// Dense host-only reference for the 3x3 fixture. Keep world coordinates here
+// so the expected result does not share Anvil nibble or chunk-edge indexing.
+fn expected_window_light(chunks: &[LegacyGeneratedChunkData]) -> Vec<u8> {
+    let mut attenuation = vec![15u8; 48 * 48 * 256];
+    let mut light = vec![0u8; attenuation.len()];
+    let mut pending = std::collections::VecDeque::new();
+    for (chunk, data) in chunks.iter().enumerate() {
+        for section in &data.blocks.sections {
+            assert!(section.add.is_none());
+            for (i, &id) in section.blocks.iter().enumerate() {
+                let x = chunk % 3 * 16 + i % 16;
+                let z = chunk / 3 * 16 + i / 16 % 16;
+                let y = usize::from(section.y) * 16 + i / 256;
+                let pos = (y * 48 + z) * 48 + x;
+                if id == 0 {
+                    attenuation[pos] = 1;
+                    continue;
+                }
+                let props = legacy_152_block_light_properties(u16::from(id)).unwrap();
+                attenuation[pos] = props.light_opacity.max(1);
+                if props.light_emission != 0 {
+                    light[pos] = props.light_emission;
+                    pending.push_back(pos);
+                }
+            }
+        }
+    }
+    while let Some(pos) = pending.pop_front() {
+        for (stride, size) in [(1, 48), (48, 48), (48 * 48, 256)] {
+            let axis = pos / stride % size;
+            for neighbor in [
+                (axis > 0).then(|| pos - stride),
+                (axis + 1 < size).then(|| pos + stride),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let value = light[pos].saturating_sub(attenuation[neighbor]);
+                if value > light[neighbor] {
+                    light[neighbor] = value;
+                    pending.push_back(neighbor);
+                }
+            }
+        }
+    }
+    light
+}
+
 #[test]
 fn seeded_base_terrain_anvil_records_roundtrip_with_computed_metadata() {
     const SEED: i64 = 3;
@@ -785,6 +833,11 @@ fn seeded_base_terrain_anvil_records_roundtrip_with_computed_metadata() {
             *opacity = properties.light_opacity;
         }
     }
+    let expected_light = expected_window_light(&generated);
+    assert!(
+        expected_light.contains(&15),
+        "fixture must include a light source"
+    );
     let expected_biomes: Vec<_> = generated.iter().map(|chunk| chunk.biomes.clone()).collect();
     let documents =
         build_legacy_generated_chunk_nbt(generated, 0, &opacity_by_block_id, NbtLimits::DEFAULT)
@@ -834,10 +887,23 @@ fn seeded_base_terrain_anvil_records_roundtrip_with_computed_metadata() {
                     Tag::ByteArray(values) if values.len() == 2048
                 ));
             }
-            assert!(matches!(
-                compound_field(section_fields, "BlockLight"),
-                Tag::ByteArray(values) if values.iter().all(|value| *value == 0)
-            ));
+            let Tag::Byte(section_y) = compound_field(section_fields, "Y") else {
+                panic!("missing section Y")
+            };
+            let Tag::ByteArray(bytes) = compound_field(section_fields, "BlockLight") else {
+                panic!("missing BlockLight")
+            };
+            for i in 0..4096 {
+                let x = index % 3 * 16 + i % 16;
+                let z = index / 3 * 16 + i / 16 % 16;
+                let y = *section_y as usize * 16 + i / 256;
+                let actual = (bytes[i / 2] >> (4 * (i % 2))) & 15;
+                assert_eq!(
+                    actual,
+                    expected_light[(y * 48 + z) * 48 + x],
+                    "light at {x},{y},{z}"
+                );
+            }
         }
     }
 
@@ -1873,4 +1939,55 @@ fn rejects_invalid_source_and_existing_compaction_sidecars_without_mutation() {
         Err(CompactionError::ActiveCompaction),
     );
     assert_eq!(storage.get(REGION_PATH).unwrap(), snapshot);
+}
+
+#[test]
+fn generated_lava_illuminates_the_adjacent_anvil_chunk_but_not_a_dark_window() {
+    let mut opacity = [0; 4096];
+    opacity[1] = 15;
+    for source in [0, 11] {
+        let mut window = Vec::new();
+        for x in [-1, 0] {
+            let mut blocks = vec![0; 4096];
+            blocks[0] = 1;
+            if x == -1 {
+                blocks[15] = source;
+            }
+            window.push(LegacyGeneratedChunkData {
+                blocks: rustcraft_save_anvil::LegacyChunkBlockArrays {
+                    position: ChunkPos::new(x, 0),
+                    sections: vec![rustcraft_save_anvil::LegacySectionBlockArrays {
+                        y: 0,
+                        blocks,
+                        data: vec![0; 2048],
+                        add: None,
+                    }],
+                },
+                biomes: vec![1; 256],
+            });
+        }
+        let docs =
+            build_legacy_generated_chunk_nbt(window, 0, &opacity, NbtLimits::DEFAULT).unwrap();
+        let Tag::Compound(root) = &docs[1].payload else {
+            panic!()
+        };
+        let Tag::Compound(level) = compound_field(root, "Level") else {
+            panic!()
+        };
+        let Tag::List { values, .. } = compound_field(level, "Sections") else {
+            panic!()
+        };
+        let Tag::Compound(section) = &values[0] else {
+            panic!()
+        };
+        let Tag::ByteArray(light) = compound_field(section, "BlockLight") else {
+            panic!()
+        };
+        if source == 0 {
+            assert!(light.iter().all(|v| *v == 0));
+        } else {
+            assert_eq!(light[0] & 15, 0, "opaque neighbor");
+            assert_eq!(light[8] & 15, 13, "two steps around the corner");
+        }
+    }
 }
