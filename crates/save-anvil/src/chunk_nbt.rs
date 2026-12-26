@@ -359,9 +359,46 @@ pub fn build_legacy_chunk_nbt(
 /// and metadata arrays. A newly introduced section requires explicit light
 /// arrays; this function never fabricates those values.
 pub fn rewrite_legacy_chunk_blocks_preserving_fields(
+    document: NamedTag,
+    block_arrays: LegacyChunkBlockArrays,
+    new_section_lighting: Vec<LegacySectionLightArrays>,
+    limits: NbtLimits,
+) -> Result<NamedTag, ChunkNbtRewriteError> {
+    rewrite_sections(document, block_arrays, new_section_lighting, None, limits)
+}
+
+/// Save a resident chunk over its original Anvil record, including recomputed
+/// lighting and heights. The generator does not own imported biomes, population
+/// flags, scheduled ticks, entities or extension fields.
+pub fn rewrite_runtime_chunk(
+    record: crate::RegionChunk<'_>,
+    blocks: LegacyChunkBlockArrays,
+    lighting: Vec<LegacySectionLightArrays>,
+    heights: Vec<i32>,
+    limits: RegionWriteLimits,
+) -> Result<NamedTag, ChunkEditWriteError> {
+    let document = {
+        let bytes = decompress(
+            record.compressed_data,
+            record.compression,
+            limits.compression,
+        )?;
+        decode(&bytes, limits.nbt)?
+    };
+    Ok(rewrite_sections(
+        document,
+        blocks,
+        lighting,
+        Some(heights),
+        limits.nbt,
+    )?)
+}
+
+fn rewrite_sections(
     mut document: NamedTag,
     block_arrays: LegacyChunkBlockArrays,
     mut new_section_lighting: Vec<LegacySectionLightArrays>,
+    runtime_heights: Option<Vec<i32>>,
     limits: NbtLimits,
 ) -> Result<NamedTag, ChunkNbtRewriteError> {
     let chunk_position = block_arrays.position;
@@ -427,6 +464,15 @@ pub fn rewrite_legacy_chunk_blocks_preserving_fields(
         return Err(ChunkNbtRewriteError::CoordinateMismatch);
     }
 
+    let refresh_light = runtime_heights.is_some();
+    if let Some(heights) = runtime_heights {
+        if heights.len() != COLUMN_COUNT || heights.iter().any(|h| !(0..=256).contains(h)) {
+            return Err(ChunkNbtRewriteError::InvalidField("HeightMap"));
+        }
+        ensure_rewrite_collection(COLUMN_COUNT, limits)?;
+        let index = find_unique_field(level_fields, "HeightMap")?;
+        level_fields[index].payload = Tag::IntArray(heights);
+    }
     let sections_index = find_unique_field(level_fields, "Sections")?;
     let Tag::List {
         element_type,
@@ -454,10 +500,10 @@ pub fn rewrite_legacy_chunk_blocks_preserving_fields(
     }
 
     for y in 0..SECTION_COUNT {
-        if existing_sections[y].is_some() && light_sections[y].is_some() {
+        if !refresh_light && existing_sections[y].is_some() && light_sections[y].is_some() {
             return Err(ChunkNbtRewriteError::UnexpectedSectionLighting(y as u8));
         }
-        if existing_sections[y].is_none()
+        if (refresh_light || existing_sections[y].is_none())
             && replacement_sections[y].is_some()
             && light_sections[y].is_none()
         {
@@ -498,6 +544,12 @@ pub fn rewrite_legacy_chunk_blocks_preserving_fields(
                     None,
                 ),
             };
+            if let Some(light) = light_sections[y].take() {
+                let block = find_unique_field(&fields, "BlockLight")?;
+                let sky = find_unique_field(&fields, "SkyLight")?;
+                fields[block].payload = Tag::ByteArray(light.block_light);
+                fields[sky].payload = Tag::ByteArray(light.sky_light);
+            }
             replace_section_arrays(&mut fields, blocks, data, add, limits)?;
             output_sections.push(Tag::Compound(fields));
         } else if replacement_sections[y].is_some() || light_sections[y].is_some() {

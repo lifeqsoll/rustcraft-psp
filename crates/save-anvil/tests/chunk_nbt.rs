@@ -813,3 +813,72 @@ fn retains_an_emptied_section_as_light_only_and_requires_light_for_new_sections(
         })
     );
 }
+
+#[test]
+fn runtime_save_preserves_population_and_payload_while_refreshing_height_and_light() {
+    let (chunks, handle) = ready_chunk();
+    let arrays = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let mut doc = existing_chunk_document(&[0]);
+    let Tag::Compound(root) = &mut doc.payload else {
+        panic!()
+    };
+    let level = root
+        .iter_mut()
+        .find(|tag| tag.name == NbtString::from_utf8("Level"))
+        .unwrap();
+    let Tag::Compound(fields) = &mut level.payload else {
+        panic!()
+    };
+    fields.push(named("TerrainPopulated", Tag::Byte(1)));
+    let bytes = region_with_chunk(&doc, CHUNK);
+    let (_, local) = CHUNK.region_and_local();
+    let record = RegionFile::parse(&bytes, RegionLimits::DEFAULT)
+        .unwrap()
+        .chunk(local.x(), local.z())
+        .unwrap()
+        .unwrap();
+    let saved = rustcraft_save_anvil::rewrite_runtime_chunk(
+        record,
+        arrays,
+        vec![lighting(0, 0x23, 0x45), lighting(4, 0, 0xff)],
+        vec![1; 256],
+        rustcraft_save_anvil::RegionWriteLimits::DEFAULT,
+    )
+    .unwrap();
+    let fields = level_fields(&saved);
+    for key in [
+        "TerrainPopulated",
+        "Biomes",
+        "Entities",
+        "TileEntities",
+        "TileTicks",
+        "UnknownLevelField",
+    ] {
+        assert_eq!(field(fields, key), field(level_fields(&doc), key));
+    }
+    assert_eq!(field(fields, "HeightMap"), &Tag::IntArray(vec![1; 256]));
+    let Tag::List { values, .. } = field(fields, "Sections") else {
+        panic!()
+    };
+    assert_eq!(values.len(), 2);
+    let Tag::Compound(first) = &values[0] else {
+        panic!()
+    };
+    assert_eq!(field(first, "UnknownSectionField"), &Tag::Long(0));
+    assert_eq!(
+        field(first, "BlockLight"),
+        &Tag::ByteArray(lighting(0, 0x23, 0x45).block_light)
+    );
+    assert_eq!(
+        field(first, "SkyLight"),
+        &Tag::ByteArray(lighting(0, 0x23, 0x45).sky_light)
+    );
+    let Tag::Compound(extra) = &values[1] else {
+        panic!()
+    };
+    assert_eq!(field(extra, "Y"), &Tag::Byte(4));
+    assert_eq!(
+        field(extra, "SkyLight"),
+        &Tag::ByteArray(lighting(4, 0, 0xff).sky_light)
+    );
+}

@@ -1333,43 +1333,6 @@ impl InteractiveWorld {
             {
                 return Err(invalid_error(Operation::Write));
             }
-            let chunk_build_started = if timing.is_some() {
-                Some(save_clock.now_micros()?)
-            } else {
-                None
-            };
-            let blocks = export_chunk_block_arrays(&self.chunks, handle)
-                .map_err(|_| invalid_error(Operation::Write))?;
-            let lighting = export_chunk_light_arrays(&self.chunks, handle, &blocks)
-                .map_err(|_| invalid_error(Operation::Write))?;
-            let height_map = rebuild_legacy_height_map(&blocks, &opacity_by_block_id)
-                .map_err(|_| invalid_error(Operation::Write))?;
-            let mut height_map_values = Vec::new();
-            height_map_values
-                .try_reserve_exact(height_map.len())
-                .map_err(|_| allocation_error())?;
-            height_map_values.extend_from_slice(&height_map);
-            let metadata = LegacyChunkNbtMetadata {
-                last_update: 0,
-                terrain_populated: false,
-                height_map: height_map_values,
-                biomes: self
-                    .generator
-                    .as_mut()
-                    .ok_or_else(|| invalid_error(Operation::Write))?
-                    .biome_ids_for_chunk(position.x, position.z)
-                    .map_err(terrain_error)?,
-                entities: Vec::new(),
-                tile_entities: Vec::new(),
-                pending_ticks: None,
-            };
-            let document = build_legacy_chunk_nbt(blocks, lighting, metadata, NbtLimits::DEFAULT)
-                .map_err(|_| invalid_error(Operation::Write))?;
-            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), chunk_build_started) {
-                timing.chunk_build_us = timing
-                    .chunk_build_us
-                    .saturating_add(save_clock.now_micros()?.saturating_sub(started));
-            }
             let region_position = position.region_and_local().0;
             let region_preparation_started = if timing.is_some() {
                 Some(save_clock.now_micros()?)
@@ -1441,6 +1404,54 @@ impl InteractiveWorld {
                 .as_ref()
                 .ok_or_else(|| invalid_error(Operation::Write))?
                 .bytes();
+            let chunk_build_started = if timing.is_some() {
+                Some(save_clock.now_micros()?)
+            } else {
+                None
+            };
+            let blocks = export_chunk_block_arrays(&self.chunks, handle)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let lighting = export_chunk_light_arrays(&self.chunks, handle, &blocks)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let height_map = rebuild_legacy_height_map(&blocks, &opacity_by_block_id)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let mut height_map_values = Vec::new();
+            height_map_values
+                .try_reserve_exact(height_map.len())
+                .map_err(|_| allocation_error())?;
+            height_map_values.extend_from_slice(&height_map);
+            let (_, local) = position.region_and_local();
+            let record = RegionFile::parse(snapshot, RegionLimits::DEFAULT)
+                .and_then(|region| region.chunk(local.x(), local.z()))
+                .map_err(|_| invalid_error(Operation::Read))?;
+            let document = if let Some(record) = record {
+                rustcraft_save_anvil::rewrite_runtime_chunk(
+                    record, blocks, lighting, height_map_values, RegionWriteLimits::DEFAULT,
+                )
+                .map_err(|_| invalid_error(Operation::Write))?
+            } else {
+                let metadata = LegacyChunkNbtMetadata {
+                    last_update: 0,
+                    terrain_populated: false,
+                    height_map: height_map_values,
+                    biomes: self
+                        .generator
+                        .as_mut()
+                        .ok_or_else(|| invalid_error(Operation::Write))?
+                        .biome_ids_for_chunk(position.x, position.z)
+                        .map_err(terrain_error)?,
+                    entities: Vec::new(),
+                    tile_entities: Vec::new(),
+                    pending_ticks: None,
+                };
+                build_legacy_chunk_nbt(blocks, lighting, metadata, NbtLimits::DEFAULT)
+                    .map_err(|_| invalid_error(Operation::Write))?
+            };
+            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), chunk_build_started) {
+                timing.chunk_build_us = timing
+                    .chunk_build_us
+                    .saturating_add(save_clock.now_micros()?.saturating_sub(started));
+            }
             if defer_stream_commit {
                 let region_plan_started = if timing.is_some() {
                     Some(save_clock.now_micros()?)
