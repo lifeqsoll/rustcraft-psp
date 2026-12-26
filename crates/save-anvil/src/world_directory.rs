@@ -269,6 +269,8 @@ pub enum WorldFileReadError {
     MissingSeed,
     DuplicateSeed,
     SeedNotLong,
+    SeedMismatch,
+    InvalidSpawn,
     MissingTime,
     DuplicateTime,
     TimeNotLong,
@@ -675,6 +677,30 @@ impl LegacyWorldPaths {
         }
     }
 
+    /// Require a complete snapshot for gameplay before preparing any chunks.
+    /// The menu may already have recovered the seed from level.dat_old.
+    pub fn load_world_startup<S: Storage>(
+        &self,
+        storage: &mut S,
+        expected_seed: i64,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<(LegacyWorldTime, [i32; 3]), WorldDirectoryError> {
+        let mut read = |path: &str| {
+            let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
+            let fields = level_fields(&document)?;
+            if level_seed(fields)? != expected_seed {
+                return Err(WorldFileReadError::SeedMismatch);
+            }
+            let (time, spawn) = level_time(fields)?;
+            Ok((time, spawn.ok_or(WorldFileReadError::InvalidSpawn)?))
+        };
+        read(&self.level_dat).or_else(|primary| {
+            read(&self.level_dat_old)
+                .map_err(|backup| WorldDirectoryError::PrimaryAndBackupInvalid { primary, backup })
+        })
+    }
+
     /// Build the vanilla `players/<name>.dat` record and stage it before
     /// rotating an existing record to `<name>.dat_old`.
     pub fn save_player_data<S: Storage>(
@@ -954,7 +980,11 @@ fn read_level_seed_file<S: Storage>(
     compression_limits: CompressionLimits,
 ) -> Result<i64, WorldFileReadError> {
     let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
-    let Tag::Compound(root_fields) = document.payload else {
+    level_seed(level_fields(&document)?)
+}
+
+fn level_fields(document: &NamedTag) -> Result<&[NamedTag], WorldFileReadError> {
+    let Tag::Compound(root_fields) = &document.payload else {
         return Err(WorldFileReadError::InvalidRoot);
     };
     let data = root_fields
@@ -964,6 +994,10 @@ fn read_level_seed_file<S: Storage>(
     let Tag::Compound(data_fields) = &data.payload else {
         return Err(WorldFileReadError::DataNotCompound);
     };
+    Ok(data_fields)
+}
+
+fn level_seed(data_fields: &[NamedTag]) -> Result<i64, WorldFileReadError> {
     let mut seed = None;
     for field in data_fields {
         if !nbt_name_is(&field.name, "RandomSeed") {
@@ -987,17 +1021,12 @@ fn read_level_time_file<S: Storage>(
     compression_limits: CompressionLimits,
 ) -> Result<(LegacyWorldTime, Option<[i32; 3]>), WorldFileReadError> {
     let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
-    let Tag::Compound(root_fields) = document.payload else {
-        return Err(WorldFileReadError::InvalidRoot);
-    };
-    let data = root_fields
-        .iter()
-        .find(|field| nbt_name_is(&field.name, "Data"))
-        .ok_or(WorldFileReadError::MissingData)?;
-    let Tag::Compound(data_fields) = &data.payload else {
-        return Err(WorldFileReadError::DataNotCompound);
-    };
+    level_time(level_fields(&document)?)
+}
 
+fn level_time(
+    data_fields: &[NamedTag],
+) -> Result<(LegacyWorldTime, Option<[i32; 3]>), WorldFileReadError> {
     let mut time = None;
     let mut day_time = None;
     let mut rain_time = None;

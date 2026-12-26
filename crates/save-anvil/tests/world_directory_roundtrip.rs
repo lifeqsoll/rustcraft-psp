@@ -2028,3 +2028,56 @@ fn startup_reads_world_spawn_independently_of_saved_player() {
     assert_eq!(spawn, Some([-17, 76, 535]));
     assert_eq!(clock.time, 1234);
 }
+
+#[test]
+fn startup_rejects_partial_spawn_and_recovers_only_a_matching_snapshot() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let limits = NbtLimits::DEFAULT;
+    let compression = CompressionLimits::DEFAULT;
+    let record = build_legacy_level_dat(world_data(Vec::new()), limits, compression).unwrap();
+    let mut raw = decompress(&record, CompressionKind::Gzip, compression).unwrap();
+    let offset = raw.windows(6).position(|name| name == b"SpawnZ").unwrap();
+    raw[offset + 5] = b'X'; // Duplicate X and missing Z, still well-formed NBT.
+    let partial = compress(&raw, CompressionKind::Gzip, compression).unwrap();
+    let primary = temp.0.join(paths.level_dat());
+    std::fs::write(&primary, &partial).unwrap();
+    assert!(
+        paths
+            .load_world_startup(&mut storage, 3, limits, compression)
+            .is_err()
+    );
+    let mut old = world_data(Vec::new());
+    old.seed = 42;
+    old.spawn_x = -513;
+    old.time = 901;
+    let backup = temp.0.join(paths.level_dat_old());
+    let write_backup = |data| {
+        std::fs::write(
+            &backup,
+            build_legacy_level_dat(data, limits, compression).unwrap(),
+        )
+        .unwrap()
+    };
+    write_backup(old.clone());
+    assert!(
+        paths
+            .load_world_startup(&mut storage, 3, limits, compression)
+            .is_err()
+    );
+    old.seed = 3;
+    write_backup(old);
+    let (time, spawn) = paths
+        .load_world_startup(&mut storage, 3, limits, compression)
+        .unwrap();
+    assert_eq!(time.time, 901);
+    assert_eq!(spawn, [-513, 65, 0]);
+    assert_eq!(std::fs::read(&primary).unwrap(), partial);
+    std::fs::write(&primary, record).unwrap();
+    let (time, spawn) = paths
+        .load_world_startup(&mut storage, 3, limits, compression)
+        .unwrap();
+    assert_eq!((time.time, spawn), (17, [0, 65, 0]));
+}

@@ -679,7 +679,7 @@ struct PendingLightRebuild {
 }
 
 struct GeneratedWorldSession {
-    world_spawn: Option<[i32; 3]>,
+    world_spawn: [i32; 3],
     paths: LegacyWorldPaths,
     seed: i64,
     world_time: WorldClock,
@@ -991,8 +991,7 @@ impl InteractiveWorld {
         loading.present(renderer, "terrain", 0, CHUNK_WINDOW_CHUNKS)?;
         log.line(storage, format_args!("generation,stage=begin,seed={seed}"));
         log.flush(storage);
-        let saved_spawn = session.world_spawn.filter(|_| !session.created);
-        let [spawn_x, spawn_y, spawn_z] = saved_spawn.unwrap_or([0, 64, 0]);
+        let [spawn_x, spawn_y, spawn_z] = session.world_spawn;
         let [x, _, z] = session.player.map_or(
             [f64::from(spawn_x), f64::from(spawn_y), f64::from(spawn_z)],
             |player| player.motion.position,
@@ -1156,14 +1155,12 @@ impl InteractiveWorld {
         // level.dat spawn from the terrain under a returning player.
         let spawn = if session.player.is_none() {
             find_safe_spawn(&chunks, spawn_x, spawn_z)?
-        } else if saved_spawn.is_some() {
+        } else {
             DVec3::new(
                 f64::from(spawn_x) + 0.5,
                 f64::from(spawn_y),
                 f64::from(spawn_z) + 0.5,
             )
-        } else {
-            return Err(invalid_error(Operation::Read));
         };
         if cfg!(any(
             feature = "glass-preview",
@@ -5956,7 +5953,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             .map_err(|error| world_directory_error(error, Operation::Open))?;
         log.startup_stage(storage, "world_metadata_opened");
         let (world_time, world_spawn) = paths
-            .load_world_time_and_spawn(storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+            .load_world_startup(
+                storage,
+                opened.seed,
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
             .map_err(|error| world_directory_error(error, Operation::Read))?;
         paths
             .write_session_lock(storage, now_millis)
