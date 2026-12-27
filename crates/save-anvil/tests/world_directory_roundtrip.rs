@@ -1168,6 +1168,23 @@ fn world_directory_initializes_once_and_reuses_its_saved_seed() {
 }
 
 #[test]
+fn creative_world_catalog_scan_creates_missing_parent_and_returns_empty_slots() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let catalog = CreativeWorldCatalog::new("RustCraft").unwrap();
+
+    let worlds = catalog.scan(&mut storage).unwrap();
+
+    assert_eq!(
+        worlds.first_free(),
+        Some(CreativeWorldSlot::new(0).unwrap())
+    );
+    assert!(!worlds.contains(CreativeWorldSlot::new(0).unwrap()));
+    assert!(temp.0.join("RustCraft").is_dir());
+    assert!(!temp.0.join("RustCraft/CREATIVE").exists());
+}
+
+#[test]
 fn creative_world_catalog_preserves_legacy_path_and_discovers_only_slot_directories() {
     let temp = TempWorld::create();
     fs::create_dir(temp.0.join("RustCraft")).unwrap();

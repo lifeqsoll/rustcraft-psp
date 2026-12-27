@@ -241,12 +241,14 @@ impl CreativeWorldCatalog {
         LegacyWorldPaths::new(&child_path(&self.parent, slot.directory_name())?)
     }
 
-    /// Lists only known slot directories. Existing files with a slot name are
-    /// not treated as worlds, and scanning never creates or deletes paths.
+    /// Ensures the profile parent exists, then lists only known slot
+    /// directories. Existing files with a slot name are not treated as worlds,
+    /// and scanning never creates or deletes individual world slots.
     pub fn scan<S: Storage>(
         &self,
         storage: &mut S,
     ) -> Result<CreativeWorldSlots, WorldDirectoryError> {
+        ensure_directory(storage, &self.parent)?;
         let directory = storage.open_dir(&self.parent)?;
         let result = (|| {
             let mut existing = [false; Self::SLOT_COUNT as usize];
