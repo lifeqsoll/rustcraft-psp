@@ -18,7 +18,8 @@ use rustcraft_core::{
         section_may_depend_on_block_edit,
     },
     chunks::{
-        BlockQuery, ChangedLightSections, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore,
+        BlockQuery, ChangedLightSections, ChunkBlockWrite, ChunkError, ChunkHandle,
+        ChunkLifecycle, ChunkStore,
         ChunkStoreConfig, DirtyLightScheduler, GenerationOutcome, LightChannel,
         LightSectionUpdate, block_edit_may_change_block_light,
         can_skip_block_light_rebuild_for_edit,
@@ -26,6 +27,7 @@ use rustcraft_core::{
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     dropped_items::{DroppedItemError, DroppedItemPool, PLAYER_DROP_PICKUP_DELAY_TICKS},
+    fluids::{FluidTickQueue, FlowError, fluid_tick_delay, flow_tick, lava_contact},
     gui_raster::{RgbaRect, merge_rgba8888_runs},
     inventory::{
         CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
@@ -625,6 +627,7 @@ struct InteractiveWorld {
     pending_skylight_centers: [Option<ChunkPos>; RESIDENT_CHUNKS],
     failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
     lightmap: [u32; 256],
+    fluid_ticks: FluidTickQueue,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -950,6 +953,7 @@ impl InteractiveWorld {
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
                 failed_light_updates: [None; RESIDENT_CHUNKS],
                 lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
+                fluid_ticks: FluidTickQueue::new().map_err(fluid_queue_error)?,
             },
             spawn,
         ))
@@ -1236,6 +1240,7 @@ impl InteractiveWorld {
                     weather.previous_thunder(),
                     weather.thunder(),
                 )),
+                fluid_ticks: FluidTickQueue::new().map_err(fluid_queue_error)?,
             },
             spawn,
         ))
@@ -1964,6 +1969,7 @@ impl InteractiveWorld {
             pending_skylight_centers: [None; RESIDENT_CHUNKS],
             failed_light_updates: [None; RESIDENT_CHUNKS],
             lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
+            fluid_ticks: FluidTickQueue::new().map_err(fluid_queue_error)?,
         })
     }
 
@@ -3310,6 +3316,189 @@ impl InteractiveWorld {
                 })
             }
         }
+    }
+
+    fn notify_fluid_change(
+        &mut self,
+        changed: BlockPos,
+        tick: u64,
+        dirty_mesh_sections: &mut DirtyMeshQueue,
+        include_changed: bool,
+    ) -> PlatformResult<bool> {
+        let candidates = [
+            include_changed.then_some(changed),
+            changed.offset_checked(0, -1, 0).ok(),
+            changed.offset_checked(0, 1, 0).ok(),
+            changed.offset_checked(-1, 0, 0).ok(),
+            changed.offset_checked(1, 0, 0).ok(),
+            changed.offset_checked(0, 0, -1).ok(),
+            changed.offset_checked(0, 0, 1).ok(),
+        ];
+        let mut writes = [ChunkBlockWrite::new(changed, BlockState::from_raw(0)); 7];
+        let mut write_count = 0;
+        for position in candidates.into_iter().flatten() {
+            let BlockQuery::Loaded(state) = self.chunks.block(position) else {
+                continue;
+            };
+            let id = state.legacy_id().raw();
+            let flowing = match id {
+                8 | 9 => Some(8),
+                10 | 11 => Some(10),
+                _ => None,
+            };
+            let Some(flowing) = flowing else { continue };
+            let next = if id == flowing {
+                state
+            } else {
+                BlockState::from_raw((state.raw() & 0xf000) | flowing)
+            };
+            let delay = fluid_tick_delay(flowing, false);
+            let due = tick.checked_add(delay).ok_or_else(|| invalid_error(Operation::Clock))?;
+            let accepted = match self.fluid_ticks.schedule(position, flowing, due) {
+                Ok(_) => true,
+                Err(rustcraft_core::fluids::FluidQueueError::Full) => false,
+                Err(error) => return Err(fluid_queue_error(error)),
+            };
+            if accepted && next != state {
+                writes[write_count] = ChunkBlockWrite::new(position, next);
+                write_count += 1;
+            }
+        }
+        if write_count == 0 {
+            return Ok(false);
+        }
+        self.chunks.set_blocks_atomic(&writes[..write_count]).map_err(chunk_error)?;
+        for write in &writes[..write_count] {
+            self.queue_mesh_sections_for_edit(write.position, dirty_mesh_sections)?;
+        }
+        Ok(true)
+    }
+
+    fn advance_fluid_tick(
+        &mut self,
+        tick: u64,
+        random: &mut JavaRandom,
+        dirty_mesh_sections: &mut DirtyMeshQueue,
+    ) -> PlatformResult<bool> {
+        let Some(event) = self.fluid_ticks.next_due(tick) else { return Ok(false) };
+        let BlockQuery::Loaded(state) = self.chunks.block(event.position) else {
+            self.fluid_ticks.remove(event);
+            return Ok(false);
+        };
+        if state.legacy_id().raw() != event.block_id {
+            self.fluid_ticks.remove(event);
+            return Ok(false);
+        }
+        let contact = if event.block_id == 10 {
+            match lava_contact(event.position, state, |position| match self.chunks.block(position) {
+                BlockQuery::Loaded(state) => Some(state),
+                _ => None,
+            }) {
+                Ok(contact) => contact,
+                Err(FlowError::MissingChunk) => {
+                    self.defer_fluid_tick(event, tick)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(fluid_flow_error(error)),
+            }
+        } else {
+            state
+        };
+        self.fluid_ticks.remove(event);
+        if contact != state {
+            let (skylight_changed, block_light_changed) =
+                self.fluid_light_change_flags(event.position, state, contact)?;
+            self.chunks.set_block(event.position, contact).map_err(chunk_error)?;
+            if skylight_changed {
+                self.queue_skylight_rebuild(event.position.chunk())?;
+            }
+            self.queue_mesh_sections_for_edit(event.position, dirty_mesh_sections)?;
+            self.notify_fluid_change(event.position, tick, dirty_mesh_sections, false)?;
+            return Ok(block_light_changed);
+        }
+        let mut next_random = *random;
+        let changes = match flow_tick(event.position, false, &mut next_random, |position| {
+            match self.chunks.block(position) {
+                BlockQuery::Loaded(state) => Some(state),
+                _ => None,
+            }
+        }) {
+            Ok(changes) => changes,
+            Err(FlowError::MissingChunk) => {
+                self.defer_fluid_tick(event, tick)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(fluid_flow_error(error)),
+        };
+        if changes.writes().is_empty() {
+            *random = next_random;
+            return Ok(false);
+        }
+        let mut skylight_changes = [false; 5];
+        let mut block_light_changed = false;
+        for (index, write) in changes.writes().iter().enumerate() {
+            let before = match self.chunks.block(write.position) {
+                BlockQuery::Loaded(state) => state,
+                _ => return Err(invalid_error(Operation::Read)),
+            };
+            let (skylight, block_light) =
+                self.fluid_light_change_flags(write.position, before, write.state)?;
+            skylight_changes[index] = skylight;
+            block_light_changed |= block_light;
+        }
+        self.chunks.set_blocks_atomic(changes.writes()).map_err(chunk_error)?;
+        *random = next_random;
+        for (index, write) in changes.writes().iter().enumerate() {
+            if skylight_changes[index] {
+                self.queue_skylight_rebuild(write.position.chunk())?;
+            }
+            self.queue_mesh_sections_for_edit(write.position, dirty_mesh_sections)?;
+            let block_id = write.state.legacy_id().raw();
+            if matches!(block_id, 8 | 10) {
+                let due = tick
+                    .checked_add(fluid_tick_delay(block_id, false))
+                    .ok_or_else(|| invalid_error(Operation::Clock))?;
+                match self.fluid_ticks.schedule(write.position, block_id, due) {
+                    Ok(_) | Err(rustcraft_core::fluids::FluidQueueError::Full) => {}
+                    Err(error) => return Err(fluid_queue_error(error)),
+                }
+            }
+            self.notify_fluid_change(write.position, tick, dirty_mesh_sections, false)?;
+        }
+        Ok(block_light_changed)
+    }
+
+    fn defer_fluid_tick(
+        &mut self,
+        event: rustcraft_core::fluids::FluidTick,
+        tick: u64,
+    ) -> PlatformResult<()> {
+        let delay = fluid_tick_delay(event.block_id, false).max(1);
+        let due = tick
+            .checked_add(delay)
+            .ok_or_else(|| invalid_error(Operation::Clock))?;
+        match self.fluid_ticks.schedule(event.position, event.block_id, due) {
+            Ok(_) | Err(rustcraft_core::fluids::FluidQueueError::Full) => Ok(()),
+            Err(error) => Err(fluid_queue_error(error)),
+        }
+    }
+
+    fn fluid_light_change_flags(
+        &self,
+        position: BlockPos,
+        before: BlockState,
+        after: BlockState,
+    ) -> PlatformResult<(bool, bool)> {
+        let before = legacy_152_block_light_properties(before.legacy_id().raw());
+        let after = legacy_152_block_light_properties(after.legacy_id().raw());
+        let before_opacity = before.map_or(0, |properties| properties.light_opacity);
+        let after_opacity = after.map_or(0, |properties| properties.light_opacity);
+        let before_emission = before.map_or(0, |properties| properties.light_emission);
+        let after_emission = after.map_or(0, |properties| properties.light_emission);
+        let skylight_changed = before_opacity != after_opacity;
+        let block_light_changed = before_emission != after_emission
+            || (skylight_changed && self.block_light_at_or_adjacent_to_edit(position)?);
+        Ok((skylight_changed, block_light_changed))
     }
 
     fn queue_skylight_rebuild(&mut self, center: ChunkPos) -> PlatformResult<()> {
@@ -7055,6 +7244,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                             hit.block,
                                             &mut dirty_mesh_sections,
                                         )?;
+                                        world.notify_fluid_change(
+                                            hit.block,
+                                            tick,
+                                            &mut dirty_mesh_sections,
+                                            true,
+                                        )?;
                                         update_hud = true;
                                         let elapsed_us =
                                             clock.now_micros()?.saturating_sub(edit_started);
@@ -7117,6 +7312,12 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                             position,
                                             &mut dirty_mesh_sections,
                                         )?;
+                                        world.notify_fluid_change(
+                                            position,
+                                            tick,
+                                            &mut dirty_mesh_sections,
+                                            true,
+                                        )?;
                                         update_hud = true;
                                         let elapsed_us =
                                             clock.now_micros()?.saturating_sub(edit_started);
@@ -7158,6 +7359,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                             );
                         }
                     }
+                }
+            }
+            if let Some(session) = generated_session.as_mut() {
+                if world.advance_fluid_tick(
+                    tick,
+                    &mut session.world_random,
+                    &mut dirty_mesh_sections,
+                )? {
+                    block_light_edit_requires_rebuild = true;
+                    skip_unlit_block_light_edit = false;
                 }
             }
             for item_index in 0..DROPPED_ITEM_CAPACITY {
@@ -9343,6 +9554,23 @@ fn enqueue_gameplay_button_changes<const CAPACITY: usize>(
             .map_err(core_action_error)?;
     }
     Ok(())
+}
+
+fn fluid_queue_error(error: rustcraft_core::fluids::FluidQueueError) -> PlatformError {
+    let kind = match error {
+        rustcraft_core::fluids::FluidQueueError::AllocationFailed
+        | rustcraft_core::fluids::FluidQueueError::Full => ErrorKind::BudgetExceeded,
+        rustcraft_core::fluids::FluidQueueError::SequenceOverflow => ErrorKind::Overflow,
+    };
+    PlatformError::new(Operation::Memory, kind, 0)
+}
+
+fn fluid_flow_error(error: FlowError) -> PlatformError {
+    let kind = match error {
+        FlowError::MissingChunk | FlowError::InvalidSource => ErrorKind::InvalidValue,
+        FlowError::CoordinateOverflow => ErrorKind::Overflow,
+    };
+    PlatformError::new(Operation::Render, kind, 0)
 }
 
 fn core_action_error(error: ActionStreamError) -> PlatformError {
