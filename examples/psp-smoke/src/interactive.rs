@@ -27,7 +27,9 @@ use rustcraft_core::{
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     dropped_items::{DroppedItemError, DroppedItemPool, PLAYER_DROP_PICKUP_DELAY_TICKS},
-    fluids::{FluidTickQueue, FlowError, fluid_tick_delay, flow_tick, lava_contact},
+    fluids::{
+        FluidTickQueue, FluidTickRequest, FlowError, fluid_tick_delay, flow_tick, lava_contact,
+    },
     gui_raster::{RgbaRect, merge_rgba8888_runs},
     inventory::{
         CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
@@ -74,13 +76,14 @@ use rustcraft_save_anvil::{
     CachedRegion, ChunkImportError, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
     CreativeWorldSlots, LegacyChunkBlockArrays, LegacyChunkNbtMetadata, LegacyPlayerInventory,
     LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths,
-    LegacySectionBlockArrays, LegacySectionLightArrays, LegacySkylightChunk, LegacyWorldData,
-    LegacyWorldPaths, LegacyWorldTime, NbtLimits, NbtString, RegionFile, RegionLimits,
-    RegionWriteJob, RegionWriteLimits, ResidentBlockLightError, ResidentBlockLightRebuild,
-    WorldDirectoryError, build_legacy_chunk_nbt, export_chunk_block_arrays,
+    LegacyScheduledBlockTick, LegacySectionBlockArrays, LegacySectionLightArrays,
+    LegacySkylightChunk, LegacyWorldData, LegacyWorldPaths, LegacyWorldTime, NbtLimits, NbtString,
+    RegionFile, RegionLimits, RegionWriteJob, RegionWriteLimits, ResidentBlockLightError,
+    ResidentBlockLightRebuild, WorldDirectoryError, build_legacy_chunk_nbt, export_chunk_block_arrays,
     export_chunk_light_arrays, import_region_chunk, legacy_152_block_light_properties,
     prepare_chunk_write, read_region_snapshot_recovering, rebuild_legacy_height_map,
     rebuild_legacy_skylight, rebuild_legacy_skylight_chunks, region_cache_hit, replace_region_cache,
+    rewrite_runtime_chunk_with_fluid_ticks,
 };
 #[cfg(feature = "diagnostic-long-log")]
 use rustcraft_save_anvil::prepare_chunk_write_with_timing;
@@ -628,6 +631,7 @@ struct InteractiveWorld {
     failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
     lightmap: [u32; 256],
     fluid_ticks: FluidTickQueue,
+    simulation_tick: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -697,6 +701,7 @@ enum StreamFailure {
     RegionFile(PlatformError),
     Lighting(PlatformError),
     Import(ChunkImportError),
+    FluidQueue(PlatformError),
     Generation(TerrainGenerationError),
     ProtectedChunk(ChunkError),
     ChunkSave(PlatformError),
@@ -879,6 +884,7 @@ impl InteractiveWorld {
         chunk_handles
             .try_reserve_exact(RESIDENT_CHUNKS)
             .map_err(|_| allocation_error())?;
+        let mut fluid_ticks = FluidTickQueue::new().map_err(fluid_queue_error)?;
         log.line(storage, "startup,stage=chunk_store_ready");
         log.flush(storage);
         let window_radius = i32::from(CHUNK_WINDOW_RADIUS);
@@ -905,6 +911,7 @@ impl InteractiveWorld {
                 }
                 let report = import_region_chunk(&region_bytes, position, &mut chunks)
                     .map_err(|_| invalid_error(Operation::Read))?;
+                schedule_loaded_fluid_ticks(&mut fluid_ticks, &report.fluid_ticks, 0)?;
                 chunks
                     .advance_lifecycle(report.handle, ChunkLifecycle::MeshPending)
                     .map_err(chunk_error)?;
@@ -953,7 +960,8 @@ impl InteractiveWorld {
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
                 failed_light_updates: [None; RESIDENT_CHUNKS],
                 lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
-                fluid_ticks: FluidTickQueue::new().map_err(fluid_queue_error)?,
+                fluid_ticks,
+                simulation_tick: 0,
             },
             spawn,
         ))
@@ -987,6 +995,7 @@ impl InteractiveWorld {
         chunk_handles
             .try_reserve_exact(RESIDENT_CHUNKS)
             .map_err(|_| allocation_error())?;
+        let mut fluid_ticks = FluidTickQueue::new().map_err(fluid_queue_error)?;
         let mut generator =
             LegacyOverworldGenerator::new(seed, LegacyWorldType::Default).map_err(terrain_error)?;
         let mut region_cache = None;
@@ -1044,6 +1053,7 @@ impl InteractiveWorld {
                 if region_contains_chunk(region_bytes, position)? {
                     let report = import_region_chunk(region_bytes, position, &mut chunks)
                         .map_err(|_| invalid_error(Operation::Read))?;
+                    schedule_loaded_fluid_ticks(&mut fluid_ticks, &report.fluid_ticks, 0)?;
                     for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
                         chunks
                             .advance_lifecycle(report.handle, state)
@@ -1240,7 +1250,8 @@ impl InteractiveWorld {
                     weather.previous_thunder(),
                     weather.thunder(),
                 )),
-                fluid_ticks: FluidTickQueue::new().map_err(fluid_queue_error)?,
+                fluid_ticks,
+                simulation_tick: 0,
             },
             spawn,
         ))
@@ -1425,13 +1436,23 @@ impl InteractiveWorld {
                 .try_reserve_exact(height_map.len())
                 .map_err(|_| allocation_error())?;
             height_map_values.extend_from_slice(&height_map);
+            let pending_ticks = pending_fluid_ticks_for_chunk(
+                &self.fluid_ticks,
+                position,
+                self.simulation_tick,
+            )?;
             let (_, local) = position.region_and_local();
             let record = RegionFile::parse(snapshot, RegionLimits::DEFAULT)
                 .and_then(|region| region.chunk(local.x(), local.z()))
                 .map_err(|_| invalid_error(Operation::Read))?;
             let document = if let Some(record) = record {
-                rustcraft_save_anvil::rewrite_runtime_chunk(
-                    record, blocks, lighting, height_map_values, RegionWriteLimits::DEFAULT,
+                rewrite_runtime_chunk_with_fluid_ticks(
+                    record,
+                    blocks,
+                    lighting,
+                    height_map_values,
+                    &pending_ticks,
+                    RegionWriteLimits::DEFAULT,
                 )
                 .map_err(|_| invalid_error(Operation::Write))?
             } else {
@@ -1447,7 +1468,7 @@ impl InteractiveWorld {
                         .map_err(terrain_error)?,
                     entities: Vec::new(),
                     tile_entities: Vec::new(),
-                    pending_ticks: None,
+                    pending_ticks: Some(pending_ticks),
                 };
                 build_legacy_chunk_nbt(blocks, lighting, metadata, NbtLimits::DEFAULT)
                     .map_err(|_| invalid_error(Operation::Write))?
@@ -1970,6 +1991,7 @@ impl InteractiveWorld {
             failed_light_updates: [None; RESIDENT_CHUNKS],
             lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
             fluid_ticks: FluidTickQueue::new().map_err(fluid_queue_error)?,
+            simulation_tick: 0,
         })
     }
 
@@ -2426,6 +2448,7 @@ impl InteractiveWorld {
     ) -> PlatformResult<StreamProgress> {
         #[cfg(not(feature = "diagnostic-long-log"))]
         let _ = log;
+        self.simulation_tick = current_tick;
         let player_chunk = player_chunk(player_position)?;
         if self.streaming_transition.target_center().is_none()
             && !self
@@ -2710,6 +2733,7 @@ impl InteractiveWorld {
                 let region_cache = &mut self.region_cache;
                 let generator = &mut self.generator;
                 let generated_paths = self.generated_paths.as_ref();
+                let fluid_ticks = &mut self.fluid_ticks;
                 transition.execute_load(center, position, current_tick, || {
                     let source = load_streaming_chunk(
                         chunks,
@@ -2717,6 +2741,8 @@ impl InteractiveWorld {
                         region_cache,
                         generator,
                         generated_paths,
+                        fluid_ticks,
+                        current_tick,
                         (storage, heap),
                         position,
                     )?;
@@ -3336,6 +3362,8 @@ impl InteractiveWorld {
         ];
         let mut writes = [ChunkBlockWrite::new(changed, BlockState::from_raw(0)); 7];
         let mut write_count = 0;
+        let mut schedules = [FluidTickRequest::new(BlockPos::new(0, 0, 0), 0, 0, 0); 7];
+        let mut schedule_count = 0;
         for position in candidates.into_iter().flatten() {
             let BlockQuery::Loaded(state) = self.chunks.block(position) else {
                 continue;
@@ -3354,16 +3382,16 @@ impl InteractiveWorld {
             };
             let delay = fluid_tick_delay(flowing, false);
             let due = tick.checked_add(delay).ok_or_else(|| invalid_error(Operation::Clock))?;
-            let accepted = match self.fluid_ticks.schedule(position, flowing, due) {
-                Ok(_) => true,
-                Err(rustcraft_core::fluids::FluidQueueError::Full) => false,
-                Err(error) => return Err(fluid_queue_error(error)),
-            };
-            if accepted && next != state {
+            schedules[schedule_count] = FluidTickRequest::new(position, flowing, due, 0);
+            schedule_count += 1;
+            if next != state {
                 writes[write_count] = ChunkBlockWrite::new(position, next);
                 write_count += 1;
             }
         }
+        self.fluid_ticks
+            .schedule_batch(&schedules[..schedule_count])
+            .map_err(fluid_queue_error)?;
         if write_count == 0 {
             return Ok(false);
         }
@@ -3380,13 +3408,16 @@ impl InteractiveWorld {
         random: &mut JavaRandom,
         dirty_mesh_sections: &mut DirtyMeshQueue,
     ) -> PlatformResult<bool> {
+        self.simulation_tick = tick;
         let Some(event) = self.fluid_ticks.next_due(tick) else { return Ok(false) };
         let BlockQuery::Loaded(state) = self.chunks.block(event.position) else {
             self.fluid_ticks.remove(event);
             return Ok(false);
         };
         if state.legacy_id().raw() != event.block_id {
-            self.fluid_ticks.remove(event);
+            if self.fluid_ticks.remove(event) {
+                self.mark_fluid_tick_dirty(event.position)?;
+            }
             return Ok(false);
         }
         let contact = if event.block_id == 10 {
@@ -3404,11 +3435,12 @@ impl InteractiveWorld {
         } else {
             state
         };
-        self.fluid_ticks.remove(event);
         if contact != state {
             let (skylight_changed, block_light_changed) =
                 self.fluid_light_change_flags(event.position, state, contact)?;
             self.chunks.set_block(event.position, contact).map_err(chunk_error)?;
+            self.fluid_ticks.remove(event);
+            self.mark_fluid_tick_dirty(event.position)?;
             if skylight_changed {
                 self.queue_skylight_rebuild(event.position.chunk())?;
             }
@@ -3432,6 +3464,9 @@ impl InteractiveWorld {
         };
         if changes.writes().is_empty() {
             *random = next_random;
+            if self.fluid_ticks.remove(event) {
+                self.mark_fluid_tick_dirty(event.position)?;
+            }
             return Ok(false);
         }
         let mut skylight_changes = [false; 5];
@@ -3448,6 +3483,8 @@ impl InteractiveWorld {
         }
         self.chunks.set_blocks_atomic(changes.writes()).map_err(chunk_error)?;
         *random = next_random;
+        self.fluid_ticks.remove(event);
+        self.mark_fluid_tick_dirty(event.position)?;
         for (index, write) in changes.writes().iter().enumerate() {
             if skylight_changes[index] {
                 self.queue_skylight_rebuild(write.position.chunk())?;
@@ -3458,10 +3495,9 @@ impl InteractiveWorld {
                 let due = tick
                     .checked_add(fluid_tick_delay(block_id, false))
                     .ok_or_else(|| invalid_error(Operation::Clock))?;
-                match self.fluid_ticks.schedule(write.position, block_id, due) {
-                    Ok(_) | Err(rustcraft_core::fluids::FluidQueueError::Full) => {}
-                    Err(error) => return Err(fluid_queue_error(error)),
-                }
+                self.fluid_ticks
+                    .schedule(write.position, block_id, due)
+                    .map_err(fluid_queue_error)?;
             }
             self.notify_fluid_change(write.position, tick, dirty_mesh_sections, false)?;
         }
@@ -3477,10 +3513,24 @@ impl InteractiveWorld {
         let due = tick
             .checked_add(delay)
             .ok_or_else(|| invalid_error(Operation::Clock))?;
-        match self.fluid_ticks.schedule(event.position, event.block_id, due) {
-            Ok(_) | Err(rustcraft_core::fluids::FluidQueueError::Full) => Ok(()),
-            Err(error) => Err(fluid_queue_error(error)),
+        if self
+            .fluid_ticks
+            .reschedule(event, due)
+            .map_err(fluid_queue_error)?
+        {
+            self.mark_fluid_tick_dirty(event.position)?;
         }
+        Ok(())
+    }
+
+    fn mark_fluid_tick_dirty(&mut self, position: BlockPos) -> PlatformResult<()> {
+        let chunk_position = position.chunk();
+        let Some(handle) = self.chunk_handles.iter().copied().find(|&handle| {
+            self.chunks.position(handle).ok() == Some(chunk_position)
+        }) else {
+            return Ok(());
+        };
+        self.chunks.mark_dirty(handle).map_err(chunk_error)
     }
 
     fn fluid_light_change_flags(
@@ -5299,6 +5349,8 @@ fn load_streaming_chunk(
     region_cache: &mut Option<CachedRegion>,
     generator: &mut Option<LegacyOverworldGenerator>,
     generated_paths: Option<&LegacyWorldPaths>,
+    fluid_ticks: &mut FluidTickQueue,
+    current_tick: u64,
     io: (&mut PspStorage, &mut HeapAccounting),
     position: ChunkPos,
 ) -> Result<StreamChunkSource, StreamFailure> {
@@ -5324,6 +5376,8 @@ fn load_streaming_chunk(
                 {
                     let report = import_region_chunk(region_bytes, position, chunks)
                         .map_err(StreamFailure::Import)?;
+                    schedule_loaded_fluid_ticks(fluid_ticks, &report.fluid_ticks, current_tick)
+                        .map_err(StreamFailure::FluidQueue)?;
                     for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
                         chunks
                             .advance_lifecycle(report.handle, state)
@@ -5369,6 +5423,8 @@ fn load_streaming_chunk(
         .bytes();
     match import_region_chunk(region_bytes, position, chunks) {
         Ok(report) => {
+            schedule_loaded_fluid_ticks(fluid_ticks, &report.fluid_ticks, current_tick)
+                .map_err(StreamFailure::FluidQueue)?;
             for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
                 chunks
                     .advance_lifecycle(report.handle, state)
@@ -9554,6 +9610,60 @@ fn enqueue_gameplay_button_changes<const CAPACITY: usize>(
             .map_err(core_action_error)?;
     }
     Ok(())
+}
+
+fn schedule_loaded_fluid_ticks(
+    queue: &mut FluidTickQueue,
+    saved_ticks: &[LegacyScheduledBlockTick],
+    current_tick: u64,
+) -> PlatformResult<()> {
+    if saved_ticks.len() > FluidTickQueue::CAPACITY {
+        return Err(fluid_queue_error(
+            rustcraft_core::fluids::FluidQueueError::Full,
+        ));
+    }
+    let mut requests = Vec::new();
+    requests
+        .try_reserve_exact(saved_ticks.len())
+        .map_err(|_| allocation_error())?;
+    for saved in saved_ticks {
+        let delay = u64::try_from(saved.delay.max(0)).map_err(|_| invalid_error(Operation::Clock))?;
+        let due_tick = current_tick
+            .checked_add(delay)
+            .ok_or_else(|| invalid_error(Operation::Clock))?;
+        requests.push(FluidTickRequest::new(
+            saved.position,
+            u16::try_from(saved.block_id).map_err(|_| invalid_error(Operation::Read))?,
+            due_tick,
+            saved.priority,
+        ));
+    }
+    queue.schedule_batch(&requests).map_err(fluid_queue_error)?;
+    Ok(())
+}
+
+fn pending_fluid_ticks_for_chunk(
+    queue: &FluidTickQueue,
+    chunk_position: ChunkPos,
+    current_tick: u64,
+) -> PlatformResult<Vec<LegacyScheduledBlockTick>> {
+    let mut ticks = Vec::new();
+    let matching = queue
+        .iter()
+        .filter(|tick| tick.position.chunk() == chunk_position);
+    for tick in matching {
+        ticks
+            .try_reserve(1)
+            .map_err(|_| allocation_error())?;
+        let remaining = tick.due_tick.saturating_sub(current_tick);
+        ticks.push(LegacyScheduledBlockTick {
+            block_id: i32::from(tick.block_id),
+            position: tick.position,
+            delay: i32::try_from(remaining).map_err(|_| invalid_error(Operation::Clock))?,
+            priority: tick.priority,
+        });
+    }
+    Ok(ticks)
 }
 
 fn fluid_queue_error(error: rustcraft_core::fluids::FluidQueueError) -> PlatformError {

@@ -224,8 +224,9 @@ pub(crate) fn liquid_height_material_is_non_solid(state: BlockState) -> bool {
     )
 }
 
-/// Bounded world-tick queue. Entries are ordered by due time and insertion
-/// sequence. A fluid position/family has at most one pending callback.
+/// Bounded world-tick queue. Entries are ordered by scheduled time, vanilla
+/// priority, then insertion sequence. A fluid position/family has at most one
+/// pending callback.
 pub struct FluidTickQueue {
     entries: Vec<FluidTick>,
     next_sequence: u64,
@@ -236,7 +237,27 @@ pub struct FluidTick {
     pub position: BlockPos,
     pub block_id: u16,
     pub due_tick: u64,
+    pub priority: i32,
     sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FluidTickRequest {
+    pub position: BlockPos,
+    pub block_id: u16,
+    pub due_tick: u64,
+    pub priority: i32,
+}
+
+impl FluidTickRequest {
+    pub const fn new(position: BlockPos, block_id: u16, due_tick: u64, priority: i32) -> Self {
+        Self {
+            position,
+            block_id,
+            due_tick,
+            priority,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -274,6 +295,16 @@ impl FluidTickQueue {
         block_id: u16,
         due_tick: u64,
     ) -> Result<bool, FluidQueueError> {
+        self.schedule_with_priority(position, block_id, due_tick, 0)
+    }
+
+    pub fn schedule_with_priority(
+        &mut self,
+        position: BlockPos,
+        block_id: u16,
+        due_tick: u64,
+        priority: i32,
+    ) -> Result<bool, FluidQueueError> {
         if !matches!(block_id, 8 | 10) {
             return Ok(false);
         }
@@ -284,6 +315,7 @@ impl FluidTickQueue {
         {
             if due_tick < entry.due_tick {
                 entry.due_tick = due_tick;
+                entry.priority = priority;
                 return Ok(true);
             }
             return Ok(false);
@@ -300,9 +332,64 @@ impl FluidTickQueue {
             position,
             block_id,
             due_tick,
+            priority,
             sequence,
         });
         Ok(true)
+    }
+
+    /// Schedule a related group of callbacks atomically. Capacity and sequence
+    /// limits are checked before the first entry is changed.
+    pub fn schedule_batch(&mut self, requests: &[FluidTickRequest]) -> Result<(), FluidQueueError> {
+        let mut new_entries = 0_usize;
+        for (index, request) in requests.iter().enumerate() {
+            if !matches!(request.block_id, 8 | 10)
+                || self.entries.iter().any(|entry| {
+                    entry.position == request.position && entry.block_id == request.block_id
+                })
+                || requests[..index].iter().any(|previous| {
+                    previous.position == request.position && previous.block_id == request.block_id
+                })
+            {
+                continue;
+            }
+            new_entries = new_entries
+                .checked_add(1)
+                .ok_or(FluidQueueError::SequenceOverflow)?;
+        }
+        if self.entries.len().saturating_add(new_entries) > Self::CAPACITY {
+            return Err(FluidQueueError::Full);
+        }
+        self.next_sequence
+            .checked_add(u64::try_from(new_entries).map_err(|_| FluidQueueError::SequenceOverflow)?)
+            .ok_or(FluidQueueError::SequenceOverflow)?;
+        for request in requests {
+            self.schedule_with_priority(
+                request.position,
+                request.block_id,
+                request.due_tick,
+                request.priority,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Move an existing callback without changing its position in the queue.
+    /// This is used when a callback cannot inspect a neighboring chunk yet.
+    pub fn reschedule(&mut self, tick: FluidTick, due_tick: u64) -> Result<bool, FluidQueueError> {
+        let Some(entry) = self.entries.iter_mut().find(|entry| **entry == tick) else {
+            return Ok(false);
+        };
+        if entry.due_tick == due_tick {
+            return Ok(false);
+        }
+        entry.due_tick = due_tick;
+        Ok(true)
+    }
+
+    /// Iterate over a stable value snapshot of all queued callbacks.
+    pub fn iter(&self) -> impl Iterator<Item = FluidTick> + '_ {
+        self.entries.iter().copied()
     }
 
     pub fn next_due(&self, current_tick: u64) -> Option<FluidTick> {
@@ -310,7 +397,7 @@ impl FluidTickQueue {
             .iter()
             .copied()
             .filter(|entry| entry.due_tick <= current_tick)
-            .min_by_key(|entry| (entry.due_tick, entry.sequence))
+            .min_by_key(|entry| (entry.due_tick, entry.priority, entry.sequence))
     }
 
     pub fn remove(&mut self, tick: FluidTick) -> bool {

@@ -86,6 +86,10 @@ pub enum ChunkNbtRewriteError {
     InvalidSection,
     InvalidSectionY,
     DuplicateSection(u8),
+    InvalidTileTicks,
+    TickOutsideChunk(BlockPos),
+    TickYOutOfRange(BlockPos),
+    InvalidBlockId(i32),
     InvalidBlockArrayLength(u8),
     InvalidLightArrayLength(u8),
     MissingSectionLighting(u8),
@@ -364,7 +368,14 @@ pub fn rewrite_legacy_chunk_blocks_preserving_fields(
     new_section_lighting: Vec<LegacySectionLightArrays>,
     limits: NbtLimits,
 ) -> Result<NamedTag, ChunkNbtRewriteError> {
-    rewrite_sections(document, block_arrays, new_section_lighting, None, limits)
+    rewrite_sections(
+        document,
+        block_arrays,
+        new_section_lighting,
+        None,
+        None,
+        limits,
+    )
 }
 
 /// Save a resident chunk over its original Anvil record, including recomputed
@@ -390,6 +401,36 @@ pub fn rewrite_runtime_chunk(
         blocks,
         lighting,
         Some(heights),
+        None,
+        limits.nbt,
+    )?)
+}
+
+/// Save a resident chunk while replacing its pending water/lava callbacks.
+/// Non-fluid `TileTicks` compounds, including fields this runtime does not
+/// understand, remain byte-for-byte equivalent at the NBT value level.
+pub fn rewrite_runtime_chunk_with_fluid_ticks(
+    record: crate::RegionChunk<'_>,
+    blocks: LegacyChunkBlockArrays,
+    lighting: Vec<LegacySectionLightArrays>,
+    heights: Vec<i32>,
+    fluid_ticks: &[LegacyScheduledBlockTick],
+    limits: RegionWriteLimits,
+) -> Result<NamedTag, ChunkEditWriteError> {
+    let document = {
+        let bytes = decompress(
+            record.compressed_data,
+            record.compression,
+            limits.compression,
+        )?;
+        decode(&bytes, limits.nbt)?
+    };
+    Ok(rewrite_sections(
+        document,
+        blocks,
+        lighting,
+        Some(heights),
+        Some(fluid_ticks),
         limits.nbt,
     )?)
 }
@@ -399,6 +440,7 @@ fn rewrite_sections(
     block_arrays: LegacyChunkBlockArrays,
     mut new_section_lighting: Vec<LegacySectionLightArrays>,
     runtime_heights: Option<Vec<i32>>,
+    runtime_fluid_ticks: Option<&[LegacyScheduledBlockTick]>,
     limits: NbtLimits,
 ) -> Result<NamedTag, ChunkNbtRewriteError> {
     let chunk_position = block_arrays.position;
@@ -462,6 +504,9 @@ fn rewrite_sections(
         || read_int_field(level_fields, "zPos")? != chunk_position.z
     {
         return Err(ChunkNbtRewriteError::CoordinateMismatch);
+    }
+    if let Some(fluid_ticks) = runtime_fluid_ticks {
+        replace_runtime_fluid_ticks(level_fields, chunk_position, fluid_ticks, limits)?;
     }
 
     let refresh_light = runtime_heights.is_some();
@@ -570,6 +615,113 @@ fn rewrite_sections(
     *section_values = output_sections;
     *element_type = TagType::Compound;
     Ok(document)
+}
+
+fn replace_runtime_fluid_ticks(
+    level_fields: &mut Vec<NamedTag>,
+    chunk_position: ChunkPos,
+    fluid_ticks: &[LegacyScheduledBlockTick],
+    limits: NbtLimits,
+) -> Result<(), ChunkNbtRewriteError> {
+    for tick in fluid_ticks {
+        if !matches!(tick.block_id, 8 | 10) {
+            return Err(ChunkNbtRewriteError::InvalidBlockId(tick.block_id));
+        }
+        if !(0..256).contains(&tick.position.y) {
+            return Err(ChunkNbtRewriteError::TickYOutOfRange(tick.position));
+        }
+        if tick.position.chunk() != chunk_position {
+            return Err(ChunkNbtRewriteError::TickOutsideChunk(tick.position));
+        }
+    }
+
+    let existing_index = find_optional_field(level_fields, "TileTicks")?;
+    if existing_index.is_none() && fluid_ticks.is_empty() {
+        return Ok(());
+    }
+
+    let mut preserved = Vec::new();
+    if let Some(index) = existing_index {
+        let Tag::List {
+            element_type,
+            values,
+        } = &mut level_fields[index].payload
+        else {
+            return Err(ChunkNbtRewriteError::InvalidTileTicks);
+        };
+        if !values.is_empty() && *element_type != TagType::Compound {
+            return Err(ChunkNbtRewriteError::InvalidTileTicks);
+        }
+        ensure_rewrite_collection(values.len(), limits)?;
+        preserved
+            .try_reserve_exact(values.len().saturating_add(fluid_ticks.len()))
+            .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+        for value in values.drain(..) {
+            if !is_fluid_tick_compound(&value) {
+                preserved.push(value);
+            }
+        }
+    } else {
+        preserved
+            .try_reserve_exact(fluid_ticks.len())
+            .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+    }
+
+    let output_count = preserved.len().saturating_add(fluid_ticks.len());
+    ensure_rewrite_collection(output_count, limits)?;
+    for tick in fluid_ticks {
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(6)
+            .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+        push_rewrite_field(&mut fields, "i", Tag::Int(tick.block_id))?;
+        push_rewrite_field(&mut fields, "x", Tag::Int(tick.position.x))?;
+        push_rewrite_field(&mut fields, "y", Tag::Int(tick.position.y))?;
+        push_rewrite_field(&mut fields, "z", Tag::Int(tick.position.z))?;
+        push_rewrite_field(&mut fields, "t", Tag::Int(tick.delay))?;
+        push_rewrite_field(&mut fields, "p", Tag::Int(tick.priority))?;
+        preserved.push(Tag::Compound(fields));
+    }
+    let element_type = if preserved.is_empty() {
+        TagType::Byte
+    } else {
+        TagType::Compound
+    };
+    if let Some(index) = existing_index {
+        level_fields[index].payload = Tag::List {
+            element_type,
+            values: preserved,
+        };
+    } else {
+        level_fields
+            .try_reserve(1)
+            .map_err(|_| ChunkNbtRewriteError::AllocationFailed)?;
+        push_rewrite_field(
+            level_fields,
+            "TileTicks",
+            Tag::List {
+                element_type,
+                values: preserved,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn is_fluid_tick_compound(value: &Tag) -> bool {
+    let Tag::Compound(fields) = value else {
+        return false;
+    };
+    let mut found = None;
+    for field in fields {
+        if field.name.as_utf16().iter().copied().eq("i".encode_utf16()) {
+            if found.is_some() {
+                return false;
+            }
+            found = Some(&field.payload);
+        }
+    }
+    matches!(found, Some(Tag::Int(8 | 10)))
 }
 
 /// Prepare a journal-ready replacement plan from a region snapshot and edited

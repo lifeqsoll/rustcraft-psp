@@ -140,3 +140,79 @@ fn queue_keeps_earliest_duplicate_and_stable_due_order() {
     let next = q.next_due(7).unwrap();
     assert_eq!(next.position, a);
 }
+
+#[test]
+fn queue_preserves_priority_for_tile_ticks_and_can_snapshot_chunk_entries() {
+    use rustcraft_core::fluids::FluidTickQueue;
+    let mut q = FluidTickQueue::new().unwrap();
+    let first = BlockPos::new(-17, 42, -16);
+    let second = BlockPos::new(-18, 42, -16);
+    let other_chunk = BlockPos::new(0, 42, 0);
+    assert!(q.schedule_with_priority(first, 8, 7, 1).unwrap());
+    assert!(q.schedule_with_priority(second, 10, 7, -1).unwrap());
+    assert!(q.schedule_with_priority(other_chunk, 8, 7, -2).unwrap());
+
+    assert_eq!(q.next_due(7).unwrap().position, other_chunk);
+    assert_eq!(
+        q.iter()
+            .filter(|tick| tick.position.chunk() == first.chunk())
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn queue_reschedules_a_missing_neighbor_tick_in_place() {
+    use rustcraft_core::fluids::FluidTickQueue;
+    let mut q = FluidTickQueue::new().unwrap();
+    let position = BlockPos::new(4, 40, -8);
+    assert!(q.schedule_with_priority(position, 10, 2, 1).unwrap());
+    let tick = q.next_due(2).unwrap();
+
+    assert!(q.reschedule(tick, 8).unwrap());
+    assert_eq!(q.len(), 1);
+    assert!(q.next_due(2).is_none());
+    let deferred = q.next_due(8).unwrap();
+    assert_eq!(deferred.priority, 1);
+}
+
+#[test]
+fn queue_full_is_reported_without_overwriting_pending_updates() {
+    use rustcraft_core::fluids::{FluidQueueError, FluidTickQueue};
+    let mut q = FluidTickQueue::new().unwrap();
+    for index in 0..FluidTickQueue::CAPACITY {
+        assert!(
+            q.schedule(
+                BlockPos::new(index as i32, 40, 0),
+                if index & 1 == 0 { 8 } else { 10 },
+                index as u64 + 1,
+            )
+            .unwrap()
+        );
+    }
+    let before = q.iter().collect::<Vec<_>>();
+
+    assert_eq!(
+        q.schedule(BlockPos::new(-1, 40, 0), 8, 1),
+        Err(FluidQueueError::Full)
+    );
+    assert_eq!(q.iter().collect::<Vec<_>>(), before);
+}
+
+#[test]
+fn queue_batch_capacity_failure_is_atomic() {
+    use rustcraft_core::fluids::{FluidQueueError, FluidTickQueue, FluidTickRequest};
+    let mut q = FluidTickQueue::new().unwrap();
+    for index in 0..FluidTickQueue::CAPACITY - 1 {
+        q.schedule(BlockPos::new(index as i32, 40, 0), 8, index as u64 + 1)
+            .unwrap();
+    }
+    let before = q.iter().collect::<Vec<_>>();
+    let batch = [
+        FluidTickRequest::new(BlockPos::new(-1, 40, 0), 8, 2, 0),
+        FluidTickRequest::new(BlockPos::new(-2, 40, 0), 10, 3, 1),
+    ];
+
+    assert_eq!(q.schedule_batch(&batch), Err(FluidQueueError::Full));
+    assert_eq!(q.iter().collect::<Vec<_>>(), before);
+}
