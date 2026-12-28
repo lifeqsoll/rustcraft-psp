@@ -6,7 +6,7 @@
 use crate::{
     blocks::BlockState,
     chunk_mesh::{ChunkMeshError, SelectionShape, selection_shape_for_state},
-    chunks::{BlockQuery, ChunkError, ChunkStore},
+    chunks::{BlockQuery, ChunkBlockWrite, ChunkError, ChunkStore},
     math::{DVec3, Ray, RayError, RayFace},
     player::PlayerController,
     world::BlockPos,
@@ -177,10 +177,20 @@ pub fn break_chunk_block(
     chunks: &mut ChunkStore,
     hit: ChunkBlockHit,
 ) -> Result<(), BlockInteractionError> {
-    validate_hit(chunks, hit)?;
+    let write = prepare_break_chunk_block(chunks, hit)?;
     chunks
-        .set_block(hit.block, BlockState::from_raw(0))
+        .set_block(write.position, write.state)
         .map_err(map_chunk_error)
+}
+
+/// Validate a selected target and return its removal without changing storage.
+/// Runtime transactions use the write to reserve liquid ticks before commit.
+pub fn prepare_break_chunk_block(
+    chunks: &ChunkStore,
+    hit: ChunkBlockHit,
+) -> Result<ChunkBlockWrite, BlockInteractionError> {
+    validate_hit(chunks, hit)?;
+    Ok(ChunkBlockWrite::new(hit.block, BlockState::from_raw(0)))
 }
 
 /// Places a modeled, non-air block state against the selected face.
@@ -190,6 +200,20 @@ pub fn place_chunk_block(
     hit: ChunkBlockHit,
     state: BlockState,
 ) -> Result<BlockPos, BlockInteractionError> {
+    let write = prepare_place_chunk_block(chunks, hit, state)?;
+    chunks
+        .set_block(write.position, write.state)
+        .map_err(map_chunk_error)?;
+    Ok(write.position)
+}
+
+/// Validate placement, collision and block shape without changing storage.
+/// Runtime transactions combine this write with neighbor/fluid wake-ups.
+pub fn prepare_place_chunk_block(
+    chunks: &ChunkStore,
+    hit: ChunkBlockHit,
+    state: BlockState,
+) -> Result<ChunkBlockWrite, BlockInteractionError> {
     validate_hit(chunks, hit)?;
     if state.legacy_id().raw() == AIR_ID {
         return Err(BlockInteractionError::AirPlacement);
@@ -210,8 +234,7 @@ pub fn place_chunk_block(
         Ok(_) => return Err(BlockInteractionError::Occupied),
         Err(error) => return Err(error),
     }
-    chunks.set_block(target, state).map_err(map_chunk_error)?;
-    Ok(target)
+    Ok(ChunkBlockWrite::new(target, state))
 }
 
 fn placement_state(state: BlockState, face: RayFace) -> Result<BlockState, BlockInteractionError> {

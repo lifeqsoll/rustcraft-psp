@@ -1,7 +1,10 @@
 //! Local flowing-liquid update. Notifications, sounds and scheduling belong
 //! to the caller. Missing horizontal terrain defers the complete operation.
 use crate::{
-    blocks::BlockState, chunks::ChunkBlockWrite, java_compat::JavaRandom, world::BlockPos,
+    blocks::BlockState,
+    chunks::{ChunkBlockWrite, ChunkError, ChunkStore},
+    java_compat::JavaRandom,
+    world::BlockPos,
 };
 use alloc::vec::Vec;
 
@@ -261,10 +264,119 @@ impl FluidTickRequest {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FluidPlanError {
+    TickOverflow,
+}
+
+/// Fixed-size neighbor effects from one block change. Callers can merge these
+/// writes with the triggering edit and reserve all callbacks before committing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FluidChangePlan {
+    writes: [ChunkBlockWrite; 7],
+    write_count: usize,
+    ticks: [FluidTickRequest; 7],
+    tick_count: usize,
+}
+
+impl FluidChangePlan {
+    pub fn writes(&self) -> &[ChunkBlockWrite] {
+        &self.writes[..self.write_count]
+    }
+
+    pub fn ticks(&self) -> &[FluidTickRequest] {
+        &self.ticks[..self.tick_count]
+    }
+}
+
+/// Plan the same changed-position and six-neighbor wake-up used by the runtime.
+/// `changed_state` overlays the pending edit so the plan can be committed with
+/// that edit in one `ChunkStore::set_blocks_atomic` operation.
+pub fn plan_fluid_change(
+    changed: BlockPos,
+    changed_state: BlockState,
+    tick: u64,
+    include_changed: bool,
+    read: impl Fn(BlockPos) -> Option<BlockState>,
+) -> Result<FluidChangePlan, FluidPlanError> {
+    let candidates = [
+        include_changed.then_some(changed),
+        changed.offset_checked(0, -1, 0).ok(),
+        changed.offset_checked(0, 1, 0).ok(),
+        changed.offset_checked(-1, 0, 0).ok(),
+        changed.offset_checked(1, 0, 0).ok(),
+        changed.offset_checked(0, 0, -1).ok(),
+        changed.offset_checked(0, 0, 1).ok(),
+    ];
+    let mut plan = FluidChangePlan {
+        writes: [ChunkBlockWrite::new(changed, changed_state); 7],
+        write_count: 0,
+        ticks: [FluidTickRequest::new(changed, 0, 0, 0); 7],
+        tick_count: 0,
+    };
+    for position in candidates.into_iter().flatten() {
+        let Some(state) = (if position == changed {
+            Some(changed_state)
+        } else {
+            read(position)
+        }) else {
+            continue;
+        };
+        let id = state.legacy_id().raw();
+        let flowing = match id {
+            8 | 9 => Some(8),
+            10 | 11 => Some(10),
+            _ => None,
+        };
+        let Some(flowing) = flowing else { continue };
+        let due_tick = tick
+            .checked_add(fluid_tick_delay(flowing, false))
+            .ok_or(FluidPlanError::TickOverflow)?;
+        plan.ticks[plan.tick_count] = FluidTickRequest::new(position, flowing, due_tick, 0);
+        plan.tick_count += 1;
+        if id != flowing {
+            plan.writes[plan.write_count] = ChunkBlockWrite::new(
+                position,
+                BlockState::from_raw((state.raw() & 0xf000) | flowing),
+            );
+            plan.write_count += 1;
+        }
+    }
+    Ok(plan)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FluidQueueError {
     AllocationFailed,
     Full,
     SequenceOverflow,
+    StaleTick,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FluidCommitError {
+    Queue(FluidQueueError),
+    Chunk(ChunkError),
+}
+
+/// A capacity-checked batch that holds exclusive access to its queue until it
+/// is either committed or dropped. Dropping it leaves the queue untouched.
+pub struct FluidTickBatchReservation<'queue, 'requests> {
+    queue: &'queue mut FluidTickQueue,
+    requests: &'requests [FluidTickRequest],
+    replacing: Option<FluidTick>,
+}
+
+impl FluidTickBatchReservation<'_, '_> {
+    /// Commit a batch already checked for capacity and sequence overflow.
+    pub fn commit(self) {
+        if let Some(tick) = self.replacing {
+            let removed = self.queue.remove(tick);
+            debug_assert!(removed, "reserved fluid tick disappeared before commit");
+        }
+        for request in self.requests {
+            self.queue.schedule_validated(*request);
+        }
+    }
 }
 
 impl FluidTickQueue {
@@ -341,11 +453,46 @@ impl FluidTickQueue {
     /// Schedule a related group of callbacks atomically. Capacity and sequence
     /// limits are checked before the first entry is changed.
     pub fn schedule_batch(&mut self, requests: &[FluidTickRequest]) -> Result<(), FluidQueueError> {
+        self.reserve_batch(requests)?.commit();
+        Ok(())
+    }
+
+    /// Validate capacity and hold exclusive access until the caller commits or
+    /// abandons the batch. This lets world storage validate its edit between
+    /// queue preflight and queue mutation without exposing a partial schedule.
+    pub fn reserve_batch<'queue, 'requests>(
+        &'queue mut self,
+        requests: &'requests [FluidTickRequest],
+    ) -> Result<FluidTickBatchReservation<'queue, 'requests>, FluidQueueError> {
+        self.reserve_batch_inner(None, requests)
+    }
+
+    /// Reserve a batch that replaces one due callback as part of its commit.
+    /// The consumed callback is excluded from capacity accounting, but remains
+    /// intact if the caller abandons the reservation or its block writes fail.
+    pub fn reserve_batch_replacing<'queue, 'requests>(
+        &'queue mut self,
+        consumed: FluidTick,
+        requests: &'requests [FluidTickRequest],
+    ) -> Result<FluidTickBatchReservation<'queue, 'requests>, FluidQueueError> {
+        self.reserve_batch_inner(Some(consumed), requests)
+    }
+
+    fn reserve_batch_inner<'queue, 'requests>(
+        &'queue mut self,
+        replacing: Option<FluidTick>,
+        requests: &'requests [FluidTickRequest],
+    ) -> Result<FluidTickBatchReservation<'queue, 'requests>, FluidQueueError> {
+        if replacing.is_some_and(|tick| !self.entries.contains(&tick)) {
+            return Err(FluidQueueError::StaleTick);
+        }
         let mut new_entries = 0_usize;
         for (index, request) in requests.iter().enumerate() {
             if !matches!(request.block_id, 8 | 10)
                 || self.entries.iter().any(|entry| {
-                    entry.position == request.position && entry.block_id == request.block_id
+                    Some(*entry) != replacing
+                        && entry.position == request.position
+                        && entry.block_id == request.block_id
                 })
                 || requests[..index].iter().any(|previous| {
                     previous.position == request.position && previous.block_id == request.block_id
@@ -357,34 +504,47 @@ impl FluidTickQueue {
                 .checked_add(1)
                 .ok_or(FluidQueueError::SequenceOverflow)?;
         }
-        if self.entries.len().saturating_add(new_entries) > Self::CAPACITY {
+        let resulting_len = self.entries.len() - usize::from(replacing.is_some());
+        if resulting_len.saturating_add(new_entries) > Self::CAPACITY {
             return Err(FluidQueueError::Full);
         }
         self.next_sequence
             .checked_add(u64::try_from(new_entries).map_err(|_| FluidQueueError::SequenceOverflow)?)
             .ok_or(FluidQueueError::SequenceOverflow)?;
-        for request in requests {
-            self.schedule_with_priority(
-                request.position,
-                request.block_id,
-                request.due_tick,
-                request.priority,
-            )?;
-        }
-        Ok(())
+        Ok(FluidTickBatchReservation {
+            queue: self,
+            requests,
+            replacing,
+        })
     }
 
-    /// Move an existing callback without changing its position in the queue.
-    /// This is used when a callback cannot inspect a neighboring chunk yet.
-    pub fn reschedule(&mut self, tick: FluidTick, due_tick: u64) -> Result<bool, FluidQueueError> {
-        let Some(entry) = self.entries.iter_mut().find(|entry| **entry == tick) else {
-            return Ok(false);
-        };
-        if entry.due_tick == due_tick {
-            return Ok(false);
+    fn schedule_validated(&mut self, request: FluidTickRequest) {
+        if !matches!(request.block_id, 8 | 10) {
+            return;
         }
-        entry.due_tick = due_tick;
-        Ok(true)
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.position == request.position && entry.block_id == request.block_id)
+        {
+            if request.due_tick < entry.due_tick {
+                entry.due_tick = request.due_tick;
+                entry.priority = request.priority;
+            }
+            return;
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .expect("fluid batch reservation validates sequence capacity");
+        self.entries.push(FluidTick {
+            position: request.position,
+            block_id: request.block_id,
+            due_tick: request.due_tick,
+            priority: request.priority,
+            sequence,
+        });
     }
 
     /// Iterate over a stable value snapshot of all queued callbacks.
@@ -407,4 +567,57 @@ impl FluidTickQueue {
         self.entries.swap_remove(i);
         true
     }
+}
+
+impl FluidTickQueue {
+    /// Move an existing callback without changing its position in the queue.
+    /// This is used when a callback cannot inspect a neighboring chunk yet.
+    pub fn reschedule(&mut self, tick: FluidTick, due_tick: u64) -> Result<bool, FluidQueueError> {
+        let Some(entry) = self.entries.iter_mut().find(|entry| **entry == tick) else {
+            return Ok(false);
+        };
+        if entry.due_tick == due_tick {
+            return Ok(false);
+        }
+        entry.due_tick = due_tick;
+        Ok(true)
+    }
+}
+
+/// Commit a block batch only when its complete fluid callback group fits. A
+/// failed queue preflight or block write leaves both stores unchanged.
+pub fn commit_fluid_block_batch(
+    chunks: &mut ChunkStore,
+    queue: &mut FluidTickQueue,
+    writes: &[ChunkBlockWrite],
+    requests: &[FluidTickRequest],
+) -> Result<usize, FluidCommitError> {
+    let reservation = queue
+        .reserve_batch(requests)
+        .map_err(FluidCommitError::Queue)?;
+    let changed = chunks
+        .set_blocks_atomic(writes)
+        .map_err(FluidCommitError::Chunk)?;
+    reservation.commit();
+    Ok(changed)
+}
+
+/// Commit a fluid callback's block outputs and its complete new callback group
+/// while consuming the current callback. Queue saturation or storage failure
+/// leaves both the live chunk and the current callback intact.
+pub fn commit_fluid_tick_batch(
+    chunks: &mut ChunkStore,
+    queue: &mut FluidTickQueue,
+    consumed: FluidTick,
+    writes: &[ChunkBlockWrite],
+    requests: &[FluidTickRequest],
+) -> Result<usize, FluidCommitError> {
+    let reservation = queue
+        .reserve_batch_replacing(consumed, requests)
+        .map_err(FluidCommitError::Queue)?;
+    let changed = chunks
+        .set_blocks_atomic(writes)
+        .map_err(FluidCommitError::Chunk)?;
+    reservation.commit();
+    Ok(changed)
 }

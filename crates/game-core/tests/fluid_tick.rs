@@ -216,3 +216,245 @@ fn queue_batch_capacity_failure_is_atomic() {
     assert_eq!(q.schedule_batch(&batch), Err(FluidQueueError::Full));
     assert_eq!(q.iter().collect::<Vec<_>>(), before);
 }
+
+#[test]
+fn fluid_block_batch_rejects_queue_saturation_before_world_mutation() {
+    use rustcraft_core::{
+        chunks::{BlockQuery, ChunkBlockWrite, ChunkStore, ChunkStoreConfig},
+        fluids::{FluidCommitError, FluidTickQueue, FluidTickRequest, commit_fluid_block_batch},
+        world::ChunkPos,
+    };
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 16 * 16 * 16 * 2, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let changed = BlockPos::new(2, 40, 3);
+    let mut queue = FluidTickQueue::new().unwrap();
+    for index in 0..FluidTickQueue::CAPACITY {
+        queue
+            .schedule(
+                BlockPos::new(index as i32, 60, 0),
+                if index & 1 == 0 { 8 } else { 10 },
+                index as u64 + 1,
+            )
+            .unwrap();
+    }
+    let queued_before = queue.iter().collect::<Vec<_>>();
+
+    assert_eq!(
+        commit_fluid_block_batch(
+            &mut chunks,
+            &mut queue,
+            &[ChunkBlockWrite::new(changed, state(3, 0))],
+            &[FluidTickRequest::new(changed, 8, 5, 0)],
+        ),
+        Err(FluidCommitError::Queue(
+            rustcraft_core::fluids::FluidQueueError::Full
+        ))
+    );
+    assert_eq!(
+        chunks.resident_block(handle, changed),
+        Ok(BlockQuery::Loaded(state(0, 0)))
+    );
+    assert_eq!(queue.iter().collect::<Vec<_>>(), queued_before);
+}
+
+#[test]
+fn fluid_block_batch_keeps_queue_unchanged_when_storage_rejects_writes() {
+    use rustcraft_core::{
+        chunks::{ChunkBlockWrite, ChunkStore, ChunkStoreConfig},
+        fluids::{FluidCommitError, FluidTickQueue, FluidTickRequest, commit_fluid_block_batch},
+    };
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 16 * 16 * 16 * 2, 1)).unwrap();
+    let mut queue = FluidTickQueue::new().unwrap();
+    let writes = [ChunkBlockWrite::new(BlockPos::new(2, 40, 3), state(3, 0))];
+    let requests = [FluidTickRequest::new(BlockPos::new(2, 40, 3), 8, 5, 0)];
+
+    assert_eq!(
+        commit_fluid_block_batch(&mut chunks, &mut queue, &writes, &requests),
+        Err(FluidCommitError::Chunk(
+            rustcraft_core::chunks::ChunkError::ChunkNotResident
+        ))
+    );
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn fluid_block_batch_commits_block_writes_and_tick_group_together() {
+    use rustcraft_core::{
+        chunks::{BlockQuery, ChunkBlockWrite, ChunkStore, ChunkStoreConfig},
+        fluids::{FluidTickQueue, FluidTickRequest, commit_fluid_block_batch},
+        world::ChunkPos,
+    };
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 16 * 16 * 16 * 2, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let changed = BlockPos::new(2, 40, 3);
+    let mut queue = FluidTickQueue::new().unwrap();
+    let writes = [ChunkBlockWrite::new(changed, state(3, 0))];
+    let requests = [FluidTickRequest::new(changed, 8, 5, 0)];
+
+    assert_eq!(
+        commit_fluid_block_batch(&mut chunks, &mut queue, &writes, &requests),
+        Ok(1)
+    );
+    assert_eq!(
+        chunks.resident_block(handle, changed),
+        Ok(BlockQuery::Loaded(state(3, 0)))
+    );
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.next_due(5).unwrap().position, changed);
+}
+
+#[test]
+fn fluid_change_plan_overlays_the_pending_edit_and_stationary_neighbors() {
+    use rustcraft_core::fluids::plan_fluid_change;
+
+    let changed = BlockPos::new(8, 40, 8);
+    let neighbor = BlockPos::new(9, 40, 8);
+    let plan = plan_fluid_change(changed, state(9, 2), 30, true, |position| {
+        (position == neighbor).then_some(state(11, 3))
+    })
+    .unwrap();
+
+    assert_eq!(plan.ticks().len(), 2);
+    assert_eq!(plan.writes().len(), 2);
+    assert!(plan.ticks().iter().any(|request| {
+        request.position == changed && request.block_id == 8 && request.due_tick == 35
+    }));
+    assert!(plan.ticks().iter().any(|request| {
+        request.position == neighbor && request.block_id == 10 && request.due_tick == 60
+    }));
+    assert!(
+        plan.writes()
+            .iter()
+            .any(|write| { write.position == changed && write.state == state(8, 2) })
+    );
+    assert!(
+        plan.writes()
+            .iter()
+            .any(|write| { write.position == neighbor && write.state == state(10, 3) })
+    );
+}
+
+#[test]
+fn fluid_change_plan_reports_tick_overflow_before_any_commit() {
+    use rustcraft_core::fluids::{FluidPlanError, plan_fluid_change};
+
+    let changed = BlockPos::new(8, 40, 8);
+    assert_eq!(
+        plan_fluid_change(changed, state(8, 0), u64::MAX, true, |_| None),
+        Err(FluidPlanError::TickOverflow)
+    );
+}
+
+#[test]
+fn fluid_tick_batch_replaces_the_consumed_tick_at_full_capacity() {
+    use rustcraft_core::{
+        chunks::{ChunkBlockWrite, ChunkStore, ChunkStoreConfig},
+        fluids::{FluidTickQueue, FluidTickRequest, commit_fluid_tick_batch},
+        world::ChunkPos,
+    };
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 16 * 16 * 16 * 2, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let mut queue = FluidTickQueue::new().unwrap();
+    let consumed_position = BlockPos::new(2, 40, 3);
+    queue.schedule(consumed_position, 8, 1).unwrap();
+    let consumed = queue.next_due(1).unwrap();
+    for index in 1..FluidTickQueue::CAPACITY {
+        queue
+            .schedule(BlockPos::new(index as i32, 60, 0), 10, index as u64 + 1)
+            .unwrap();
+    }
+    let replacement = BlockPos::new(3, 40, 3);
+
+    assert_eq!(
+        commit_fluid_tick_batch(
+            &mut chunks,
+            &mut queue,
+            consumed,
+            &[ChunkBlockWrite::new(consumed_position, state(9, 0))],
+            &[FluidTickRequest::new(replacement, 8, 6, 0)],
+        ),
+        Ok(1)
+    );
+    assert_eq!(queue.len(), FluidTickQueue::CAPACITY);
+    assert!(!queue.iter().any(|tick| tick.position == consumed_position));
+    assert!(queue.iter().any(|tick| tick.position == replacement));
+    assert_eq!(
+        chunks.resident_block(handle, consumed_position),
+        Ok(rustcraft_core::chunks::BlockQuery::Loaded(state(9, 0)))
+    );
+}
+
+#[test]
+fn fluid_tick_batch_rejects_excess_outputs_without_consuming_or_editing() {
+    use rustcraft_core::{
+        chunks::{BlockQuery, ChunkBlockWrite, ChunkStore, ChunkStoreConfig},
+        fluids::{
+            FluidCommitError, FluidQueueError, FluidTickQueue, FluidTickRequest,
+            commit_fluid_tick_batch,
+        },
+        world::ChunkPos,
+    };
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 16 * 16 * 16 * 2, 1)).unwrap();
+    let handle = chunks.request_chunk(ChunkPos::new(0, 0)).unwrap();
+    let mut queue = FluidTickQueue::new().unwrap();
+    let consumed_position = BlockPos::new(2, 40, 3);
+    queue.schedule(consumed_position, 8, 1).unwrap();
+    let consumed = queue.next_due(1).unwrap();
+    for index in 1..FluidTickQueue::CAPACITY {
+        queue
+            .schedule(BlockPos::new(index as i32, 60, 0), 10, index as u64 + 1)
+            .unwrap();
+    }
+    let before = queue.iter().collect::<Vec<_>>();
+
+    assert_eq!(
+        commit_fluid_tick_batch(
+            &mut chunks,
+            &mut queue,
+            consumed,
+            &[ChunkBlockWrite::new(consumed_position, state(9, 0))],
+            &[
+                FluidTickRequest::new(BlockPos::new(3, 40, 3), 8, 6, 0),
+                FluidTickRequest::new(BlockPos::new(4, 40, 3), 10, 6, 0),
+            ],
+        ),
+        Err(FluidCommitError::Queue(FluidQueueError::Full))
+    );
+    assert_eq!(queue.iter().collect::<Vec<_>>(), before);
+    assert_eq!(
+        chunks.resident_block(handle, consumed_position),
+        Ok(BlockQuery::Loaded(state(0, 0)))
+    );
+}
+
+#[test]
+fn fluid_tick_batch_storage_failure_preserves_consumed_tick_and_queue() {
+    use rustcraft_core::{
+        chunks::{ChunkBlockWrite, ChunkError, ChunkStore, ChunkStoreConfig},
+        fluids::{FluidCommitError, FluidTickQueue, FluidTickRequest, commit_fluid_tick_batch},
+    };
+
+    let mut chunks = ChunkStore::new(ChunkStoreConfig::new(1, 1, 16 * 16 * 16 * 2, 1)).unwrap();
+    let mut queue = FluidTickQueue::new().unwrap();
+    let consumed_position = BlockPos::new(2, 40, 3);
+    queue.schedule(consumed_position, 8, 1).unwrap();
+    let consumed = queue.next_due(1).unwrap();
+    let before = queue.iter().collect::<Vec<_>>();
+
+    assert_eq!(
+        commit_fluid_tick_batch(
+            &mut chunks,
+            &mut queue,
+            consumed,
+            &[ChunkBlockWrite::new(consumed_position, state(9, 0))],
+            &[FluidTickRequest::new(BlockPos::new(3, 40, 3), 8, 6, 0)],
+        ),
+        Err(FluidCommitError::Chunk(ChunkError::ChunkNotResident))
+    );
+    assert_eq!(queue.iter().collect::<Vec<_>>(), before);
+}
