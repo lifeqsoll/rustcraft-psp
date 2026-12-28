@@ -1280,14 +1280,14 @@ impl<'a> MeshData<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MeshHandle {
     pub index: u16,
-    pub generation: u16,
+    pub generation: u32,
 }
 
 /// Opaque index/generation pair that rejects stale texture references.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextureHandle {
     pub index: u16,
-    pub generation: u16,
+    pub generation: u32,
 }
 
 /// Tracks the texture and render pass currently programmed on a renderer.

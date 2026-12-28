@@ -58,7 +58,7 @@ struct MeshSlot {
     vertex_count: usize,
     texture: Option<TextureHandle>,
     pass: Option<RenderPass>,
-    generation: u16,
+    generation: u32,
 }
 
 impl MeshSlot {
@@ -90,7 +90,7 @@ struct TextureSlot {
     stride_pixels: u16,
     vram_offset: u32,
     format: Option<TextureFormat>,
-    generation: u16,
+    generation: u32,
 }
 
 impl TextureSlot {
@@ -579,7 +579,7 @@ impl<
             .textures
             .iter_mut()
             .enumerate()
-            .find(|(_, slot)| slot.format.is_none())
+            .find(|(_, slot)| slot.format.is_none() && slot.generation != 0)
             .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
         // The GE is fenced before this method is reachable. Copy the source
         // bytes directly into the reserved eDRAM slot so sampled texels do not
@@ -709,7 +709,7 @@ impl<
             .meshes
             .iter_mut()
             .enumerate()
-            .find(|(_, slot)| slot.pass.is_none())
+            .find(|(_, slot)| slot.pass.is_none() && slot.generation != 0)
             .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
         slot.store_vertices(mesh.vertices())?;
         slot.texture = mesh.texture();
@@ -1057,9 +1057,10 @@ impl Audio for PspAudio {
     }
 }
 
-fn next_generation(generation: u16) -> u16 {
-    let next = generation.wrapping_add(1);
-    if next == 0 { 1 } else { next }
+fn next_generation(generation: u32) -> u32 {
+    // Zero retires an exhausted slot so a released handle never becomes valid
+    // again within the same renderer instance.
+    generation.checked_add(1).unwrap_or(0)
 }
 
 fn psp_matrix(matrix: &Matrix4) -> ScePspFMatrix4 {

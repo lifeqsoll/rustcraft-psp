@@ -49,6 +49,7 @@ fn psp_main() {
     match run() {
         Ok(()) => {
             psp::dprintln!("GU_RECOVERY_PASS");
+            psp::dprintln!("GU_HANDLE_REUSE_PASS 65535 cycles per slot");
             psp::dprintln!("GU_SCANOUT_PASS 4 x 480x272");
             psp::dprintln!("GU_TEXTURE_PASS 32 frames, 48 draws/frame, 4 captured");
         }
@@ -93,6 +94,7 @@ fn run() -> Result<(), (&'static str, PlatformError)> {
     }
 
     let mut renderer = ProbeRenderer::new().map_err(|error| ("initialization", error))?;
+    verify_slot_reuse(&mut renderer).map_err(|error| ("slot reuse", error))?;
     if renderer.begin_frame(&rejected_camera, 0) != Err(invalid) {
         return Err(("camera rejection", invalid));
     }
@@ -105,6 +107,35 @@ fn run() -> Result<(), (&'static str, PlatformError)> {
     verify_scanout(&mut replacement, &camera).map_err(|error| ("scanout", error))?;
     verify_textured_draws(&mut replacement, &camera).map_err(|error| ("texture", error))?;
     Ok(())
+}
+
+fn verify_slot_reuse(renderer: &mut ProbeRenderer) -> PlatformResult<()> {
+    let mesh_data = MeshData::new(&TRIANGLE, None, RenderPass::Opaque)?;
+    let texels = psp::Align16([0_u8; 64]);
+    let texture_data = TextureData::new(4, 4, 4, TextureFormat::Rgba8888, &texels.0)?;
+    let stale_mesh = renderer.upload_mesh(mesh_data)?;
+    let stale_texture = renderer.upload_texture(texture_data)?;
+    renderer.release_mesh(stale_mesh)?;
+    renderer.release_texture(stale_texture)?;
+    for _ in 1..u16::MAX {
+        let mesh = renderer.upload_mesh(mesh_data)?;
+        let texture = renderer.upload_texture(texture_data)?;
+        renderer.release_mesh(mesh)?;
+        renderer.release_texture(texture)?;
+    }
+
+    let mesh = renderer.upload_mesh(mesh_data)?;
+    let texture = renderer.upload_texture(texture_data)?;
+    let invalid = PlatformError::new(Operation::Render, ErrorKind::InvalidValue, 0);
+    if mesh.index != stale_mesh.index
+        || texture.index != stale_texture.index
+        || renderer.release_mesh(stale_mesh) != Err(invalid)
+        || renderer.release_texture(stale_texture) != Err(invalid)
+    {
+        return Err(invalid);
+    }
+    renderer.release_mesh(mesh)?;
+    renderer.release_texture(texture)
 }
 
 fn verify_scanout(renderer: &mut ProbeRenderer, camera: &Camera) -> PlatformResult<()> {
