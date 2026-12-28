@@ -81,6 +81,7 @@ impl WorldStartup {
             storage.rename(&paths.level_dat, &bad)?;
         }
         storage.rename(&paths.level_dat_temp, &paths.level_dat)?;
+        sync_published_file(storage, &paths.level_dat)?;
         self.recovered = false;
         Ok(())
     }
@@ -628,6 +629,8 @@ impl LegacyWorldPaths {
 
     /// Write a complete explicit WorldData snapshot through a flushed staging
     /// file, rotating the previous primary to vanilla's `level.dat_old` path.
+    /// An error at the final sync can leave the new primary visible. Reload
+    /// the world metadata to determine which record can be read after a failure.
     pub fn save_world_data<S: Storage>(
         &self,
         storage: &mut S,
@@ -1257,9 +1260,20 @@ fn replace_with_backup<S: Storage>(
             storage.remove_file(backup_path)?;
         }
         storage.rename(primary_path, backup_path)?;
+        sync_published_file(storage, backup_path)?;
     }
     storage.rename(temp_path, primary_path)?;
-    Ok(())
+    sync_published_file(storage, primary_path)
+}
+
+fn sync_published_file<S: Storage>(
+    storage: &mut S,
+    path: &str,
+) -> Result<(), WorldDirectoryError> {
+    let file = storage.open(path, OpenOptions::READ)?;
+    let flush = storage.flush(file);
+    let close = storage.close(file);
+    flush.and(close).map_err(WorldDirectoryError::Storage)
 }
 
 fn path_exists<S: Storage>(storage: &mut S, path: &str) -> Result<bool, WorldDirectoryError> {

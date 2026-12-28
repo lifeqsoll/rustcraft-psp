@@ -64,6 +64,7 @@ impl Drop for TempWorld {
 struct HostStorage {
     root: PathBuf,
     uppercase_listing: bool,
+    flushes_until_failure: Option<usize>,
     files: Vec<Option<FsFile>>,
     directories: Vec<Option<fs::ReadDir>>,
 }
@@ -73,6 +74,7 @@ impl HostStorage {
         Self {
             root: root.to_path_buf(),
             uppercase_listing: false,
+            flushes_until_failure: None,
             files: Vec::new(),
             directories: Vec::new(),
         }
@@ -164,6 +166,13 @@ impl Storage for HostStorage {
     }
 
     fn flush(&mut self, file: Self::File) -> Result<(), PlatformError> {
+        if let Some(remaining) = &mut self.flushes_until_failure {
+            *remaining -= 1;
+            if *remaining == 0 {
+                self.flushes_until_failure = None;
+                return Err(PlatformError::new(Operation::Flush, ErrorKind::Backend, -77));
+            }
+        }
         self.files
             .get_mut(file)
             .and_then(Option::as_mut)
@@ -2143,6 +2152,78 @@ fn startup_rejects_partial_spawn_and_recovers_only_a_matching_snapshot() {
         )
         .unwrap();
     assert_eq!(std::fs::read(&backup).unwrap(), record);
+}
+
+#[test]
+fn metadata_save_reports_failed_sync_after_each_rename() {
+    let limits = NbtLimits::DEFAULT;
+    let compression = CompressionLimits::DEFAULT;
+    for (failing_flush, expected_time, recovered) in [(2, 17, true), (3, 21, false)] {
+        let temp = TempWorld::create();
+        let mut storage = HostStorage::new(&temp.0);
+        let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+        paths.create_layout(&mut storage).unwrap();
+        paths
+            .save_world_data(&mut storage, world_data(Vec::new()), limits, compression)
+            .unwrap();
+        let mut updated = world_data(Vec::new());
+        updated.time = 21;
+        storage.flushes_until_failure = Some(failing_flush);
+
+        assert_eq!(
+            paths.save_world_data(&mut storage, updated, limits, compression),
+            Err(rustcraft_save_anvil::WorldDirectoryError::Storage(
+                PlatformError::new(Operation::Flush, ErrorKind::Backend, -77)
+            ))
+        );
+        let current = paths
+            .load_world_startup(&mut storage, 3, limits, compression)
+            .unwrap();
+        assert_eq!(
+            (current.time.time, current.recovered()),
+            (expected_time, recovered)
+        );
+        let backup_path = temp.0.join(paths.level_dat_old());
+        assert!(backup_path.exists());
+        if !recovered {
+            fs::remove_file(temp.0.join(paths.level_dat())).unwrap();
+        }
+        let backup = paths
+            .load_world_startup(&mut storage, 3, limits, compression)
+            .unwrap();
+        assert_eq!((backup.time.time, backup.recovered()), (17, true));
+    }
+}
+
+#[test]
+fn metadata_save_after_recovery_preserves_backup_if_publication_sync_fails() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let limits = NbtLimits::DEFAULT;
+    let compression = CompressionLimits::DEFAULT;
+    paths
+        .save_world_data(&mut storage, world_data(Vec::new()), limits, compression)
+        .unwrap();
+    let backup_path = temp.0.join(paths.level_dat_old());
+    fs::rename(temp.0.join(paths.level_dat()), &backup_path).unwrap();
+    let original_backup = fs::read(&backup_path).unwrap();
+    let mut startup = paths
+        .load_world_startup(&mut storage, 3, limits, compression)
+        .unwrap();
+    assert!(startup.recovered());
+    let mut updated = world_data(Vec::new());
+    updated.time = 21;
+    storage.flushes_until_failure = Some(2);
+    assert_eq!(
+        startup.save(&paths, &mut storage, updated, limits, compression),
+        Err(rustcraft_save_anvil::WorldDirectoryError::Storage(
+            PlatformError::new(Operation::Flush, ErrorKind::Backend, -77)
+        ))
+    );
+    assert!(startup.recovered());
+    assert!(fs::read(&backup_path).unwrap() == original_backup);
 }
 
 #[test]
