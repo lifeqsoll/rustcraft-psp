@@ -10,7 +10,7 @@ use rustcraft_platform_psp::{PspRenderer, PspStorage};
 
 psp::module!("psp_gu_probe", 1, 0);
 
-type ProbeRenderer = PspRenderer<1, 3, 1, 64>;
+type ProbeRenderer = PspRenderer<3, 3, 2, 64>;
 
 const CAPTURE_DIRECTORY: &str = "ms0:/PSP/SAVEDATA/RCGU0001";
 const FRAME_PATTERN: [(u32, u16, &str); 4] = [
@@ -30,6 +30,7 @@ const TRIANGLE: [RenderVertex; 3] = [
     RenderVertex::new([0.0, 0.0], 0xffff_ffff, [0.0, 0.5, -2.0]),
 ];
 const TEXTURED_FRAMES: usize = 32;
+const DRAWS_PER_TEXTURE_FRAME: usize = 48;
 const TEXTURED_CAPTURES: [&str; 4] = [
     "ms0:/PSP/SAVEDATA/RCGU0001/TEX28.RAW",
     "ms0:/PSP/SAVEDATA/RCGU0001/TEX29.RAW",
@@ -49,7 +50,7 @@ fn psp_main() {
         Ok(()) => {
             psp::dprintln!("GU_RECOVERY_PASS");
             psp::dprintln!("GU_SCANOUT_PASS 4 x 480x272");
-            psp::dprintln!("GU_TEXTURE_PASS 32 frames, 4 captured");
+            psp::dprintln!("GU_TEXTURE_PASS 32 frames, 48 draws/frame, 4 captured");
         }
         Err((stage, error)) => psp::dprintln!("GU_RECOVERY_FAIL {} {:?}", stage, error),
     }
@@ -141,11 +142,33 @@ fn verify_scanout(renderer: &mut ProbeRenderer, camera: &Camera) -> PlatformResu
 
 fn verify_textured_draws(renderer: &mut ProbeRenderer, camera: &Camera) -> PlatformResult<()> {
     let mut storage = PspStorage;
-    let mut texels = psp::Align16([0_u8; 64]);
     let format = TextureFormat::Rgba8888;
-    let texture = renderer.upload_texture(TextureData::new(4, 4, 4, format, &texels.0)?)?;
-    let mesh =
+    let unchanged = psp::Align16(core::array::from_fn::<_, 64, _>(|index| {
+        [255, 255, 0, 255][index % 4]
+    }));
+    let adjacent = psp::Align16(core::array::from_fn::<_, 64, _>(|index| {
+        [255, 0, 255, 255][index % 4]
+    }));
+    let texture = renderer.upload_texture(TextureData::new(4, 4, 4, format, &unchanged.0)?)?;
+    let adjacent_texture =
+        renderer.upload_texture(TextureData::new(4, 4, 4, format, &adjacent.0)?)?;
+    let modified_vertices =
+        TRIANGLE.map(|vertex| RenderVertex::new([0.875, 0.875], 0xffff_ffff, vertex.position));
+    let modified = renderer.upload_mesh(MeshData::new(
+        &modified_vertices,
+        Some(texture),
+        RenderPass::Opaque,
+    )?)?;
+    let unmodified =
         renderer.upload_mesh(MeshData::new(&TRIANGLE, Some(texture), RenderPass::Opaque)?)?;
+    let adjacent_mesh = renderer.upload_mesh(MeshData::new(
+        &TRIANGLE,
+        Some(adjacent_texture),
+        RenderPass::Opaque,
+    )?)?;
+    let left = Matrix4::translation(-1.2, 0.0, 0.0)?;
+    let center = Matrix4::identity();
+    let right = Matrix4::translation(1.2, 0.0, 0.0)?;
     let colors = [
         ([255, 0, 0, 255], 0x001f),
         ([0, 255, 0, 255], 0x07e0),
@@ -153,15 +176,20 @@ fn verify_textured_draws(renderer: &mut ProbeRenderer, camera: &Camera) -> Platf
     ];
     for frame in 0..TEXTURED_FRAMES {
         let (rgba, foreground) = colors[frame % colors.len()];
-        for texel in texels.0.chunks_exact_mut(4) {
+        let mut texels = [0; 16];
+        for texel in texels.chunks_exact_mut(4) {
             texel.copy_from_slice(&rgba);
         }
         renderer.update_texture_region(
             texture,
-            TextureRegionData::new(0, 0, 4, 4, format, &texels.0)?,
+            TextureRegionData::new(2, 2, 2, 2, format, &texels)?,
         )?;
         renderer.begin_frame(camera, 0xff00_0000)?;
-        renderer.draw_mesh(mesh, &Matrix4::identity())?;
+        for _ in 0..DRAWS_PER_TEXTURE_FRAME / 3 {
+            renderer.draw_mesh(modified, &left)?;
+            renderer.draw_mesh(adjacent_mesh, &right)?;
+            renderer.draw_mesh(unmodified, &center)?;
+        }
         renderer.submit_frame()?;
 
         if let Some(capture) = frame.checked_sub(TEXTURED_FRAMES - TEXTURED_CAPTURES.len()) {
@@ -179,18 +207,23 @@ fn verify_textured_draws(renderer: &mut ProbeRenderer, camera: &Camera) -> Platf
             verify_pixels(&mut storage, path, |x, y, found| {
                 // Compare interior and exterior pixels without depending on
                 // the rasterizer's rounding rules at triangle edges.
-                if (232..248).contains(&x) && (132..147).contains(&y) {
-                    found == foreground
-                } else if !(175..305).contains(&x) || !(72..200).contains(&y) {
-                    found == 0
-                } else {
-                    found == 0 || found == foreground
+                for (center, expected) in [(99, foreground), (240, 0x07ff), (381, 0xf81f)] {
+                    if (center - 8..center + 8).contains(&x) && (132..147).contains(&y) {
+                        return found == expected;
+                    }
+                    if (center - 64..center + 64).contains(&x) && (72..200).contains(&y) {
+                        return found == 0 || found == expected;
+                    }
                 }
+                found == 0
             })?;
         }
     }
-    renderer.release_mesh(mesh)?;
-    renderer.release_texture(texture)
+    renderer.release_mesh(modified)?;
+    renderer.release_mesh(unmodified)?;
+    renderer.release_mesh(adjacent_mesh)?;
+    renderer.release_texture(texture)?;
+    renderer.release_texture(adjacent_texture)
 }
 
 fn verify_pixels(
