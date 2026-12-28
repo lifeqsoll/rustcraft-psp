@@ -147,6 +147,8 @@ impl<
         if MESHES == 0
             || MESHES > usize::from(u16::MAX)
             || VERTICES_PER_MESH == 0
+            // GU packs the count into the low 16 bits of the primitive command.
+            || VERTICES_PER_MESH > usize::from(u16::MAX)
             || TEXTURES > usize::from(u16::MAX)
             || TEXTURE_BYTES == 0
         {
@@ -739,6 +741,7 @@ impl<
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
         let started = self.clock.now_micros()?;
+        let view = psp_matrix(&camera.view_matrix()?);
         // SAFETY: The list is 16-byte aligned and was synchronized before its
         // previous reuse. rust-psp maps its GU command list to the uncached
         // KSEG1 alias; uploaded mesh/texture data uses explicit writeback.
@@ -781,7 +784,6 @@ impl<
                 camera.far(),
             );
 
-            let view = psp_matrix(&camera.view_matrix()?);
             sys::sceGumMatrixMode(MatrixMode::View);
             // Load the explicit camera transform. This keeps the view matrix
             // under the same column-major contract as submitted model matrices.
@@ -927,6 +929,7 @@ impl<
         // let the next render pass overwrite the still-displayed surface.
         unsafe {
             let list_bytes = sys::sceGuFinish();
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             #[cfg(any(feature = "render-stats", feature = "framebuffer-snapshot"))]
             {
                 self.last_command_list_bytes = list_bytes;
@@ -945,7 +948,6 @@ impl<
                     list_bytes,
                 ));
             }
-            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             // Pass the scanout buffer through the cache-through alias used by
             // the pinned PSP SDK framebuffer/debug implementations.
             let new_display = self.texture_vram_base.add(self.draw_offset as usize);
@@ -983,9 +985,13 @@ impl<
 > Drop for PspRenderer<MESHES, VERTICES_PER_MESH, TEXTURES, TEXTURE_BYTES>
 {
     fn drop(&mut self) {
-        // SAFETY: Drop runs after all frame submissions have been synchronously
-        // completed; this renderer owns the one active GU context.
+        // SAFETY: This renderer owns the active GU context. End any frame
+        // abandoned before submission so the GE can reach the end of the list.
+        // The frame buffers and mesh storage stay live until after the fence.
         unsafe {
+            if self.frame_started.take().is_some() {
+                sys::sceGuFinish();
+            }
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             sys::sceGuDisplay(false);
             sys::sceGuTerm();
