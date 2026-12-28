@@ -21,6 +21,7 @@ use rustcraft_platform_api::{
     PlatformResult, RawInput, SeekFrom, Storage,
 };
 
+mod display_pages;
 mod framebuffer_snapshot;
 mod graphics;
 mod vram_address;

@@ -3,7 +3,9 @@
 use alloc::vec::Vec;
 use core::{ffi::c_void, mem::size_of, ptr};
 
-use crate::vram_address::{physical_address, uncached_pointer};
+use crate::{display_pages::DisplayPages, vram_address::uncached_pointer};
+#[cfg(feature = "framebuffer-snapshot")]
+use crate::vram_address::physical_address;
 use psp::{
     audio::{AudioChannel, AudioFormat},
     cache::dcache_writeback_range,
@@ -40,6 +42,15 @@ const FOG_START_FAR_FRACTION: f32 = 0.65;
 
 fn error(operation: Operation, kind: ErrorKind, code: i32) -> PlatformError {
     PlatformError::new(operation, kind, code)
+}
+
+fn wait_for_vblank() -> PlatformResult<()> {
+    // SAFETY: this display call takes no pointers and blocks the current thread.
+    let result = unsafe { sys::sceDisplayWaitVblankStart() };
+    if result < 0 {
+        return Err(error(Operation::Render, ErrorKind::Backend, result));
+    }
+    Ok(())
 }
 
 struct MeshSlot {
@@ -110,8 +121,7 @@ pub struct PspRenderer<
     texture_vram_base: *mut u8,
     texture_arena_bytes: u32,
     framebuffer: FramebufferLayout,
-    draw_offset: u32,
-    display_offset: u32,
+    pages: DisplayPages,
     clock: crate::PspMonotonicClock,
     frame_started: Option<u64>,
     metrics: FrameMetrics,
@@ -224,8 +234,10 @@ impl<
             texture_vram_base,
             texture_arena_bytes,
             framebuffer,
-            draw_offset: framebuffer.front_color_offset(),
-            display_offset: framebuffer.back_color_offset(),
+            pages: DisplayPages::new(
+                framebuffer.front_color_offset(),
+                framebuffer.back_color_offset(),
+            ),
             clock: crate::PspMonotonicClock::new(crate::PspClock),
             frame_started: None,
             metrics: FrameMetrics::default(),
@@ -237,6 +249,7 @@ impl<
             last_command_list_bytes: 0,
         };
         renderer.initialize_gu();
+        wait_for_vblank()?;
         Ok(renderer)
     }
 
@@ -421,15 +434,15 @@ impl<
             SCREEN_WIDTH,
             SCREEN_HEIGHT,
             FRAME_STRIDE,
-            self.display_offset,
+            self.pages.displayed(),
             display_offset,
-            self.draw_offset,
+            self.pages.draw(),
             self.last_command_list_bytes
         );
         Ok(FramebufferAudit {
-            expected_display_offset: self.display_offset,
+            expected_display_offset: self.pages.displayed(),
             actual_display_offset: display_offset,
-            draw_offset: self.draw_offset,
+            draw_offset: self.pages.draw(),
             buffer_width_pixels: buffer_width,
             pixel_format,
             last_command_list_bytes: self.last_command_list_bytes,
@@ -509,9 +522,6 @@ impl<
             sys::sceGuFinish();
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             sys::sceGuDisplay(true);
-            // sceGuDisplay schedules its configured surface for the next
-            // VBlank. Wait for that latch before the render loop starts.
-            sys::sceDisplayWaitVblankStart();
         }
     }
 
@@ -740,6 +750,9 @@ impl<
         if self.frame_started.is_some() {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
+        // A failed wait in submit_frame can leave a flip scheduled. Complete
+        // it before issuing anything that writes to the next draw page.
+        self.pages.wait_for_pending(wait_for_vblank)?;
         let started = self.clock.now_micros()?;
         let view = psp_matrix(&camera.view_matrix()?);
         // SAFETY: The list is 16-byte aligned and was synchronized before its
@@ -755,7 +768,7 @@ impl<
             );
             sys::sceGuDrawBuffer(
                 DisplayPixelFormat::Psm5650,
-                self.draw_offset as *mut c_void,
+                self.pages.draw() as *mut c_void,
                 i32::from(FRAME_STRIDE),
             );
             // GU state persists between direct lists. A translucent pass masks
@@ -950,7 +963,7 @@ impl<
             }
             // Pass the scanout buffer through the cache-through alias used by
             // the pinned PSP SDK framebuffer/debug implementations.
-            let new_display = self.texture_vram_base.add(self.draw_offset as usize);
+            let new_display = self.texture_vram_base.add(self.pages.draw() as usize);
             let set_result = sys::sceDisplaySetFrameBuf(
                 new_display.cast_const(),
                 usize::from(FRAME_STRIDE),
@@ -961,12 +974,9 @@ impl<
             if set_error < 0 {
                 return Err(error(Operation::Render, ErrorKind::Backend, set_error));
             }
-            let vblank_result = sys::sceDisplayWaitVblankStart();
-            if vblank_result < 0 {
-                return Err(error(Operation::Render, ErrorKind::Backend, vblank_result));
-            }
-            core::mem::swap(&mut self.draw_offset, &mut self.display_offset);
         }
+        self.pages.queued();
+        self.pages.wait_for_pending(wait_for_vblank)?;
         let elapsed = self
             .clock
             .now_micros()?
