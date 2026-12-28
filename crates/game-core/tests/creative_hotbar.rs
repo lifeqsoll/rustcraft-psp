@@ -13,16 +13,16 @@ fn creative_hotbar_starts_with_nine_real_block_stacks() {
     assert_eq!(hotbar.selected_slot(), 0);
     assert_eq!(hotbar.slots().len(), 9);
     assert_eq!(
-        hotbar.selected_stack().unwrap().block_state(),
+        hotbar.selected_stack().unwrap().block_state().unwrap(),
         BlockState::from_raw(1)
     );
     assert_eq!(hotbar.selected_stack().unwrap().count(), 64);
     assert_eq!(
-        hotbar.slots()[1].unwrap().block_state(),
+        hotbar.slots()[1].unwrap().block_state().unwrap(),
         BlockState::from_raw(2)
     );
     assert_eq!(
-        hotbar.slots()[2].unwrap().block_state(),
+        hotbar.slots()[2].unwrap().block_state().unwrap(),
         BlockState::from_raw(3)
     );
 }
@@ -42,11 +42,11 @@ fn starter_catalog_selects_cobblestone_and_oak_planks() {
 
     let hotbar = CreativeHotbar::default();
     assert_eq!(
-        hotbar.slots()[0].unwrap().block_state(),
+        hotbar.slots()[0].unwrap().block_state().unwrap(),
         BlockState::from_raw(1)
     );
     assert_eq!(
-        hotbar.slots()[8].unwrap().block_state(),
+        hotbar.slots()[8].unwrap().block_state().unwrap(),
         BlockState::from_raw(16)
     );
 }
@@ -58,13 +58,13 @@ fn selecting_a_hotbar_slot_changes_the_active_item_and_rejects_invalid_slots() {
     hotbar.select(8).unwrap();
     assert_eq!(hotbar.selected_slot(), 8);
     assert_eq!(
-        hotbar.selected_stack().unwrap().block_state(),
+        hotbar.selected_stack().unwrap().block_state().unwrap(),
         BlockState::from_raw(16)
     );
 
     hotbar.select(0).unwrap();
     assert_eq!(
-        hotbar.selected_stack().unwrap().block_state(),
+        hotbar.selected_stack().unwrap().block_state().unwrap(),
         BlockState::from_raw(1)
     );
 
@@ -77,7 +77,7 @@ fn creative_hotbar_retains_stack_count_when_the_selected_state_is_used() {
     let hotbar = CreativeHotbar::default();
     let selected = hotbar.selected_stack().unwrap();
 
-    assert_eq!(selected.block_state(), BlockState::from_raw(1));
+    assert_eq!(selected.block_state().unwrap(), BlockState::from_raw(1));
     assert_eq!(selected.count(), 64);
     assert_eq!(hotbar.selected_stack().unwrap().count(), 64);
 }
@@ -89,7 +89,7 @@ fn dropping_one_item_only_decrements_the_selected_hotbar_stack() {
 
     let dropped = hotbar.drop_selected_one().unwrap();
 
-    assert_eq!(dropped.block_state(), BlockState::from_raw(3));
+    assert_eq!(dropped.block_state().unwrap(), BlockState::from_raw(3));
     assert_eq!(dropped.count(), 1);
     assert_eq!(hotbar.slots()[2].unwrap().count(), 63);
     assert_eq!(hotbar.slots()[1].unwrap().count(), 64);
@@ -103,7 +103,7 @@ fn dropping_the_selected_single_item_empties_the_slot_and_cannot_drop_twice() {
 
     let dropped = hotbar.drop_selected_one().unwrap();
 
-    assert_eq!(dropped.block_state(), BlockState::from_raw(12));
+    assert_eq!(dropped.block_state().unwrap(), BlockState::from_raw(12));
     assert_eq!(dropped.count(), 1);
     assert_eq!(hotbar.slots()[4], None);
     assert_eq!(hotbar.drop_selected_one(), None);
@@ -118,7 +118,7 @@ fn dropping_a_stack_returns_its_count_and_empties_only_the_selected_slot() {
 
     let dropped = hotbar.drop_selected_stack().unwrap();
 
-    assert_eq!(dropped.block_state(), BlockState::from_raw(14));
+    assert_eq!(dropped.block_state().unwrap(), BlockState::from_raw(14));
     assert_eq!(dropped.count(), 17);
     assert_eq!(hotbar.slots()[3], None);
     assert_eq!(hotbar.slots()[8], slots[8]);
@@ -165,7 +165,10 @@ fn collecting_into_a_full_hotbar_returns_the_uncollected_remainder() {
     let leftover = hotbar.collect_stack(ItemStack::new(BlockState::from_raw(12), 10).unwrap());
 
     assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
-    assert_eq!(leftover.unwrap().block_state(), BlockState::from_raw(12));
+    assert_eq!(
+        leftover.unwrap().block_state().unwrap(),
+        BlockState::from_raw(12)
+    );
     assert_eq!(leftover.unwrap().count(), 9);
 }
 
@@ -187,7 +190,7 @@ fn creative_hotbar_restores_saved_stack_slots_and_selection() {
     assert_eq!(hotbar.slots(), &stacks);
     assert_eq!(hotbar.selected_slot(), 8);
     assert_eq!(
-        hotbar.selected_stack().unwrap().block_state(),
+        hotbar.selected_stack().unwrap().block_state().unwrap(),
         BlockState::from_raw(16)
     );
     assert_eq!(hotbar.selected_stack().unwrap().count(), 1);
@@ -211,7 +214,7 @@ fn creative_inventory_picks_up_and_places_a_full_stack_through_the_cursor() {
     inventory.click_left(&mut hotbar);
 
     assert_eq!(
-        hotbar.slots()[1].unwrap().block_state(),
+        hotbar.slots()[1].unwrap().block_state().unwrap(),
         BlockState::from_raw(2)
     );
     assert_eq!(hotbar.slots()[1].unwrap().count(), 64);
@@ -248,12 +251,12 @@ fn creative_inventory_one_item_action_keeps_the_selected_hotbar_slot_unchanged()
 
     assert_eq!(hotbar.selected_slot(), 0);
     assert_eq!(
-        hotbar.selected_stack().unwrap().block_state(),
+        hotbar.selected_stack().unwrap().block_state().unwrap(),
         BlockState::from_raw(1)
     );
     assert_eq!(hotbar.selected_stack().unwrap().count(), 64);
     assert_eq!(
-        inventory.carried_stack().unwrap().block_state(),
+        inventory.carried_stack().unwrap().block_state().unwrap(),
         inventory.selected_block_state()
     );
     assert_eq!(inventory.carried_stack().unwrap().count(), 1);
@@ -285,11 +288,11 @@ fn cross_moves_one_catalog_item_to_an_empty_hotbar_slot_without_replacing_items(
         CreativeInventoryAction::Unchanged
     );
     assert_eq!(
-        hotbar.slots()[0].unwrap().block_state(),
+        hotbar.slots()[0].unwrap().block_state().unwrap(),
         BlockState::from_raw(1)
     );
     assert_eq!(
-        inventory.carried_stack().unwrap().block_state(),
+        inventory.carried_stack().unwrap().block_state().unwrap(),
         BlockState::from_raw(2)
     );
 }
@@ -322,11 +325,11 @@ fn left_trigger_picks_and_merges_stacks_and_swaps_a_valid_incompatible_stack() {
         CreativeInventoryAction::Changed
     );
     assert_eq!(
-        hotbar.slots()[0].unwrap().block_state(),
+        hotbar.slots()[0].unwrap().block_state().unwrap(),
         BlockState::from_raw(2)
     );
     assert_eq!(
-        inventory.carried_stack().unwrap().block_state(),
+        inventory.carried_stack().unwrap().block_state().unwrap(),
         BlockState::from_raw(1)
     );
 }
@@ -402,12 +405,12 @@ fn quick_transfer_moves_catalog_stacks_to_the_first_empty_hotbar_slot() {
         CreativeInventoryAction::Changed
     );
     assert_eq!(
-        hotbar.slots()[0].unwrap().block_state(),
+        hotbar.slots()[0].unwrap().block_state().unwrap(),
         BlockState::from_raw(1)
     );
     assert_eq!(hotbar.slots()[0].unwrap().count(), 64);
     assert_eq!(
-        hotbar.slots()[1].unwrap().block_state(),
+        hotbar.slots()[1].unwrap().block_state().unwrap(),
         BlockState::from_raw(2)
     );
     assert_eq!(hotbar.slots()[1].unwrap().count(), 64);

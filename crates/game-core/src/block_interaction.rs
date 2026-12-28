@@ -7,6 +7,8 @@ use crate::{
     blocks::BlockState,
     chunk_mesh::{ChunkMeshError, SelectionShape, selection_shape_for_state},
     chunks::{BlockQuery, ChunkBlockWrite, ChunkError, ChunkStore},
+    fluids::blocks_flow,
+    inventory::BucketKind,
     math::{DVec3, Ray, RayError, RayFace},
     player::PlayerController,
     world::BlockPos,
@@ -37,6 +39,8 @@ pub enum BlockInteractionError {
     StaleSelection,
     Occupied,
     AirPlacement,
+    EmptyBucketPlacement,
+    BucketSourceNotFound,
     ArithmeticOverflow,
     ConflictingPresses,
     Chunk(ChunkError),
@@ -84,6 +88,18 @@ pub fn ray_trace_chunk_blocks(
     ray: Ray,
     max_t: f64,
 ) -> Result<Option<ChunkBlockHit>, BlockInteractionError> {
+    ray_trace_chunk_blocks_with_stop_on_liquid(chunks, ray, max_t, false)
+}
+
+/// Traces the normal block selection path, optionally matching the 1.5.2
+/// `stopOnLiquid` ray mode used by an empty bucket. Only source liquid levels
+/// are collidable in that mode; ordinary targeting still ignores liquids.
+pub fn ray_trace_chunk_blocks_with_stop_on_liquid(
+    chunks: &ChunkStore,
+    ray: Ray,
+    max_t: f64,
+    stop_on_liquid: bool,
+) -> Result<Option<ChunkBlockHit>, BlockInteractionError> {
     let end = ray.segment_end(max_t).map_err(BlockInteractionError::Ray)?;
     let mut cell = BlockPos::new(
         floor_block(ray.origin().x)?,
@@ -99,8 +115,17 @@ pub fn ray_trace_chunk_blocks(
 
     for step in 0..=MAX_DDA_STEPS {
         let state = query_supported_state(chunks, cell)?;
-        let shape = selection_shape_for_state(chunks, cell, state).map_err(map_shape_error)?;
-        if !shape.is_empty()
+        let liquid = matches!(state.legacy_id().raw(), 8..=11);
+        let shape = if stop_on_liquid && liquid {
+            (state.metadata() == 0).then_some(SelectionShape::LocalAabb {
+                min: [0.0; 3],
+                max: [1.0; 3],
+            })
+        } else {
+            Some(selection_shape_for_state(chunks, cell, state).map_err(map_shape_error)?)
+        };
+        if let Some(shape) = shape
+            && !shape.is_empty()
             && let Some((t, hit_point, face)) =
                 intersect_block_shape(ray, max_t, cell, state, shape)?
         {
@@ -159,11 +184,23 @@ pub fn player_interaction_tick(
     input: PlayerInteractionInput,
     max_reach: f64,
 ) -> Result<PlayerInteractionTick, BlockInteractionError> {
+    player_interaction_tick_with_stop_on_liquid(chunks, player, input, max_reach, false)
+}
+
+/// Resolves an interaction with an explicit historical liquid-ray mode.
+pub fn player_interaction_tick_with_stop_on_liquid(
+    chunks: &ChunkStore,
+    player: &PlayerController,
+    input: PlayerInteractionInput,
+    max_reach: f64,
+    stop_on_liquid: bool,
+) -> Result<PlayerInteractionTick, BlockInteractionError> {
     if input.attack_pressed && input.use_pressed {
         return Err(BlockInteractionError::ConflictingPresses);
     }
     let ray = player.look_ray().map_err(BlockInteractionError::Ray)?;
-    let target = ray_trace_chunk_blocks(chunks, ray, max_reach)?;
+    let target =
+        ray_trace_chunk_blocks_with_stop_on_liquid(chunks, ray, max_reach, stop_on_liquid)?;
     let action = match (target, input.attack_pressed, input.use_pressed) {
         (Some(hit), true, false) => PlayerInteractionAction::Attack(hit),
         (Some(hit), false, true) => PlayerInteractionAction::Use(hit),
@@ -235,6 +272,105 @@ pub fn prepare_place_chunk_block(
         Err(error) => return Err(error),
     }
     Ok(ChunkBlockWrite::new(target, state))
+}
+
+/// Prepares the source block placed by a filled Java 1.5.2 bucket. Water and
+/// lava buckets place the flowing block at metadata zero; Creative use does
+/// not consume or transform the inventory item.
+pub fn prepare_bucket_placement(
+    chunks: &ChunkStore,
+    hit: ChunkBlockHit,
+    bucket: BucketKind,
+) -> Result<ChunkBlockWrite, BlockInteractionError> {
+    validate_hit(chunks, hit)?;
+    let state = match bucket {
+        BucketKind::Empty => return Err(BlockInteractionError::EmptyBucketPlacement),
+        BucketKind::Water => BlockState::from_raw(8),
+        BucketKind::Lava => BlockState::from_raw(10),
+    };
+    let (dx, dy, dz) = face_offset(hit.face);
+    let target = hit
+        .block
+        .offset_checked(dx, dy, dz)
+        .map_err(|_| BlockInteractionError::ArithmeticOverflow)?;
+    match chunks.block(target) {
+        BlockQuery::Loaded(existing)
+            if existing.legacy_id().raw() == AIR_ID && existing.metadata() == 0 => {}
+        BlockQuery::Loaded(existing) if !blocks_flow(existing) => {}
+        BlockQuery::Loaded(_) => return Err(BlockInteractionError::Occupied),
+        BlockQuery::Unloaded => return Err(BlockInteractionError::UnloadedChunk),
+        BlockQuery::OutOfBounds => return Err(BlockInteractionError::OutOfWorldBounds),
+        BlockQuery::StorageError => return Err(BlockInteractionError::StorageError),
+    }
+    Ok(ChunkBlockWrite::new(target, state))
+}
+
+/// Classifies the only block states an empty 1.5.2 bucket can remove: source
+/// level zero from water or lava, whether the block is flowing or stationary.
+pub const fn bucket_pickup_kind(state: BlockState) -> Option<BucketKind> {
+    if state.metadata() != 0 {
+        return None;
+    }
+    match state.legacy_id().raw() {
+        8 | 9 => Some(BucketKind::Water),
+        10 | 11 => Some(BucketKind::Lava),
+        _ => None,
+    }
+}
+
+/// Validates the selected liquid source and returns its atomic removal write.
+pub fn prepare_bucket_pickup(
+    chunks: &ChunkStore,
+    hit: ChunkBlockHit,
+) -> Result<Option<(BucketKind, ChunkBlockWrite)>, BlockInteractionError> {
+    validate_hit(chunks, hit)?;
+    Ok(bucket_pickup_kind(hit.state).map(|bucket| {
+        (
+            bucket,
+            ChunkBlockWrite::new(hit.block, BlockState::from_raw(AIR_ID)),
+        )
+    }))
+}
+
+/// A creative bucket interaction keeps the held bucket identity and count.
+/// The legacy client removes a picked source but returns the original empty
+/// bucket stack; placing a filled bucket likewise leaves it filled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreativeBucketAction {
+    PickedUp(BucketKind),
+    Placed(BucketKind),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PreparedCreativeBucketAction {
+    pub edit: ChunkBlockWrite,
+    pub action: CreativeBucketAction,
+    pub held_bucket_after: BucketKind,
+}
+
+/// Prepares a Creative bucket operation without changing its inventory stack.
+pub fn prepare_creative_bucket_action(
+    chunks: &ChunkStore,
+    hit: ChunkBlockHit,
+    bucket: BucketKind,
+) -> Result<PreparedCreativeBucketAction, BlockInteractionError> {
+    match bucket {
+        BucketKind::Empty => {
+            let Some((liquid, edit)) = prepare_bucket_pickup(chunks, hit)? else {
+                return Err(BlockInteractionError::BucketSourceNotFound);
+            };
+            Ok(PreparedCreativeBucketAction {
+                edit,
+                action: CreativeBucketAction::PickedUp(liquid),
+                held_bucket_after: BucketKind::Empty,
+            })
+        }
+        BucketKind::Water | BucketKind::Lava => Ok(PreparedCreativeBucketAction {
+            edit: prepare_bucket_placement(chunks, hit, bucket)?,
+            action: CreativeBucketAction::Placed(bucket),
+            held_bucket_after: bucket,
+        }),
+    }
 }
 
 fn placement_state(state: BlockState, face: RayFace) -> Result<BlockState, BlockInteractionError> {

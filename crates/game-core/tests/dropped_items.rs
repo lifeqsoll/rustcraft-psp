@@ -155,8 +155,8 @@ fn one_item_drop_transfers_exactly_one_item_from_the_selected_slot_into_the_worl
 
     assert_eq!(hotbar.selected_stack().unwrap().count(), 63);
     assert_eq!(
-        drops.items()[0].unwrap().stack().block_state(),
-        selected.block_state()
+        drops.items()[0].unwrap().stack().block_state().unwrap(),
+        selected.block_state().unwrap()
     );
     assert_eq!(drops.items()[0].unwrap().stack().count(), 1);
 }

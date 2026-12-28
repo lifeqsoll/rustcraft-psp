@@ -13,6 +13,77 @@ pub const CREATIVE_GRID_ROWS: usize = 5;
 pub const CREATIVE_GRID_VISIBLE_ITEMS: usize = CREATIVE_GRID_COLUMNS * CREATIVE_GRID_ROWS;
 pub const CREATIVE_SCROLLBAR_TRAVEL: u16 = 95;
 
+/// The three legacy bucket item identities present in Java 1.5.2.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BucketKind {
+    Empty,
+    Water,
+    Lava,
+}
+
+/// Inventory identity is independent from a block state: buckets are items,
+/// and future tools/food can use their legacy ID and damage without pretending
+/// to be blocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ItemKind {
+    Block(BlockState),
+    Bucket(BucketKind),
+}
+
+impl ItemKind {
+    pub const fn stack_limit(self) -> u8 {
+        match self {
+            Self::Bucket(_) => 1,
+            Self::Block(_) => DEFAULT_CREATIVE_STACK_COUNT,
+        }
+    }
+
+    pub const fn block_state(self) -> Option<BlockState> {
+        match self {
+            Self::Block(state) => Some(state),
+            Self::Bucket(_) => None,
+        }
+    }
+
+    pub const fn legacy_fields(self) -> (u16, u16) {
+        match self {
+            Self::Block(state) => (state.legacy_id().raw(), state.metadata() as u16),
+            Self::Bucket(bucket) => (
+                match bucket {
+                    BucketKind::Empty => 325,
+                    BucketKind::Water => 326,
+                    BucketKind::Lava => 327,
+                },
+                0,
+            ),
+        }
+    }
+
+    pub const fn bucket_for_legacy_id(item_id: u16) -> Option<BucketKind> {
+        match item_id {
+            325 => Some(BucketKind::Empty),
+            326 => Some(BucketKind::Water),
+            327 => Some(BucketKind::Lava),
+            _ => None,
+        }
+    }
+
+    /// Decodes the Java 1.5.2 player `id` and `Damage` fields for modeled
+    /// blocks and buckets. Unmodeled item IDs and nonzero bucket damage stay
+    /// unsupported instead of being reinterpreted as blocks.
+    pub const fn from_legacy_fields(item_id: u16, damage: u16) -> Option<Self> {
+        if damage == 0
+            && let Some(bucket) = Self::bucket_for_legacy_id(item_id)
+        {
+            return Some(Self::Bucket(bucket));
+        }
+        if item_id <= u8::MAX as u16 && damage <= 0x0f {
+            return Some(Self::Block(BlockState::from_raw((damage << 12) | item_id)));
+        }
+        None
+    }
+}
+
 const STARTER_HOTBAR_STATES: [BlockState; HOTBAR_SLOT_COUNT] = [
     BlockState::from_raw(1),  // Stone
     BlockState::from_raw(2),  // Grass
@@ -148,10 +219,45 @@ impl CreativeInventoryTab {
 }
 
 fn catalog_count_for(tab: CreativeInventoryTab) -> usize {
-    CREATIVE_CATALOG
+    let blocks = CREATIVE_CATALOG
         .iter()
         .filter(|state| tab.includes(**state))
-        .count()
+        .count();
+    blocks
+        + if matches!(
+            tab,
+            CreativeInventoryTab::All | CreativeInventoryTab::Materials
+        ) {
+            3
+        } else {
+            0
+        }
+}
+
+fn catalog_entry_for(tab: CreativeInventoryTab, index: usize) -> Option<ItemKind> {
+    let mut matching_blocks = CREATIVE_CATALOG
+        .iter()
+        .copied()
+        .filter(|state| tab.includes(*state));
+    let block_count = CREATIVE_CATALOG
+        .iter()
+        .filter(|state| tab.includes(**state))
+        .count();
+    if index < block_count {
+        return matching_blocks.nth(index).map(ItemKind::Block);
+    }
+    if !matches!(
+        tab,
+        CreativeInventoryTab::All | CreativeInventoryTab::Materials
+    ) {
+        return None;
+    }
+    match index - block_count {
+        0 => Some(ItemKind::Bucket(BucketKind::Empty)),
+        1 => Some(ItemKind::Bucket(BucketKind::Water)),
+        2 => Some(ItemKind::Bucket(BucketKind::Lava)),
+        _ => None,
+    }
 }
 
 fn catalog_state_for(tab: CreativeInventoryTab, index: usize) -> Option<BlockState> {
@@ -164,21 +270,35 @@ fn catalog_state_for(tab: CreativeInventoryTab, index: usize) -> Option<BlockSta
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ItemStack {
-    block_state: BlockState,
+    item_kind: ItemKind,
     count: u8,
 }
 
 impl ItemStack {
-    /// Construct a stack that fits the current Creative hotbar's block limit.
+    /// Construct a block stack using the current Creative block limit.
     pub const fn new(block_state: BlockState, count: u8) -> Result<Self, HotbarError> {
         if count == 0 || count > DEFAULT_CREATIVE_STACK_COUNT {
             return Err(HotbarError::InvalidStackCount);
         }
-        Ok(Self { block_state, count })
+        Ok(Self {
+            item_kind: ItemKind::Block(block_state),
+            count,
+        })
     }
 
-    pub const fn block_state(self) -> BlockState {
-        self.block_state
+    pub const fn new_kind(item_kind: ItemKind, count: u8) -> Result<Self, HotbarError> {
+        if count == 0 || count > item_kind.stack_limit() {
+            return Err(HotbarError::InvalidStackCount);
+        }
+        Ok(Self { item_kind, count })
+    }
+
+    pub const fn item_kind(self) -> ItemKind {
+        self.item_kind
+    }
+
+    pub const fn block_state(self) -> Option<BlockState> {
+        self.item_kind.block_state()
     }
 
     pub const fn count(self) -> u8 {
@@ -187,7 +307,7 @@ impl ItemStack {
 
     const fn with_count(self, count: u8) -> Self {
         Self {
-            block_state: self.block_state,
+            item_kind: self.item_kind,
             count,
         }
     }
@@ -256,14 +376,14 @@ impl CreativeHotbar {
     /// Returns the remaining items when this bounded hotbar has no room.
     pub fn collect_stack(&mut self, mut incoming: ItemStack) -> Option<ItemStack> {
         for target in self.slots.iter_mut().flatten() {
-            if target.block_state != incoming.block_state
-                || target.count >= DEFAULT_CREATIVE_STACK_COUNT
+            if target.item_kind != incoming.item_kind
+                || target.count >= target.item_kind.stack_limit()
             {
                 continue;
             }
             let moved = incoming
                 .count
-                .min(DEFAULT_CREATIVE_STACK_COUNT - target.count);
+                .min(target.item_kind.stack_limit() - target.count);
             target.count += moved;
             incoming.count -= moved;
             if incoming.count == 0 {
@@ -275,7 +395,7 @@ impl CreativeHotbar {
             if slot.is_some() {
                 continue;
             }
-            let moved = incoming.count.min(DEFAULT_CREATIVE_STACK_COUNT);
+            let moved = incoming.count.min(incoming.item_kind.stack_limit());
             *slot = Some(incoming.with_count(moved));
             incoming.count -= moved;
             if incoming.count == 0 {
@@ -300,7 +420,7 @@ impl Default for CreativeHotbar {
         Self {
             slots: STARTER_HOTBAR_STATES.map(|block_state| {
                 Some(ItemStack {
-                    block_state,
+                    item_kind: ItemKind::Block(block_state),
                     count: DEFAULT_CREATIVE_STACK_COUNT,
                 })
             }),
@@ -356,6 +476,10 @@ impl CreativeInventory {
         }
     }
 
+    pub fn selected_item_kind(self) -> Option<ItemKind> {
+        self.catalog_entry(self.catalog_cursor)
+    }
+
     pub const fn selection(self) -> CreativeInventorySelection {
         if self.tab_focused {
             CreativeInventorySelection::Tab(self.tab)
@@ -395,8 +519,20 @@ impl CreativeInventory {
         catalog_state_for(self.tab, index)
     }
 
+    pub fn visible_catalog_entry(self, cell: usize) -> Option<ItemKind> {
+        if cell >= CREATIVE_GRID_VISIBLE_ITEMS {
+            return None;
+        }
+        let index = usize::from(self.scroll_row()) * CREATIVE_GRID_COLUMNS + cell;
+        catalog_entry_for(self.tab, index)
+    }
+
     pub fn catalog_item(self, index: u8) -> Option<BlockState> {
         catalog_state_for(self.tab, usize::from(index))
+    }
+
+    pub fn catalog_entry(self, index: u8) -> Option<ItemKind> {
+        catalog_entry_for(self.tab, usize::from(index))
     }
 
     pub fn scroll_row(self) -> u8 {
@@ -523,20 +659,17 @@ impl CreativeInventory {
     pub fn click_cross(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
         match self.selection() {
             CreativeInventorySelection::Catalog(index) => {
-                let block_state = self
-                    .catalog_item(index)
+                let item_kind = self
+                    .catalog_entry(index)
                     .expect("catalog cursor is in range");
                 match self.carried {
                     None => {
-                        self.carried = Some(ItemStack {
-                            block_state,
-                            count: 1,
-                        });
+                        self.carried = Some(ItemStack::new_kind(item_kind, 1).unwrap());
                         CreativeInventoryAction::Changed
                     }
                     Some(carried)
-                        if carried.block_state == block_state
-                            && carried.count < DEFAULT_CREATIVE_STACK_COUNT =>
+                        if carried.item_kind == item_kind
+                            && carried.count < item_kind.stack_limit() =>
                     {
                         self.carried = Some(carried.with_count(carried.count + 1));
                         CreativeInventoryAction::Changed
@@ -558,8 +691,8 @@ impl CreativeInventory {
                         CreativeInventoryAction::Changed
                     }
                     (Some(carried), Some(target))
-                        if carried.block_state == target.block_state
-                            && target.count < DEFAULT_CREATIVE_STACK_COUNT =>
+                        if carried.item_kind == target.item_kind
+                            && target.count < target.item_kind.stack_limit() =>
                     {
                         *slot = Some(target.with_count(target.count + 1));
                         self.set_carried_remainder(carried, 1);
@@ -576,19 +709,17 @@ impl CreativeInventory {
     pub fn click_left(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
         match self.selection() {
             CreativeInventorySelection::Catalog(index) => {
-                let block_state = self
-                    .catalog_item(index)
+                let item_kind = self
+                    .catalog_entry(index)
                     .expect("catalog cursor is in range");
+                let stack_limit = item_kind.stack_limit();
                 match self.carried {
                     None => {
-                        self.carried = Some(ItemStack {
-                            block_state,
-                            count: DEFAULT_CREATIVE_STACK_COUNT,
-                        });
+                        self.carried = Some(ItemStack::new_kind(item_kind, stack_limit).unwrap());
                         CreativeInventoryAction::Changed
                     }
-                    Some(carried) if carried.block_state == block_state => {
-                        self.carried = Some(carried.with_count(DEFAULT_CREATIVE_STACK_COUNT));
+                    Some(carried) if carried.item_kind == item_kind => {
+                        self.carried = Some(carried.with_count(stack_limit));
                         CreativeInventoryAction::Changed
                     }
                     _ => CreativeInventoryAction::Unchanged,
@@ -607,8 +738,8 @@ impl CreativeInventory {
                         self.carried = None;
                         CreativeInventoryAction::Changed
                     }
-                    (Some(carried), Some(target)) if carried.block_state == target.block_state => {
-                        let capacity = DEFAULT_CREATIVE_STACK_COUNT - target.count;
+                    (Some(carried), Some(target)) if carried.item_kind == target.item_kind => {
+                        let capacity = target.item_kind.stack_limit() - target.count;
                         if capacity == 0 {
                             return CreativeInventoryAction::Unchanged;
                         }
@@ -618,8 +749,8 @@ impl CreativeInventory {
                         CreativeInventoryAction::Changed
                     }
                     (Some(carried), Some(target))
-                        if carried.count <= DEFAULT_CREATIVE_STACK_COUNT
-                            && target.count <= DEFAULT_CREATIVE_STACK_COUNT =>
+                        if carried.count <= carried.item_kind.stack_limit()
+                            && target.count <= target.item_kind.stack_limit() =>
                     {
                         *slot = Some(carried);
                         self.carried = Some(target);
@@ -636,12 +767,12 @@ impl CreativeInventory {
     pub fn click_right(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
         match self.selection() {
             CreativeInventorySelection::Catalog(index) if self.carried.is_none() => {
-                self.carried = Some(ItemStack {
-                    block_state: self
-                        .catalog_item(index)
-                        .expect("catalog cursor is in range"),
-                    count: DEFAULT_CREATIVE_STACK_COUNT.div_ceil(2),
-                });
+                let item_kind = self
+                    .catalog_entry(index)
+                    .expect("catalog cursor is in range");
+                self.carried = Some(
+                    ItemStack::new_kind(item_kind, item_kind.stack_limit().div_ceil(2)).unwrap(),
+                );
                 CreativeInventoryAction::Changed
             }
             CreativeInventorySelection::Catalog(_) => CreativeInventoryAction::Unchanged,
@@ -661,8 +792,8 @@ impl CreativeInventory {
                         CreativeInventoryAction::Changed
                     }
                     (Some(carried), Some(target))
-                        if carried.block_state == target.block_state
-                            && target.count < DEFAULT_CREATIVE_STACK_COUNT =>
+                        if carried.item_kind == target.item_kind
+                            && target.count < target.item_kind.stack_limit() =>
                     {
                         *slot = Some(target.with_count(target.count + 1));
                         self.set_carried_remainder(carried, 1);
@@ -679,20 +810,21 @@ impl CreativeInventory {
     pub fn quick_transfer(&mut self, hotbar: &mut CreativeHotbar) -> CreativeInventoryAction {
         match self.selection() {
             CreativeInventorySelection::Catalog(index) => {
-                let block_state = self
-                    .catalog_item(index)
+                let item_kind = self
+                    .catalog_entry(index)
                     .expect("catalog cursor is in range");
-                if let Some(target) = hotbar.slots.iter_mut().flatten().find(|stack| {
-                    stack.block_state == block_state && stack.count < DEFAULT_CREATIVE_STACK_COUNT
-                }) {
-                    target.count = DEFAULT_CREATIVE_STACK_COUNT;
+                let stack_limit = item_kind.stack_limit();
+                if let Some(target) = hotbar
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .find(|stack| stack.item_kind == item_kind && stack.count < stack_limit)
+                {
+                    target.count = stack_limit;
                     return CreativeInventoryAction::Changed;
                 }
                 if let Some(target) = hotbar.slots.iter_mut().find(|slot| slot.is_none()) {
-                    *target = Some(ItemStack {
-                        block_state,
-                        count: DEFAULT_CREATIVE_STACK_COUNT,
-                    });
+                    *target = Some(ItemStack::new_kind(item_kind, stack_limit).unwrap());
                     CreativeInventoryAction::Changed
                 } else {
                     CreativeInventoryAction::Unchanged
@@ -709,14 +841,14 @@ impl CreativeInventory {
                     let Some(mut target) = hotbar.slots[index] else {
                         continue;
                     };
-                    if target.block_state != source.block_state
-                        || target.count >= DEFAULT_CREATIVE_STACK_COUNT
+                    if target.item_kind != source.item_kind
+                        || target.count >= target.item_kind.stack_limit()
                     {
                         continue;
                     }
                     let moved = source
                         .count
-                        .min(DEFAULT_CREATIVE_STACK_COUNT - target.count);
+                        .min(target.item_kind.stack_limit() - target.count);
                     target.count += moved;
                     source.count -= moved;
                     hotbar.slots[index] = Some(target);

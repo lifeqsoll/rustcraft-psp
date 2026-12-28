@@ -100,3 +100,6 @@
 97	water_flow	first_frame	textures/blocks/water_flow.png
 98	lava_still	first_frame	textures/blocks/lava.png
 99	lava_flow	first_frame	textures/blocks/lava_flow.png
+100	bucket	copy	textures/items/bucket.png
+101	bucket_water	copy	textures/items/bucketWater.png
+102	bucket_lava	copy	textures/items/bucketLava.png

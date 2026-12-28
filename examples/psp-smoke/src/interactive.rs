@@ -10,9 +10,10 @@ use rustcraft_core::{
     TickButtonInput, TickClock, TickClockError, WorldClock,
     block_interaction::{
         PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH,
-        player_interaction_tick, prepare_break_chunk_block, prepare_place_chunk_block,
+        player_interaction_tick_with_stop_on_liquid, prepare_break_chunk_block,
+        prepare_creative_bucket_action, prepare_place_chunk_block,
     },
-    blocks::{BlockState, LegacyBlockId},
+    blocks::BlockState,
     chunk_mesh::{
         ChunkMesh, ChunkMeshError, ChunkMeshYRange, mesh_sections_affected_by_light_changes,
         section_may_depend_on_block_edit,
@@ -34,8 +35,9 @@ use rustcraft_core::{
     },
     gui_raster::{RgbaRect, merge_rgba8888_runs},
     inventory::{
-        CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
-        CreativeInventorySelection, CreativeInventoryTab, HOTBAR_SLOT_COUNT, ItemStack,
+        BucketKind, CREATIVE_CATALOG, CreativeHotbar, CreativeInventory,
+        CreativeInventoryAction, CreativeInventorySelection, CreativeInventoryTab,
+        HOTBAR_SLOT_COUNT, ItemKind, ItemStack,
     },
     inventory_render::InventoryWidgetInvalidation,
     java_compat::JavaRandom,
@@ -5090,11 +5092,11 @@ fn legacy_player_inventory(hotbar: &CreativeHotbar) -> LegacyPlayerInventory {
         let Some(stack) = stack else {
             continue;
         };
-        let state = stack.block_state();
+        let (item_id, damage) = stack.item_kind().legacy_fields();
         slots[slot] = Some(LegacyPlayerItemStack {
-            item_id: state.legacy_id().raw(),
+            item_id,
             count: stack.count(),
-            damage: u16::from(state.metadata()),
+            damage,
         });
     }
     LegacyPlayerInventory {
@@ -5109,17 +5111,17 @@ fn restore_creative_hotbar(inventory: LegacyPlayerInventory) -> PlatformResult<C
         let Some(saved_stack) = saved_stack else {
             continue;
         };
-        let legacy_id =
-            LegacyBlockId::new(saved_stack.item_id).map_err(|_| invalid_error(Operation::Read))?;
-        let metadata =
-            u8::try_from(saved_stack.damage).map_err(|_| invalid_error(Operation::Read))?;
-        let state =
-            BlockState::new(legacy_id, metadata).map_err(|_| invalid_error(Operation::Read))?;
-        if !CREATIVE_CATALOG.contains(&state) {
+        let item_kind = ItemKind::from_legacy_fields(saved_stack.item_id, saved_stack.damage)
+            .ok_or_else(|| invalid_error(Operation::Read))?;
+        if item_kind
+            .block_state()
+            .is_some_and(|state| !CREATIVE_CATALOG.contains(&state))
+        {
             return Err(invalid_error(Operation::Read));
         }
         slots[slot] = Some(
-            ItemStack::new(state, saved_stack.count).map_err(|_| invalid_error(Operation::Read))?,
+            ItemStack::new_kind(item_kind, saved_stack.count)
+                .map_err(|_| invalid_error(Operation::Read))?,
         );
     }
     CreativeHotbar::from_slots(slots, inventory.selected_slot)
@@ -6835,11 +6837,11 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             update_hud = true;
             let (carried_state, carried_count) = creative_inventory
                 .carried_stack()
-                .map(|stack| (stack.block_state().raw(), stack.count()))
+                .map(|stack| (stack.item_kind().legacy_fields().0, stack.count()))
                 .unwrap_or((0, 0));
             let hotbar_slot = hotbar.selected_slot();
             let (hotbar_state, hotbar_count) = hotbar.slots()[usize::from(hotbar_slot)]
-                .map(|stack| (stack.block_state().raw(), stack.count()))
+                .map(|stack| (stack.item_kind().legacy_fields().0, stack.count()))
                 .unwrap_or((0, 0));
             log.line(
                 storage,
@@ -7106,7 +7108,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                 format_args!(
                     "hotbar_selected,slot={},state={},count={}",
                     mapped.hotbar_slot + 1,
-                    selected.block_state().raw(),
+                    selected.item_kind().legacy_fields().0,
                     selected.count()
                 ),
             );
@@ -7155,7 +7157,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                         format_args!(
                             "item_dropped,kind={},state={},count={},x_milli={},y_milli={},z_milli={}",
                             if mapped.drop_one { "one" } else { "stack" },
-                            stack.block_state().raw(),
+                            stack.item_kind().legacy_fields().0,
                             count,
                             (drop_position.x * 1000.0) as i64,
                             (drop_position.y * 1000.0) as i64,
@@ -7358,8 +7360,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                     attack_pressed: edge == Some(PlayerActionEdge::Attack),
                     use_pressed: edge == Some(PlayerActionEdge::Use),
                 };
-                let interaction =
-                    player_interaction_tick(&world.chunks, &player, action, SURVIVAL_BLOCK_REACH);
+                let stop_on_liquid = edge == Some(PlayerActionEdge::Use)
+                    && matches!(
+                        hotbar.selected_stack().map(ItemStack::item_kind),
+                        Some(ItemKind::Bucket(BucketKind::Empty))
+                    );
+                let interaction = player_interaction_tick_with_stop_on_liquid(
+                    &world.chunks,
+                    &player,
+                    action,
+                    SURVIVAL_BLOCK_REACH,
+                    stop_on_liquid,
+                );
                 match interaction {
                     Ok(resolved) => {
                         target = resolved.target;
@@ -7435,11 +7447,124 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                 let selected = hotbar
                                     .selected_stack()
                                     .ok_or_else(|| invalid_error(Operation::Input))?;
+                                if let ItemKind::Bucket(bucket) = selected.item_kind() {
+                                    let edit_started = clock.now_micros()?;
+                                    match prepare_creative_bucket_action(
+                                        &world.chunks,
+                                        hit,
+                                        bucket,
+                                    ) {
+                                        Ok(prepared) => {
+                                            debug_assert_eq!(
+                                                prepared.held_bucket_after,
+                                                bucket,
+                                                "Creative bucket use must preserve its selected item"
+                                            );
+                                            match world.commit_block_change_with_fluids(
+                                                prepared.edit,
+                                                tick,
+                                                &mut dirty_mesh_sections,
+                                            ) {
+                                                Ok(Some(mesh_preempted)) => {
+                                                    let position = prepared.edit.position;
+                                                    let previous_properties =
+                                                        legacy_152_block_light_properties(
+                                                            hit.state.legacy_id().raw(),
+                                                        );
+                                                    let new_properties =
+                                                        legacy_152_block_light_properties(
+                                                            prepared.edit.state.legacy_id().raw(),
+                                                        );
+                                                    let previous_emission = previous_properties
+                                                        .map_or(0, |properties| {
+                                                            properties.light_emission
+                                                        });
+                                                    let new_emission = new_properties.map_or(
+                                                        0,
+                                                        |properties| properties.light_emission,
+                                                    );
+                                                    if previous_properties.is_none_or(|properties| {
+                                                        properties.light_opacity != 0
+                                                    }) || new_properties.is_none_or(|properties| {
+                                                        properties.light_opacity != 0
+                                                    }) {
+                                                        world.queue_skylight_rebuild(
+                                                            position.chunk(),
+                                                        )?;
+                                                    }
+                                                    let adjacent_light = world
+                                                        .block_light_at_or_adjacent_to_edit(position)?;
+                                                    if block_edit_may_change_block_light(
+                                                        previous_emission,
+                                                        new_emission,
+                                                        adjacent_light,
+                                                    ) {
+                                                        block_light_edit_requires_rebuild = true;
+                                                    } else {
+                                                        skip_unlit_block_light_edit = true;
+                                                    }
+                                                    update_hud = true;
+                                                    let elapsed_us = clock
+                                                        .now_micros()?
+                                                        .saturating_sub(edit_started);
+                                                    log.line(
+                                                        storage,
+                                                        format_args!(
+                                                            "bucket_used,tick={tick},action={:?},held_id={},x={},y={},z={},mesh_pending={},mesh_preempted={mesh_preempted},elapsed_us={elapsed_us}",
+                                                            prepared.action,
+                                                            selected.item_kind().legacy_fields().0,
+                                                            position.x,
+                                                            position.y,
+                                                            position.z,
+                                                            dirty_mesh_sections.len()
+                                                        ),
+                                                    );
+                                                }
+                                                Ok(None) => {
+                                                    stats.interaction_rejects = stats
+                                                        .interaction_rejects
+                                                        .saturating_add(1);
+                                                    log.line(
+                                                        storage,
+                                                        format_args!(
+                                                            "bucket_use_rejected,tick={tick},reason=fluid_queue_full"
+                                                        ),
+                                                    );
+                                                }
+                                                Err(error) => return Err(error),
+                                            }
+                                        }
+                                        Err(error) => {
+                                            stats.interaction_rejects = stats
+                                                .interaction_rejects
+                                                .saturating_add(1);
+                                            log.line(
+                                                storage,
+                                                format_args!(
+                                                    "bucket_use_rejected,tick={tick},error={error:?}"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let Some(selected_block_state) = selected.block_state() else {
+                                    stats.interaction_rejects =
+                                        stats.interaction_rejects.saturating_add(1);
+                                    log.line(
+                                        storage,
+                                        format_args!(
+                                            "item_use_rejected,tick={tick},id={}",
+                                            selected.item_kind().legacy_fields().0
+                                        ),
+                                    );
+                                    continue;
+                                };
                                 let edit_started = clock.now_micros()?;
                                 match prepare_place_chunk_block(
                                     &world.chunks,
                                     hit,
-                                    selected.block_state(),
+                                    selected_block_state,
                                 ) {
                                     Ok(edit) => match world.commit_block_change_with_fluids(
                                         edit,
@@ -7476,7 +7601,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                             storage,
                                             format_args!(
                                                 "block_placed,tick={tick},state={},count={},x={},y={},z={},mesh_pending={},mesh_preempted={mesh_preempted},elapsed_us={elapsed_us}",
-                                                selected.block_state().raw(),
+                                                selected_block_state.raw(),
                                                 selected.count(),
                                                 position.x,
                                                 position.y,
@@ -8194,7 +8319,7 @@ fn log_inventory_action(
 ) {
     let (carried_state, carried_count) = inventory
         .carried_stack()
-        .map(|stack| (stack.block_state().legacy_id().raw(), stack.count()))
+        .map(|stack| (stack.item_kind().legacy_fields().0, stack.count()))
         .unwrap_or((0, 0));
     log.line(
         storage,
@@ -8261,7 +8386,7 @@ fn make_hud(
                 || String::from("EMPTY"),
                 |carried| alloc::format!(
                     "{} X{}",
-                    creative_block_name(carried.block_state().legacy_id().raw()),
+                    creative_item_name(carried.item_kind()),
                     carried.count()
                 )
             )
@@ -8326,7 +8451,7 @@ fn make_hud(
     ))?;
     let (selected_state, selected_count) = hotbar
         .selected_stack()
-        .map(|stack| (stack.block_state().raw(), stack.count()))
+        .map(|stack| (stack.item_kind().legacy_fields().0, stack.count()))
         .unwrap_or((0, 0));
     text.push(format_args!(
         "SLOT {}/9 ID {} X{} INPUT {}",
@@ -8353,6 +8478,15 @@ fn creative_block_name(legacy_id: u16) -> &'static str {
         15 => "IRON ORE",
         16 => "COAL ORE",
         _ => "UNKNOWN",
+    }
+}
+
+fn creative_item_name(item: ItemKind) -> &'static str {
+    match item {
+        ItemKind::Block(state) => creative_block_name(state.legacy_id().raw()),
+        ItemKind::Bucket(BucketKind::Empty) => "EMPTY BUCKET",
+        ItemKind::Bucket(BucketKind::Water) => "WATER BUCKET",
+        ItemKind::Bucket(BucketKind::Lava) => "LAVA BUCKET",
     }
 }
 
@@ -8544,7 +8678,7 @@ fn build_hotbar_icon_vertices(
         };
         let x = HOTBAR_BAR_LEFT + 3.0 + index as f32 * f32::from(HOTBAR_SLOT_SPACING);
         let y = -HOTBAR_BAR_TOP + 3.0;
-        append_creative_block_icon(vertices, stack.block_state(), x, y, -0.008)?;
+        append_creative_item_icon(vertices, stack.item_kind(), x, y, -0.008)?;
     }
     if vertices.len() > RENDERER_VERTICES {
         return Err(PlatformError::new(
@@ -8626,7 +8760,7 @@ fn build_creative_inventory_icon_vertices(
 ) -> PlatformResult<()> {
     vertices.clear();
     for cell in 0..45 {
-        let Some(block_state) = inventory.visible_catalog_item(cell) else {
+        let Some(item_kind) = inventory.visible_catalog_entry(cell) else {
             continue;
         };
         let column = cell % 9;
@@ -8637,7 +8771,7 @@ fn build_creative_inventory_icon_vertices(
         let y = CREATIVE_INVENTORY_PANEL_TOP
             + CREATIVE_INVENTORY_GRID_TOP
             + row as f32 * CREATIVE_INVENTORY_SLOT_SPACING;
-        append_creative_block_icon(vertices, block_state, x, y, -0.008)?;
+        append_creative_item_icon(vertices, item_kind, x, y, -0.008)?;
     }
     for (index, stack) in hotbar.slots().iter().enumerate() {
         let Some(stack) = stack else {
@@ -8647,7 +8781,7 @@ fn build_creative_inventory_icon_vertices(
             + CREATIVE_INVENTORY_GRID_LEFT
             + index as f32 * CREATIVE_INVENTORY_SLOT_SPACING;
         let y = CREATIVE_INVENTORY_PANEL_TOP + CREATIVE_INVENTORY_HOTBAR_TOP;
-        append_creative_block_icon(vertices, stack.block_state(), x, y, -0.008)?;
+        append_creative_item_icon(vertices, stack.item_kind(), x, y, -0.008)?;
     }
     for (index, tab) in CreativeInventoryTab::ALL.into_iter().enumerate() {
         let Some(block_state) = inventory.tab_icon_state(tab) else {
@@ -8840,6 +8974,23 @@ fn append_creative_block_icon(
         y,
         depth,
     );
+    Ok(())
+}
+
+fn append_creative_item_icon(
+    vertices: &mut Vec<RenderVertex>,
+    item: ItemKind,
+    x: f32,
+    y: f32,
+    depth: f32,
+) -> PlatformResult<()> {
+    if let Some(block_state) = item.block_state() {
+        return append_creative_block_icon(vertices, block_state, x, y, depth);
+    }
+    let tile = TextureTile::for_inventory_item(item).ok_or_else(|| invalid_error(Operation::Render))?;
+    let corners = [[x, y, depth], [x + 16.0, y, depth], [x + 16.0, y - 16.0, depth], [x, y - 16.0, depth]];
+    let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|uv| tile.atlas_uv(uv));
+    append_textured_quad(vertices, corners, uvs, rgba(255, 255, 255, 255));
     Ok(())
 }
 
@@ -9074,7 +9225,7 @@ fn build_dropped_item_vertices<const CAPACITY: usize>(
     let half_width = 0.125;
     let half_height = 0.125;
     for item in dropped_items.items().iter().flatten() {
-        let tile = TextureTile::for_dropped_item(item.stack().block_state().legacy_id().raw())
+        let tile = TextureTile::for_inventory_item(item.stack().item_kind())
             .ok_or_else(|| invalid_error(Operation::Render))?;
         let position = item.position();
         let center = [
