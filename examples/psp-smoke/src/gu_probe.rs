@@ -3,7 +3,8 @@
 
 use rustcraft_platform_api::{
     Camera, ErrorKind, Matrix4, MeshData, OpenOptions, Operation, PlatformError, PlatformResult,
-    RenderPass, RenderVertex, Renderer, SeekFrom, Storage, read_exact,
+    RenderPass, RenderVertex, Renderer, SeekFrom, Storage, TextureData, TextureFormat,
+    TextureRegionData, read_exact,
 };
 use rustcraft_platform_psp::{PspRenderer, PspStorage};
 
@@ -28,6 +29,13 @@ const TRIANGLE: [RenderVertex; 3] = [
     RenderVertex::new([0.0, 0.0], 0xffff_ffff, [0.5, -0.5, -2.0]),
     RenderVertex::new([0.0, 0.0], 0xffff_ffff, [0.0, 0.5, -2.0]),
 ];
+const TEXTURED_FRAMES: usize = 32;
+const TEXTURED_CAPTURES: [&str; 4] = [
+    "ms0:/PSP/SAVEDATA/RCGU0001/TEX28.RAW",
+    "ms0:/PSP/SAVEDATA/RCGU0001/TEX29.RAW",
+    "ms0:/PSP/SAVEDATA/RCGU0001/TEX30.RAW",
+    "ms0:/PSP/SAVEDATA/RCGU0001/TEX31.RAW",
+];
 
 fn psp_main() {
     if let Err(error) = psp::callback::setup_exit_callback() {
@@ -41,6 +49,7 @@ fn psp_main() {
         Ok(()) => {
             psp::dprintln!("GU_RECOVERY_PASS");
             psp::dprintln!("GU_SCANOUT_PASS 4 x 480x272");
+            psp::dprintln!("GU_TEXTURE_PASS 32 frames, 4 captured");
         }
         Err((stage, error)) => psp::dprintln!("GU_RECOVERY_FAIL {} {:?}", stage, error),
     }
@@ -93,6 +102,7 @@ fn run() -> Result<(), (&'static str, PlatformError)> {
     let mut replacement = ProbeRenderer::new().map_err(|error| ("restart", error))?;
     draw(&mut replacement, &camera, true).map_err(|error| ("after restart", error))?;
     verify_scanout(&mut replacement, &camera).map_err(|error| ("scanout", error))?;
+    verify_textured_draws(&mut replacement, &camera).map_err(|error| ("texture", error))?;
     Ok(())
 }
 
@@ -124,12 +134,70 @@ fn verify_scanout(renderer: &mut ProbeRenderer, camera: &Camera) -> PlatformResu
             ));
         }
         offsets[index] = offset;
-        verify_pixels(&mut storage, path, pixel)?;
+        verify_pixels(&mut storage, path, |_, _, found| found == pixel)?;
     }
     Ok(())
 }
 
-fn verify_pixels(storage: &mut PspStorage, path: &str, pixel: u16) -> PlatformResult<()> {
+fn verify_textured_draws(renderer: &mut ProbeRenderer, camera: &Camera) -> PlatformResult<()> {
+    let mut storage = PspStorage;
+    let mut texels = psp::Align16([0_u8; 64]);
+    let format = TextureFormat::Rgba8888;
+    let texture = renderer.upload_texture(TextureData::new(4, 4, 4, format, &texels.0)?)?;
+    let mesh =
+        renderer.upload_mesh(MeshData::new(&TRIANGLE, Some(texture), RenderPass::Opaque)?)?;
+    let colors = [
+        ([255, 0, 0, 255], 0x001f),
+        ([0, 255, 0, 255], 0x07e0),
+        ([0, 0, 255, 255], 0xf800),
+    ];
+    for frame in 0..TEXTURED_FRAMES {
+        let (rgba, foreground) = colors[frame % colors.len()];
+        for texel in texels.0.chunks_exact_mut(4) {
+            texel.copy_from_slice(&rgba);
+        }
+        renderer.update_texture_region(
+            texture,
+            TextureRegionData::new(0, 0, 4, 4, format, &texels.0)?,
+        )?;
+        renderer.begin_frame(camera, 0xff00_0000)?;
+        renderer.draw_mesh(mesh, &Matrix4::identity())?;
+        renderer.submit_frame()?;
+
+        if let Some(capture) = frame.checked_sub(TEXTURED_FRAMES - TEXTURED_CAPTURES.len()) {
+            let path = TEXTURED_CAPTURES[capture];
+            let audit = renderer.capture_current_framebuffer_snapshot(path)?;
+            if audit.actual_display_offset != audit.expected_display_offset
+                || audit.actual_display_offset == audit.draw_offset
+            {
+                return Err(PlatformError::new(
+                    Operation::Render,
+                    ErrorKind::InvalidValue,
+                    frame as i32,
+                ));
+            }
+            verify_pixels(&mut storage, path, |x, y, found| {
+                // Compare interior and exterior pixels without depending on
+                // the rasterizer's rounding rules at triangle edges.
+                if (232..248).contains(&x) && (132..147).contains(&y) {
+                    found == foreground
+                } else if !(175..305).contains(&x) || !(72..200).contains(&y) {
+                    found == 0
+                } else {
+                    found == 0 || found == foreground
+                }
+            })?;
+        }
+    }
+    renderer.release_mesh(mesh)?;
+    renderer.release_texture(texture)
+}
+
+fn verify_pixels(
+    storage: &mut PspStorage,
+    path: &str,
+    accepts: impl Fn(usize, usize, u16) -> bool,
+) -> PlatformResult<()> {
     let file = storage.open(path, OpenOptions::READ)?;
     let invalid = PlatformError::new(Operation::Read, ErrorKind::InvalidValue, 0);
     let result = (|| {
@@ -138,15 +206,18 @@ fn verify_pixels(storage: &mut PspStorage, path: &str, pixel: u16) -> PlatformRe
         if header != *b"RCPSFB02\xe0\x01\x10\x01\x00\x02\x01\x00" {
             return Err(invalid);
         }
-        let pixel = pixel.to_le_bytes();
         let mut row = [0; 480 * 2];
         for y in 0..272 {
             read_exact(storage, file, &mut row)?;
-            if row.chunks_exact(2).any(|color| color != pixel) {
+            if row
+                .chunks_exact(2)
+                .enumerate()
+                .any(|(x, color)| !accepts(x, y, u16::from_le_bytes([color[0], color[1]])))
+            {
                 return Err(PlatformError::new(
                     Operation::Read,
                     ErrorKind::InvalidValue,
-                    y + 1,
+                    (y + 1) as i32,
                 ));
             }
         }
