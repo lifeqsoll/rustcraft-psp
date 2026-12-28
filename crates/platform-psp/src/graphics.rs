@@ -20,7 +20,7 @@ use rustcraft_platform_api::{
     Audio, Camera, Clock, ErrorKind, FrameMetrics, FramebufferLayout, Matrix4, MeshData,
     MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass,
     RenderPassSequence, RenderVertex, Renderer, TextureBindingCache, TextureData, TextureFormat,
-    TextureHandle, TextureRegionData,
+    TextureHandle, TextureRegionData, select_reusable_capacity_slot,
 };
 #[cfg(feature = "framebuffer-snapshot")]
 use rustcraft_platform_api::{OpenOptions, Storage, encode_u16_frame_top_down, write_all};
@@ -705,12 +705,18 @@ impl<
         if let Some(texture) = mesh.texture() {
             self.texture_slot(texture)?;
         }
-        let (index, slot) = self
-            .meshes
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| slot.pass.is_none() && slot.generation != 0)
+        let index = select_reusable_capacity_slot(
+            self.meshes.iter().enumerate().map(|(index, slot)| {
+                (
+                    index,
+                    slot.pass.is_none() && slot.generation != 0,
+                    slot.vertices.capacity(),
+                )
+            }),
+            mesh.vertices().len(),
+        )
             .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        let slot = &mut self.meshes[index];
         slot.store_vertices(mesh.vertices())?;
         slot.texture = mesh.texture();
         slot.pass = Some(mesh.pass());
