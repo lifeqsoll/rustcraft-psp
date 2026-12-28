@@ -221,20 +221,24 @@ The third queued-road step consumes the saved `BOUND 52` selection, accepts
 verified Java server records all six biome gates for this start, including
 `(-652, 850, 17) = false` and `(-638, 804, 17) = true`.
 
-A corrected full-start Java oracle now captures and replays all 129 low-level
-`Random.next(bits)` calls, all 119 bounded calls, the 20 class/direction/depth/
-bounds rows, six biome queries, the second pending-list drain, and the final
-`nextLong`. Rust's planner matches the complete aligned graph for seed
-`1522013`, source chunk `(-42, 51)`, size `0`: the pending `ahm.i` sizes descend
-from 14 to 1 after the road queue empties, and the alignment draw is
-`nextInt(33)=13` with Y shift -49. The sanitized numeric fixture is
-`crates/game-core/tests/fixtures/mc152-village-complete-start-v1.tsv`.
+Two complete Java 1.5.2 start traces now exercise the detached planner. The
+seed-`1522013`, source `(-42, 51)`, size-0 vector captures all 129
+`Random.next(bits)` calls, 119 bounded calls, 20 ordered pieces, six direct
+biome queries, the `ahm.i` pending-list drain and final `nextLong`. The
+seed-`2434`, source `(-80, 3)`, size-0 vector captures all 172
+`Random.next(bits)` calls, 24 ordered pieces, eight direct biome queries, the
+pending-list drain and final `nextLong`. That second graph selects `ahh`; its
+factory bounds (9×7×11) and lack of constructor RNG draws are covered by the
+matching geometry and full-stream comparison. Both vectors match the aligned
+piece graph, aggregate bounds and following Java RNG state. Sanitized numeric
+fixtures are `mc152-village-complete-start-v1.tsv` and
+`mc152-village-complete-start-v2.tsv`.
 
-This verifies one detached graph vector only. It does not place blocks, mutate
-terrain, update `TerrainPopulated`, construct other Village factories or sizes,
-integrate the biome provider or structure-map lifecycle, implement Stronghold
-or Temple, or run the ordered population transaction. Runtime population and
-persistence remain incomplete.
+These are two detached size-0 graph vectors, not runtime generation. They do
+not place blocks, mutate terrain, update `TerrainPopulated`, cover all Village
+seeds/sizes or all environment checks, integrate the biome provider or
+structure-map lifecycle, implement Stronghold or Temple, or run the ordered
+population transaction. Runtime population and persistence remain incomplete.
 
 ## Evidence
 
@@ -258,9 +262,11 @@ persistence remain incomplete.
   `mc152-village-first-road-expansion-v1.tsv`,
   `mc152-village-second-road-expansion-v1.tsv`,
   `mc152-village-third-road-expansion-v1.tsv`,
-  `mc152-village-fourth-road-expansion-v1.tsv`, and
-  `mc152-village-fifth-road-expansion-v1.tsv`, and
-  `mc152-village-start-alignment-v1.tsv`.
+  `mc152-village-fourth-road-expansion-v1.tsv`,
+  `mc152-village-fifth-road-expansion-v1.tsv`,
+  `mc152-village-start-alignment-v1.tsv`,
+  `mc152-village-complete-start-v1.tsv`, and
+  `mc152-village-complete-start-v2.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
@@ -281,10 +287,10 @@ still detached; the seed-3 route does not exercise tree bins, and the filesystem
 provider was not traced end-to-end. The next missing structure in the original
 population call order is Village, followed by Stronghold and Temple. Village
 candidate spacing and its Plains/Desert gate have detached oracle fixtures; the
-20-piece size-zero graph, six direct biome results, complete RNG stream, and
-aligned geometry now match one original-server vector. Continue by validating
-other seeds/sizes and implementing the remaining component factories and
-terrain placement path. After the Village lifecycle is verified,
+20-piece and 24-piece size-zero graphs, six/eight direct biome results,
+complete RNG streams, and aligned geometry now match two original-server
+vectors. Continue by validating other seeds/sizes and implementing the
+remaining component factories and terrain placement path. After the Village lifecycle is verified,
 implement the later structures before wiring the full population order into
 the shared-RNG transaction. Do not persist `TerrainPopulated=true` until the village,
 stronghold, temple, lake, dungeon, biome-decoration, and snow/ice calls and

@@ -899,6 +899,7 @@ fn construct_village_road_piece(
 ) -> Result<Option<VillageExpandedPiece>, VillageRoadExpansionError> {
     let (width, height, length) = match class {
         VillagePieceClass::Ahd => (13, 4, 9),
+        VillagePieceClass::Ahh => (9, 7, 11),
         VillagePieceClass::Ahi => (5, 6, 5),
         VillagePieceClass::Ahl => (10, 6, 7),
         VillagePieceClass::Ahe => (7, 4, 9),
@@ -944,7 +945,7 @@ fn construct_village_road_piece(
             context.random.next_boolean();
             context.random.next_int_bound(3)?;
         }
-        VillagePieceClass::Ahl | VillagePieceClass::Ahc => {}
+        VillagePieceClass::Ahl | VillagePieceClass::Ahc | VillagePieceClass::Ahh => {}
         _ => unreachable!("only supported Village factories reach constructor RNG"),
     }
 

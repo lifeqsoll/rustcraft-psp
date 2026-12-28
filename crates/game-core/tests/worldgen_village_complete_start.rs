@@ -4,7 +4,8 @@ use rustcraft_core::worldgen::village::{
     generate_village_start_plan,
 };
 
-const JAVA_TRACE: &str = include_str!("fixtures/mc152-village-complete-start-v1.tsv");
+const JAVA_TRACE_1522013: &str = include_str!("fixtures/mc152-village-complete-start-v1.tsv");
+const JAVA_TRACE_2434: &str = include_str!("fixtures/mc152-village-complete-start-v2.tsv");
 
 #[derive(Clone, Copy)]
 struct BiomeQuery {
@@ -32,7 +33,7 @@ struct Trace {
     following_long: i64,
 }
 
-fn parse_trace() -> Trace {
+fn parse_trace(java_trace: &str) -> Trace {
     let mut trace = Trace {
         world_seed: 0,
         source_chunk: ChunkPos::new(0, 0),
@@ -51,7 +52,7 @@ fn parse_trace() -> Trace {
         following_long: 0,
     };
 
-    for line in JAVA_TRACE
+    for line in java_trace
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
@@ -142,11 +143,10 @@ fn piece_class(piece: VillageStartPlanPiece) -> (&'static str, i32, i32, Village
     }
 }
 
-#[test]
-fn village_start_plan_matches_the_complete_java_152_trace() {
-    let trace = parse_trace();
-    assert_eq!(trace.biome_queries.len(), 6);
-    assert_eq!(trace.pieces.len(), 20);
+fn assert_start_matches_java_trace(java_trace: &str) {
+    let trace = parse_trace(java_trace);
+    assert!(!trace.biome_queries.is_empty());
+    assert!(!trace.pieces.is_empty());
 
     let mut query_index = 0;
     let mut plan = generate_village_start_plan(
@@ -178,4 +178,14 @@ fn village_start_plan_matches_the_complete_java_152_trace() {
 
     assert_eq!(plan.bounds, trace.aligned_bounds);
     assert_eq!(plan.final_random.next_long(), trace.following_long);
+}
+
+#[test]
+fn village_start_plan_matches_seed_1522013_size_zero_java_trace() {
+    assert_start_matches_java_trace(JAVA_TRACE_1522013);
+}
+
+#[test]
+fn village_start_plan_matches_seed_2434_size_zero_java_trace() {
+    assert_start_matches_java_trace(JAVA_TRACE_2434);
 }

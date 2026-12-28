@@ -1,5 +1,21 @@
 # RustCraft PSP status
 
+## 2026-12-28 Village start planner — second Java vector
+
+Extended the detached Java 1.5.2 Village start planner comparison with a
+second size-zero oracle vector: world seed `2434`, source `(-80, 3)`. Rust
+matches all 24 pieces, eight direct biome queries, aligned aggregate bounds,
+and the complete 172-call `Random.next(bits)` trace through the following
+`nextLong`. This vector selected the `ahh` factory; its 9×7×11 bounds and
+constructor RNG behavior are now exercised by the graph fixture. The existing
+seed-`1522013` vector remains covered.
+
+The focused planner test, full workspace tests, strict Clippy, formatting,
+diff hygiene, and `rustcraft-core` PSP release check passed. The fixture and
+oracle provenance are recorded in the private run manifest. This is detached
+host/oracle evidence only: Village blocks are not placed by runtime population,
+and this change did not produce an EBOOT or receive PPSSPP/PSP validation.
+
 ## 2026-12-09 Village root and initial roads
 
 Added a detached geometry slice that consumes the verified Village start
