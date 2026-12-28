@@ -1248,10 +1248,7 @@ fn replace_with_backup<S: Storage>(
     sync_published_file(storage, primary_path)
 }
 
-fn sync_published_file<S: Storage>(
-    storage: &mut S,
-    path: &str,
-) -> Result<(), WorldDirectoryError> {
+fn sync_published_file<S: Storage>(storage: &mut S, path: &str) -> Result<(), WorldDirectoryError> {
     let file = storage.open(path, OpenOptions::READ)?;
     let flush = storage.flush(file);
     let close = storage.close(file);

@@ -170,7 +170,11 @@ impl Storage for HostStorage {
             *remaining -= 1;
             if *remaining == 0 {
                 self.flushes_until_failure = None;
-                return Err(PlatformError::new(Operation::Flush, ErrorKind::Backend, -77));
+                return Err(PlatformError::new(
+                    Operation::Flush,
+                    ErrorKind::Backend,
+                    -77,
+                ));
             }
         }
         self.files
@@ -883,7 +887,10 @@ fn generated_chunk_document_saves_and_reloads_through_world_directory_paths() {
     let region_paths = paths.region_paths(RegionPos::new(0, 0)).unwrap();
     assert!(!temp.0.join(region_paths.journal()).exists());
     let initial_header = fs::read(temp.0.join(region_paths.file())).unwrap();
-    assert_eq!(initial_header.len(), rustcraft_save_anvil::REGION_HEADER_BYTES);
+    assert_eq!(
+        initial_header.len(),
+        rustcraft_save_anvil::REGION_HEADER_BYTES
+    );
     assert!(initial_header.iter().all(|&byte| byte == 0));
 
     paths
