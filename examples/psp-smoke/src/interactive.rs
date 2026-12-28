@@ -3,7 +3,15 @@
 use crate::mesh_edit_queue::{MeshLightmapSnapshot, pending_mesh_should_yield_to_edit};
 use crate::render_layer_mode::RenderLayerMode;
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::{fmt, fmt::Write, sync::atomic::{AtomicI32, Ordering}};
+use core::{
+    fmt,
+    fmt::Write,
+    sync::atomic::{AtomicI32, Ordering},
+};
+
+#[path = "hud_text.rs"]
+mod hud_text;
+use self::hud_text::{HudText, HudTextError};
 
 use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, PlayerActionEdge, SemanticButton,
@@ -8555,56 +8563,6 @@ impl fmt::Display for FixedTenths {
     }
 }
 
-struct HudText {
-    lines: [[u8; 48]; 11],
-    lengths: [u8; 11],
-    count: usize,
-}
-
-impl HudText {
-    fn new() -> Self {
-        Self {
-            lines: [[b' '; 48]; 11],
-            lengths: [0; 11],
-            count: 0,
-        }
-    }
-
-    fn push(&mut self, arguments: fmt::Arguments<'_>) -> PlatformResult<()> {
-        let line = self
-            .lines
-            .get_mut(self.count)
-            .ok_or_else(|| invalid_error(Operation::Render))?;
-        let mut writer = FixedWriter {
-            bytes: line,
-            len: 0,
-        };
-        writer
-            .write_fmt(arguments)
-            .map_err(|_| invalid_error(Operation::Render))?;
-        self.lengths[self.count] = writer.len as u8;
-        self.count += 1;
-        Ok(())
-    }
-}
-
-struct FixedWriter<'a> {
-    bytes: &'a mut [u8],
-    len: usize,
-}
-
-impl fmt::Write for FixedWriter<'_> {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
-        let end = self.len.checked_add(value.len()).ok_or(fmt::Error)?;
-        if end > self.bytes.len() || !value.is_ascii() {
-            return Err(fmt::Error);
-        }
-        self.bytes[self.len..end].copy_from_slice(value.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
 fn build_hud_vertices(text: &HudText) -> PlatformResult<Vec<RenderVertex>> {
     build_hud_vertices_with_crosshair(text, true)
 }
@@ -9049,14 +9007,13 @@ fn build_hud_vertices_at(
     vertices
         .try_reserve_exact(8192)
         .map_err(|_| allocation_error())?;
-    let max_chars = text.lengths[..text.count]
-        .iter()
-        .copied()
+    let max_chars = (0..text.line_count())
+        .map(|index| text.line(index).len())
         .max()
-        .unwrap_or(0) as usize;
-    if text.count != 0 {
+        .unwrap_or(0);
+    if text.line_count() != 0 {
         let width = (max_chars * 8 + 16).min(460) as f32;
-        let height = (text.count * 12 + 16) as f32;
+        let height = (text.line_count() * 12 + 16) as f32;
         append_rect(
             &mut vertices,
             4.0,
@@ -9067,8 +9024,8 @@ fn build_hud_vertices_at(
             rgba(24, 31, 42, 236),
         );
     }
-    for line_index in 0..text.count {
-        let bytes = &text.lines[line_index][..usize::from(text.lengths[line_index])];
+    for line_index in 0..text.line_count() {
+        let bytes = text.line(line_index);
         for (char_index, character) in bytes.iter().copied().enumerate() {
             let rows = glyph_rows(character.to_ascii_uppercase());
             for (row, bits) in rows.into_iter().enumerate() {
@@ -9991,4 +9948,10 @@ fn invalid_error(operation: Operation) -> PlatformError {
         rustcraft_platform_api::ErrorKind::InvalidValue,
         0,
     )
+}
+
+impl From<HudTextError> for PlatformError {
+    fn from(_error: HudTextError) -> Self {
+        invalid_error(Operation::Render)
+    }
 }
