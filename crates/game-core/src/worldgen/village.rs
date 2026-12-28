@@ -213,6 +213,171 @@ pub struct VillageRoadExpansion {
     pub roads_added: Vec<VillageStartPiece>,
 }
 
+/// A root, road, or selected component in Java's Village start insertion order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VillageStartPlanPiece {
+    /// Root or road added to the structure start.
+    Start(VillageStartPiece),
+    /// Building or fallback component added while expanding a road.
+    Expanded(VillageExpandedPiece),
+}
+
+/// Complete detached Village start graph after Java height alignment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VillageStartPlan {
+    /// Every piece in original structure-start insertion order.
+    pub pieces: Vec<VillageStartPlanPiece>,
+    /// Aligned aggregate bounds enclosing every accepted piece.
+    pub bounds: VillageBounds,
+    /// Shared StructureStart vertical alignment result.
+    pub alignment: VillageStartAlignment,
+    /// Java random stream after all start construction and alignment draws.
+    pub final_random: JavaRandom,
+}
+
+/// An unsupported or invalid state while composing the detached Village start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VillageStartPlanError {
+    /// Java-compatible RNG rejected a bound during start construction.
+    Random(JavaRandomError),
+    /// A road expansion selected a factory that this scoped implementation cannot build.
+    Expansion(VillageRoadExpansionError),
+    /// Root geometry was missing from an otherwise successful geometry build.
+    MissingRoot,
+    /// The pending-component queue cannot be represented by Java's i32 list size.
+    InvalidPendingQueueSize,
+}
+
+impl From<JavaRandomError> for VillageStartPlanError {
+    fn from(error: JavaRandomError) -> Self {
+        Self::Random(error)
+    }
+}
+
+impl From<VillageRoadExpansionError> for VillageStartPlanError {
+    fn from(error: VillageRoadExpansionError) -> Self {
+        Self::Expansion(error)
+    }
+}
+
+/// Builds the detached 1.5.2 Village start graph, then applies StructureStart alignment.
+///
+/// Biome results are supplied in the exact order requested by the root roads and
+/// branch roads. The function publishes a result only after every road expansion
+/// succeeds; unsupported component factories return an error without exposing a
+/// partial plan. It does not place blocks, mutate a world, or run population.
+pub fn generate_village_start_plan<BiomeAllowed>(
+    world_seed: i64,
+    source_chunk: ChunkPos,
+    size: i32,
+    mut biome_allowed: BiomeAllowed,
+) -> Result<VillageStartPlan, VillageStartPlanError>
+where
+    BiomeAllowed: FnMut(i32, i32, i32) -> bool,
+{
+    let mut bootstrap = village_start_bootstrap(world_seed, source_chunk.x, source_chunk.z, size)?;
+    let geometry = village_start_geometry(source_chunk, &mut bootstrap, &mut biome_allowed)?;
+    let root_bounds = geometry
+        .pieces
+        .iter()
+        .find(|piece| piece.kind == VillageStartPieceKind::Root)
+        .map(|piece| piece.bounds)
+        .ok_or(VillageStartPlanError::MissingRoot)?;
+
+    let mut pieces: Vec<_> = geometry
+        .pieces
+        .iter()
+        .copied()
+        .map(VillageStartPlanPiece::Start)
+        .collect();
+    let mut road_queue: Vec<_> = geometry
+        .pieces
+        .iter()
+        .copied()
+        .filter(|piece| piece.kind == VillageStartPieceKind::Road)
+        .collect();
+    let mut occupied_bounds: Vec<_> = geometry.pieces.iter().map(|piece| piece.bounds).collect();
+    let mut previous_piece = None;
+
+    while let Some(expansion) = expand_village_road_once(
+        &mut road_queue,
+        &mut occupied_bounds,
+        root_bounds,
+        &mut bootstrap,
+        &mut previous_piece,
+        &mut biome_allowed,
+    )? {
+        pieces.extend(
+            expansion
+                .children
+                .into_iter()
+                .map(VillageStartPlanPiece::Expanded),
+        );
+        pieces.extend(
+            expansion
+                .roads_added
+                .into_iter()
+                .map(VillageStartPlanPiece::Start),
+        );
+    }
+
+    // `aha.<init>` drains the second `ahm.i` list only after the road list
+    // (`ahm.j`) is empty. The concrete building pieces in this scoped graph
+    // inherit StructureComponent's no-op expansion method, but Java still
+    // consumes one nextInt(list.len()) while removing each pending entry.
+    let pending_component_count = pieces
+        .iter()
+        .filter(|piece| matches!(piece, VillageStartPlanPiece::Expanded(_)))
+        .count();
+    let pending_component_count = i32::try_from(pending_component_count)
+        .map_err(|_| VillageStartPlanError::InvalidPendingQueueSize)?;
+    for pending_size in (1..=pending_component_count).rev() {
+        bootstrap.random.next_int_bound(pending_size)?;
+    }
+
+    let mut aligned_bounds = pieces
+        .first()
+        .copied()
+        .map(plan_piece_bounds)
+        .ok_or(VillageStartPlanError::MissingRoot)?;
+    for piece in pieces.iter().skip(1).copied() {
+        let piece_bounds = plan_piece_bounds(piece);
+        aligned_bounds.min_x = aligned_bounds.min_x.min(piece_bounds.min_x);
+        aligned_bounds.min_y = aligned_bounds.min_y.min(piece_bounds.min_y);
+        aligned_bounds.min_z = aligned_bounds.min_z.min(piece_bounds.min_z);
+        aligned_bounds.max_x = aligned_bounds.max_x.max(piece_bounds.max_x);
+        aligned_bounds.max_y = aligned_bounds.max_y.max(piece_bounds.max_y);
+        aligned_bounds.max_z = aligned_bounds.max_z.max(piece_bounds.max_z);
+    }
+    let alignment = align_village_start_bounds(
+        &mut aligned_bounds,
+        pieces.iter_mut().map(plan_piece_bounds_mut),
+        &mut bootstrap.random,
+        10,
+    )?;
+
+    Ok(VillageStartPlan {
+        pieces,
+        bounds: aligned_bounds,
+        alignment,
+        final_random: bootstrap.random,
+    })
+}
+
+fn plan_piece_bounds(piece: VillageStartPlanPiece) -> VillageBounds {
+    match piece {
+        VillageStartPlanPiece::Start(start) => start.bounds,
+        VillageStartPlanPiece::Expanded(expanded) => expanded.bounds,
+    }
+}
+
+fn plan_piece_bounds_mut(piece: &mut VillageStartPlanPiece) -> &mut VillageBounds {
+    match piece {
+        VillageStartPlanPiece::Start(start) => &mut start.bounds,
+        VillageStartPlanPiece::Expanded(expanded) => &mut expanded.bounds,
+    }
+}
+
 /// A Java Village component factory not yet represented by this scoped slice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VillageRoadExpansionError {
