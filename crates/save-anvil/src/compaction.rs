@@ -41,7 +41,8 @@ impl From<RegionError> for CompactionError {
 /// the image, and compares the source file with the snapshot again immediately
 /// before swapping. Only fixed 4 KiB buffers plus the two 4 KiB header tables
 /// are used for output; there is no second region-sized allocation. Live chunk
-/// compression bytes and timestamps are preserved. Callers must serialize all
+/// compression bytes and timestamps are preserved. The three paths must also
+/// differ on FAT, where ASCII case is ignored. Callers must serialize all
 /// operations on this region and resolve any active chunk-write journal first.
 ///
 /// On error, call [`recover_region_compaction`] before using this region. An
@@ -401,9 +402,9 @@ fn validate_paths(
     if region_path.is_empty()
         || temp_path.is_empty()
         || backup_path.is_empty()
-        || region_path == temp_path
-        || region_path == backup_path
-        || temp_path == backup_path
+        || region_path.eq_ignore_ascii_case(temp_path)
+        || region_path.eq_ignore_ascii_case(backup_path)
+        || temp_path.eq_ignore_ascii_case(backup_path)
         || parent_path(region_path) != parent_path(temp_path)
         || parent_path(region_path) != parent_path(backup_path)
     {
