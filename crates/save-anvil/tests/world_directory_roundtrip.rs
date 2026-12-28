@@ -63,6 +63,7 @@ impl Drop for TempWorld {
 
 struct HostStorage {
     root: PathBuf,
+    uppercase_listing: bool,
     files: Vec<Option<FsFile>>,
     directories: Vec<Option<fs::ReadDir>>,
 }
@@ -71,6 +72,7 @@ impl HostStorage {
     fn new(root: &std::path::Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            uppercase_listing: false,
             files: Vec::new(),
             directories: Vec::new(),
         }
@@ -94,6 +96,14 @@ impl HostStorage {
 }
 
 impl Storage for HostStorage {
+    fn matches_entry(&self, listed: &[u8], requested: &[u8]) -> bool {
+        if self.uppercase_listing {
+            listed.eq_ignore_ascii_case(requested)
+        } else {
+            listed == requested
+        }
+    }
+
     type File = usize;
     type Directory = usize;
 
@@ -193,7 +203,11 @@ impl Storage for HostStorage {
         let item = item.map_err(|error| Self::io_error(Operation::ReadDirectory, error))?;
         let name = item.file_name();
         let name = name.to_string_lossy();
-        entry.set_name(name.as_bytes())?;
+        if self.uppercase_listing {
+            entry.set_name(name.to_ascii_uppercase().as_bytes())?;
+        } else {
+            entry.set_name(name.as_bytes())?;
+        }
         entry.is_directory = item
             .file_type()
             .map_err(|error| Self::io_error(Operation::ReadDirectory, error))?
@@ -1154,6 +1168,23 @@ fn world_directory_initializes_once_and_reuses_its_saved_seed() {
 }
 
 #[test]
+fn creative_world_catalog_scan_creates_missing_parent_and_returns_empty_slots() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let catalog = CreativeWorldCatalog::new("RustCraft").unwrap();
+
+    let worlds = catalog.scan(&mut storage).unwrap();
+
+    assert_eq!(
+        worlds.first_free(),
+        Some(CreativeWorldSlot::new(0).unwrap())
+    );
+    assert!(!worlds.contains(CreativeWorldSlot::new(0).unwrap()));
+    assert!(temp.0.join("RustCraft").is_dir());
+    assert!(!temp.0.join("RustCraft/CREATIVE").exists());
+}
+
+#[test]
 fn creative_world_catalog_preserves_legacy_path_and_discovers_only_slot_directories() {
     let temp = TempWorld::create();
     fs::create_dir(temp.0.join("RustCraft")).unwrap();
@@ -1962,4 +1993,186 @@ fn chunk_position(document: &rustcraft_save_anvil::NamedTag) -> ChunkPos {
         other => panic!("unexpected zPos tag: {other:?}"),
     };
     ChunkPos::new(x, z)
+}
+
+#[test]
+fn startup_reads_world_spawn_independently_of_saved_player() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let mut data = world_data(Vec::new());
+    data.spawn_x = -17;
+    data.spawn_y = 76;
+    data.spawn_z = 535;
+    data.time = 1234;
+    paths
+        .save_world_data(
+            &mut storage,
+            data,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    let player = LegacyPlayerSaveState {
+        motion: LegacyPlayerMotionState {
+            position: [-512.25, 82.0, 512.5],
+            motion: [0.0; 3],
+            rotation: [0.0; 2],
+            on_ground: false,
+            fall_distance: 0.0,
+        },
+        inventory: None,
+    };
+    paths
+        .save_player_state(
+            &mut storage,
+            "RustCraft",
+            player,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    drop(storage);
+    let mut storage = HostStorage::new(&temp.0);
+    let saved = paths
+        .load_player_state(
+            &mut storage,
+            "RustCraft",
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap()
+        .unwrap();
+    let [x, _, z] = saved.motion.position;
+    let mut loads = [ChunkPos::new(0, 0); 25];
+    let center = ChunkWindow::new(2)
+        .unwrap()
+        .plan_startup(x, z, &mut loads)
+        .unwrap();
+    assert_eq!(center, ChunkPos::new(-33, 32));
+    assert_eq!(loads[12], center);
+    assert!(!loads.contains(&ChunkPos::new(0, 0)));
+    let (clock, spawn) = paths
+        .load_world_time_and_spawn(&mut storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        .unwrap();
+    assert_eq!(spawn, Some([-17, 76, 535]));
+    assert_eq!(clock.time, 1234);
+}
+
+#[test]
+fn startup_rejects_partial_spawn_and_recovers_only_a_matching_snapshot() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    let limits = NbtLimits::DEFAULT;
+    let compression = CompressionLimits::DEFAULT;
+    let record = build_legacy_level_dat(world_data(Vec::new()), limits, compression).unwrap();
+    let mut raw = decompress(&record, CompressionKind::Gzip, compression).unwrap();
+    let offset = raw.windows(6).position(|name| name == b"SpawnZ").unwrap();
+    raw[offset + 5] = b'X'; // Duplicate X and missing Z, still well-formed NBT.
+    let partial = compress(&raw, CompressionKind::Gzip, compression).unwrap();
+    let primary = temp.0.join(paths.level_dat());
+    std::fs::write(&primary, &partial).unwrap();
+    assert!(
+        paths
+            .load_world_startup(&mut storage, 3, limits, compression)
+            .is_err()
+    );
+    let mut old = world_data(Vec::new());
+    old.seed = 42;
+    old.spawn_x = -513;
+    old.time = 901;
+    let backup = temp.0.join(paths.level_dat_old());
+    let write_backup = |data| {
+        std::fs::write(
+            &backup,
+            build_legacy_level_dat(data, limits, compression).unwrap(),
+        )
+        .unwrap()
+    };
+    write_backup(old.clone());
+    assert!(
+        paths
+            .load_world_startup(&mut storage, 3, limits, compression)
+            .is_err()
+    );
+    old.seed = 3;
+    write_backup(old);
+    let mut startup = paths
+        .load_world_startup(&mut storage, 3, limits, compression)
+        .unwrap();
+    assert!(startup.recovered());
+    assert_eq!(startup.time.time, 901);
+    assert_eq!(startup.spawn, [-513, 65, 0]);
+    assert_eq!(std::fs::read(&primary).unwrap(), partial);
+    let good = std::fs::read(&backup).unwrap();
+    let invalid = primary.with_file_name("level.dat.invalid");
+    std::fs::write(&invalid, b"previous damage").unwrap();
+    let mut save = || {
+        startup.save(
+            &paths,
+            &mut storage,
+            world_data(Vec::new()),
+            limits,
+            compression,
+        )
+    };
+    assert!(save().is_err());
+    assert_eq!(std::fs::read(&invalid).unwrap(), b"previous damage");
+    assert_eq!(std::fs::read(&primary).unwrap(), partial);
+    std::fs::remove_file(&invalid).unwrap();
+    save().unwrap();
+    assert!(!startup.recovered());
+    assert_eq!(std::fs::read(&invalid).unwrap(), partial);
+    assert_eq!(std::fs::read(&backup).unwrap(), good);
+    assert_eq!(std::fs::read(&primary).unwrap(), record);
+    let loaded = paths
+        .load_world_startup(&mut storage, 3, limits, compression)
+        .unwrap();
+    assert!(!loaded.recovered());
+    assert_eq!((loaded.time.time, loaded.spawn), (17, [0, 65, 0]));
+    startup
+        .save(
+            &paths,
+            &mut storage,
+            world_data(Vec::new()),
+            limits,
+            compression,
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), record);
+}
+
+#[test]
+fn short_fat_names_in_directory_listing_still_rotate_level_dat() {
+    let temp = TempWorld::create();
+    let mut storage = HostStorage::new(&temp.0);
+    let paths = LegacyWorldPaths::new("CREATIVE").unwrap();
+    paths.create_layout(&mut storage).unwrap();
+    storage.uppercase_listing = true;
+    for time in [1, 2, 3] {
+        let mut data = world_data(Vec::new());
+        data.time = time;
+        paths
+            .save_world_data(
+                &mut storage,
+                data,
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
+            .unwrap();
+    }
+    std::fs::remove_file(temp.0.join(paths.level_dat())).unwrap();
+    let backup = paths
+        .load_world_startup(
+            &mut storage,
+            3,
+            NbtLimits::DEFAULT,
+            CompressionLimits::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(backup.time.time, 2);
+    assert!(backup.recovered());
 }

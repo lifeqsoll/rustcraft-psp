@@ -43,6 +43,7 @@ pub use chunk_nbt::{
     ChunkEditWriteError, ChunkNbtBuildError, ChunkNbtRewriteError, LegacyChunkNbtMetadata,
     LegacyScheduledBlockTick, LegacySectionLightArrays, build_legacy_chunk_nbt,
     prepare_legacy_chunk_edit_write, rewrite_legacy_chunk_blocks_preserving_fields,
+    rewrite_runtime_chunk, rewrite_runtime_chunk_with_fluid_ticks,
 };
 pub use chunk_save::{
     ChunkSaveError, commit_chunk_block_edit, commit_chunk_block_edit_from_storage,
@@ -86,7 +87,7 @@ pub use transaction::{
 };
 pub use world_directory::{
     CreativeWorldCatalog, CreativeWorldSlot, CreativeWorldSlots, LegacyRegionPaths,
-    LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError,
+    LegacyWorldOpen, LegacyWorldPaths, WorldDirectoryError, WorldFileReadError, WorldStartup,
 };
 pub use world_metadata::{
     LegacyWorldData, LegacyWorldTime, WorldMetadataBuildError, build_legacy_level_dat,

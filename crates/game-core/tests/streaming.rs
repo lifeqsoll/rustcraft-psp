@@ -1057,3 +1057,29 @@ fn failed_dirty_chunk_save_keeps_transition_uncommitted_until_retry_succeeds() {
     assert_eq!(transition.committed_center(), target);
     assert_eq!(chunks.position(target_handle), Ok(target));
 }
+
+#[test]
+fn startup_window_follows_saved_feet_across_signed_region_boundaries() {
+    let window = ChunkWindow::new(2).unwrap();
+    let mut loads = [ChunkPos::new(0, 0); 25];
+    for (x, z, expected) in [
+        (-512.01, 512.0, ChunkPos::new(-33, 32)),
+        (511.99, -0.01, ChunkPos::new(31, -1)),
+        (0.5, 0.5, ChunkPos::new(0, 0)),
+    ] {
+        let center = window.plan_startup(x, z, &mut loads).unwrap();
+        assert_eq!(center, expected);
+        for (i, p) in loads.iter().enumerate() {
+            assert_eq!(
+                *p,
+                ChunkPos::new(expected.x + i as i32 % 5 - 2, expected.z + i as i32 / 5 - 2)
+            );
+        }
+    }
+    for bad in [f64::NAN, f64::INFINITY, i32::MAX as f64, i32::MIN as f64] {
+        assert_eq!(
+            window.plan_startup(bad, 0.0, &mut loads),
+            Err(ChunkWindowError::CoordinateOverflow)
+        );
+    }
+}

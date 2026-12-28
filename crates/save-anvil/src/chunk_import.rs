@@ -7,8 +7,8 @@ use rustcraft_core::chunks::{CHUNK_HEIGHT, ChunkError, ChunkHandle, ChunkLifecyc
 use rustcraft_core::world::{BlockPos, ChunkPos};
 
 use crate::{
-    CompressionError, CompressionLimits, NamedTag, NbtError, NbtLimits, RegionError, RegionFile,
-    RegionLimits, Tag, TagType, decode, decompress,
+    CompressionError, CompressionLimits, LegacyScheduledBlockTick, NamedTag, NbtError, NbtLimits,
+    RegionError, RegionFile, RegionLimits, Tag, TagType, decode, decompress,
 };
 
 const SECTION_BLOCKS: usize = 4096;
@@ -35,6 +35,7 @@ pub enum ChunkSchemaError {
     WrongFieldType,
     CoordinateMismatch,
     SectionsNotCompoundList,
+    InvalidTileTicks,
     TooManySections,
     AllocationFailed,
     InvalidSectionY,
@@ -89,13 +90,16 @@ impl From<ChunkError> for ChunkImportError {
 
 /// Summary of one imported chunk. Its lifecycle is `Lighting`; the caller must
 /// run the normal mesh and ready transitions before world queries can see it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChunkImportReport {
     pub handle: ChunkHandle,
     pub position: ChunkPos,
     pub section_count: u8,
     pub non_air_blocks: u32,
     pub sections_with_add: u8,
+    /// Flowing water/lava callbacks from `Level/TileTicks`. Delays remain
+    /// relative to the source world time, as stored in the 1.5.2 NBT record.
+    pub fluid_ticks: Vec<LegacyScheduledBlockTick>,
 }
 
 struct SectionData<'a> {
@@ -121,6 +125,7 @@ pub fn import_region_chunk(
 ) -> Result<ChunkImportReport, ChunkImportError> {
     let root = decode_region_chunk(region_bytes, position)?;
     let sections = parse_chunk_schema(&root, position)?;
+    let fluid_ticks = parse_pending_fluid_ticks(&root)?;
 
     let handle = chunks.request_chunk(position)?;
     chunks.begin_chunk_load(handle)?;
@@ -176,7 +181,77 @@ pub fn import_region_chunk(
         section_count: sections.len() as u8,
         non_air_blocks,
         sections_with_add,
+        fluid_ticks,
     })
+}
+
+fn parse_pending_fluid_ticks(
+    root: &NamedTag,
+) -> Result<Vec<LegacyScheduledBlockTick>, ChunkSchemaError> {
+    let Tag::Compound(root_fields) = &root.payload else {
+        return Err(ChunkSchemaError::RootNotCompound);
+    };
+    let level = unique_field(root_fields, "Level")?.ok_or(ChunkSchemaError::MissingLevel)?;
+    let Tag::Compound(level_fields) = level else {
+        return Err(ChunkSchemaError::LevelNotCompound);
+    };
+    let Some(Tag::List {
+        element_type,
+        values,
+    }) = unique_field(level_fields, "TileTicks")?
+    else {
+        return Ok(Vec::new());
+    };
+    // NBTTagCompound.getTagList(name, TAG_Compound) in 1.5.2 returns an
+    // empty list when the field is absent or has a different element type.
+    if *element_type != TagType::Compound {
+        return Ok(Vec::new());
+    }
+
+    let mut pending = Vec::new();
+    for value in values {
+        let Tag::Compound(fields) = value else {
+            return Err(ChunkSchemaError::InvalidTileTicks);
+        };
+        let block_id = java_nbt_int_or_zero(fields, "i");
+        if !matches!(block_id, 8 | 10) {
+            continue;
+        }
+        pending
+            .try_reserve(1)
+            .map_err(|_| ChunkSchemaError::AllocationFailed)?;
+        pending.push(LegacyScheduledBlockTick {
+            block_id,
+            position: BlockPos::new(
+                java_nbt_int_or_zero(fields, "x"),
+                java_nbt_int_or_zero(fields, "y"),
+                java_nbt_int_or_zero(fields, "z"),
+            ),
+            delay: java_nbt_int_or_zero(fields, "t"),
+            priority: java_nbt_int_or_zero(fields, "p"),
+        });
+    }
+    Ok(pending)
+}
+
+/// Legacy `NBTTagCompound.getInteger` returns zero for an absent or non-int
+/// field; keep that behavior for scheduled tick decoding.
+fn java_nbt_int_or_zero(fields: &[crate::NamedTag], name: &str) -> i32 {
+    fields
+        .iter()
+        .find(|field| {
+            field
+                .name
+                .as_utf16()
+                .iter()
+                .copied()
+                .eq(name.encode_utf16())
+        })
+        .and_then(|field| match &field.payload {
+            Tag::Int(value) => Some(*value),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 fn decode_region_chunk(

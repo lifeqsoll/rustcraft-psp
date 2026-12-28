@@ -171,238 +171,67 @@ pub fn generate_standard_ore_stage<A: OreBlockAccess>(
     chunk_z: i32,
     terrain: &A,
 ) -> Result<OrePopulationGeneration, OreVeinError> {
-    let origin_x = chunk_x.wrapping_mul(16);
-    let origin_z = chunk_z.wrapping_mul(16);
-    let mut generated = OrePopulationGeneration {
+    let mut stage = OrePopulationGeneration {
         attempted_veins: 0,
         writes: Vec::new(),
     };
-
-    place_linear_veins(
-        math,
-        random,
-        terrain,
-        &mut generated,
-        origin_x,
-        origin_z,
-        20,
-        3,
-        32,
-        0,
-        128,
-    )?;
-    place_linear_veins(
-        math,
-        random,
-        terrain,
-        &mut generated,
-        origin_x,
-        origin_z,
-        10,
-        13,
-        32,
-        0,
-        128,
-    )?;
-    place_linear_veins(
-        math,
-        random,
-        terrain,
-        &mut generated,
-        origin_x,
-        origin_z,
-        20,
-        16,
-        16,
-        0,
-        128,
-    )?;
-    place_linear_veins(
-        math,
-        random,
-        terrain,
-        &mut generated,
-        origin_x,
-        origin_z,
-        20,
-        15,
-        8,
-        0,
-        64,
-    )?;
-    place_linear_veins(
-        math,
-        random,
-        terrain,
-        &mut generated,
-        origin_x,
-        origin_z,
-        2,
-        14,
-        8,
-        0,
-        32,
-    )?;
-    place_linear_veins(
-        math,
-        random,
-        terrain,
-        &mut generated,
-        origin_x,
-        origin_z,
-        8,
-        73,
-        7,
-        0,
-        16,
-    )?;
-    place_linear_veins(
-        math,
-        random,
-        terrain,
-        &mut generated,
-        origin_x,
-        origin_z,
-        1,
-        56,
-        7,
-        0,
-        16,
-    )?;
-    place_triangular_veins(
-        math,
-        random,
-        terrain,
-        &mut generated,
-        origin_x,
-        origin_z,
-        1,
-        21,
-        6,
-        16,
-        16,
-    )?;
-
-    Ok(generated)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn place_linear_veins<A: OreBlockAccess>(
-    math: &LegacyOverworldCarver,
-    random: &mut JavaRandom,
-    terrain: &A,
-    stage: &mut OrePopulationGeneration,
-    origin_x: i32,
-    origin_z: i32,
-    attempts: u8,
-    block_id: u8,
-    vein_size: u8,
-    min_y: i32,
-    max_y: i32,
-) -> Result<(), OreVeinError> {
-    for _ in 0..attempts {
-        let x = origin_x.wrapping_add(
-            random
-                .next_int_bound(16)
-                .map_err(OreVeinError::JavaRandom)?,
-        );
-        let y = random
-            .next_int_bound(max_y - min_y)
-            .map_err(OreVeinError::JavaRandom)?
-            .wrapping_add(min_y);
-        let z = origin_z.wrapping_add(
-            random
-                .next_int_bound(16)
-                .map_err(OreVeinError::JavaRandom)?,
-        );
-        place_one_vein(
-            math,
-            random,
+    for attempt in 0..STANDARD_ORE_ATTEMPTS {
+        let overlay = OreOverlay {
             terrain,
-            stage,
-            block_id,
-            vein_size,
-            BlockPos::new(x, y, z),
-        )?;
+            writes: &stage.writes,
+        };
+        let vein = standard_ore_attempt(math, random, chunk_x, chunk_z, attempt, &overlay)?;
+        if stage.writes.len().saturating_add(vein.writes.len()) > MAX_ORE_STAGE_WRITES {
+            return Err(OreVeinError::WriteLimitExceeded);
+        }
+        stage
+            .writes
+            .try_reserve(vein.writes.len())
+            .map_err(|_| OreVeinError::AllocationFailed)?;
+        stage.writes.extend(vein.writes);
+        stage.attempted_veins = stage
+            .attempted_veins
+            .checked_add(1)
+            .ok_or(OreVeinError::WriteLimitExceeded)?;
     }
-    Ok(())
+    Ok(stage)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn place_triangular_veins<A: OreBlockAccess>(
-    math: &LegacyOverworldCarver,
-    random: &mut JavaRandom,
-    terrain: &A,
-    stage: &mut OrePopulationGeneration,
-    origin_x: i32,
-    origin_z: i32,
-    attempts: u8,
-    block_id: u8,
-    vein_size: u8,
-    center_y: i32,
-    y_range: i32,
-) -> Result<(), OreVeinError> {
-    for _ in 0..attempts {
-        let x = origin_x.wrapping_add(
-            random
-                .next_int_bound(16)
-                .map_err(OreVeinError::JavaRandom)?,
-        );
-        let y = random
-            .next_int_bound(y_range)
-            .map_err(OreVeinError::JavaRandom)?
-            .wrapping_add(
-                random
-                    .next_int_bound(y_range)
-                    .map_err(OreVeinError::JavaRandom)?,
-            )
-            .wrapping_add(center_y)
-            .wrapping_sub(y_range);
-        let z = origin_z.wrapping_add(
-            random
-                .next_int_bound(16)
-                .map_err(OreVeinError::JavaRandom)?,
-        );
-        place_one_vein(
-            math,
-            random,
-            terrain,
-            stage,
-            block_id,
-            vein_size,
-            BlockPos::new(x, y, z),
-        )?;
-    }
-    Ok(())
-}
+pub(super) const STANDARD_ORE_ATTEMPTS: usize = 82;
 
-fn place_one_vein<A: OreBlockAccess>(
+/// One step in the decorator's shared RNG stream. Lapis consumes two height
+/// draws between X and Z. The other groups have a uniform height from zero.
+pub(super) fn standard_ore_attempt<A: OreBlockAccess>(
     math: &LegacyOverworldCarver,
     random: &mut JavaRandom,
+    chunk_x: i32,
+    chunk_z: i32,
+    attempt: usize,
     terrain: &A,
-    stage: &mut OrePopulationGeneration,
-    block_id: u8,
-    vein_size: u8,
-    origin: BlockPos,
-) -> Result<(), OreVeinError> {
-    let overlay = OreOverlay {
-        terrain,
-        writes: &stage.writes,
+) -> Result<OreGeneration, OreVeinError> {
+    let (id, size, height) = match attempt {
+        0..=19 => (3, 32, 128),
+        20..=29 => (13, 32, 128),
+        30..=49 => (16, 16, 128),
+        50..=69 => (15, 8, 64),
+        70..=71 => (14, 8, 32),
+        72..=79 => (73, 7, 16),
+        80 => (56, 7, 16),
+        81 => (21, 6, 16),
+        _ => unreachable!("bounded standard ore attempt"),
     };
-    let vein = generate_ore_vein(math, block_id, vein_size, 1, random, origin, &overlay)?;
-    if stage.writes.len().saturating_add(vein.writes.len()) > MAX_ORE_STAGE_WRITES {
-        return Err(OreVeinError::WriteLimitExceeded);
+    let mut draw = |bound| {
+        random
+            .next_int_bound(bound)
+            .map_err(OreVeinError::JavaRandom)
+    };
+    let x = chunk_x.wrapping_mul(16).wrapping_add(draw(16)?);
+    let mut y = draw(height)?;
+    if id == 21 {
+        y += draw(height)?;
     }
-    stage
-        .writes
-        .try_reserve(vein.writes.len())
-        .map_err(|_| OreVeinError::AllocationFailed)?;
-    stage.writes.extend(vein.writes);
-    stage.attempted_veins = stage
-        .attempted_veins
-        .checked_add(1)
-        .ok_or(OreVeinError::WriteLimitExceeded)?;
-    Ok(())
+    let z = chunk_z.wrapping_mul(16).wrapping_add(draw(16)?);
+    generate_ore_vein(math, id, size, 1, random, BlockPos::new(x, y, z), terrain)
 }
 
 struct OreOverlay<'a, A> {

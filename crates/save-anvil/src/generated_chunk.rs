@@ -5,10 +5,10 @@ use rustcraft_core::chunks::SECTION_BLOCK_COUNT;
 use rustcraft_core::world::ChunkPos;
 
 use crate::{
-    ChunkNbtBuildError, LegacyBlockLightError, LegacyChunkBlockArrays, LegacyChunkNbtMetadata,
-    LegacySectionLightArrays, LegacySkylightChunk, LegacySkylightError, NamedTag, NbtLimits,
-    build_legacy_chunk_nbt, rebuild_legacy_block_light, rebuild_legacy_height_map,
-    rebuild_legacy_skylight_chunks,
+    ChunkNbtBuildError, LegacyBlockLightChunk, LegacyBlockLightError, LegacyChunkBlockArrays,
+    LegacyChunkNbtMetadata, LegacySectionLightArrays, LegacySkylightChunk, LegacySkylightError,
+    NamedTag, NbtLimits, build_legacy_chunk_nbt, rebuild_legacy_block_light_chunks,
+    rebuild_legacy_height_map, rebuild_legacy_skylight_chunks,
 };
 
 const MAX_GENERATED_CHUNKS: usize = 9;
@@ -90,10 +90,20 @@ pub fn build_legacy_generated_chunk_nbt(
                 sky_light: zeroed_bytes(NIBBLE_BYTES)?,
             });
         }
-        rebuild_legacy_block_light(&chunk.blocks, &mut sections)
-            .map_err(GeneratedChunkNbtError::BlockLight)?;
         lighting.push(sections);
     }
+
+    // Lava in carved terrain can illuminate a neighboring chunk before population.
+    let mut block_window = Vec::new();
+    block_window
+        .try_reserve_exact(chunks.len())
+        .map_err(|_| GeneratedChunkNbtError::AllocationFailed)?;
+    for (chunk, sections) in chunks.iter().zip(&mut lighting) {
+        block_window.push(LegacyBlockLightChunk::new(&chunk.blocks, sections));
+    }
+    rebuild_legacy_block_light_chunks(&mut block_window)
+        .map_err(GeneratedChunkNbtError::BlockLight)?;
+    drop(block_window);
 
     let mut skylight_window = Vec::new();
     skylight_window

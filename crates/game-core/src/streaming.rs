@@ -442,6 +442,29 @@ impl ChunkWindow {
         self.radius
     }
 
+    /// Fill the initial window around saved feet, keeping all block coordinates representable.
+    pub fn plan_startup(
+        self,
+        x: f64,
+        z: f64,
+        loads: &mut [ChunkPos],
+    ) -> Result<ChunkPos, ChunkWindowError> {
+        let axis = |value: f64| {
+            let block = libm::floor(value);
+            let margin = i32::from(self.radius) * 16;
+            if !block.is_finite()
+                || block < f64::from(i32::MIN + margin)
+                || block > f64::from(i32::MAX - margin)
+            {
+                return Err(ChunkWindowError::CoordinateOverflow);
+            }
+            Ok(block as i32)
+        };
+        let center = crate::world::BlockPos::new(axis(x)?, 0, axis(z)?).chunk();
+        self.plan(center, &[], loads, &mut [])?;
+        Ok(center)
+    }
+
     /// Returns whether a signed chunk coordinate is inside a centered window.
     pub fn contains(self, center: ChunkPos, position: ChunkPos) -> bool {
         within(center, self.radius, position)

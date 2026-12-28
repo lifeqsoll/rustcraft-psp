@@ -9,8 +9,8 @@ use rustcraft_core::{
     ActionStream, ActionStreamError, InputAction, PlayerActionEdge, SemanticButton,
     TickButtonInput, TickClock, TickClockError, WorldClock,
     block_interaction::{
-        PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH, break_chunk_block,
-        place_chunk_block, player_interaction_tick,
+        PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH,
+        player_interaction_tick, prepare_break_chunk_block, prepare_place_chunk_block,
     },
     blocks::{BlockState, LegacyBlockId},
     chunk_mesh::{
@@ -18,7 +18,8 @@ use rustcraft_core::{
         section_may_depend_on_block_edit,
     },
     chunks::{
-        BlockQuery, ChangedLightSections, ChunkError, ChunkHandle, ChunkLifecycle, ChunkStore,
+        BlockQuery, ChangedLightSections, ChunkBlockWrite, ChunkError, ChunkHandle,
+        ChunkLifecycle, ChunkStore,
         ChunkStoreConfig, DirtyLightScheduler, GenerationOutcome, LightChannel,
         LightSectionUpdate, block_edit_may_change_block_light,
         can_skip_block_light_rebuild_for_edit,
@@ -26,6 +27,11 @@ use rustcraft_core::{
     creative_world_menu::{CreativeWorldDecision, CreativeWorldMenu},
     debug_world::{ChunkBackedDebugScene, CollisionQueryError},
     dropped_items::{DroppedItemError, DroppedItemPool, PLAYER_DROP_PICKUP_DELAY_TICKS},
+    fluids::{
+        FluidCommitError, FluidTick, FluidTickQueue, FluidTickRequest, FlowError,
+        commit_fluid_block_batch, commit_fluid_tick_batch, fluid_tick_delay, flow_tick,
+        lava_contact, plan_fluid_change,
+    },
     gui_raster::{RgbaRect, merge_rgba8888_runs},
     inventory::{
         CREATIVE_CATALOG, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
@@ -72,13 +78,14 @@ use rustcraft_save_anvil::{
     CachedRegion, ChunkImportError, CompressionLimits, CreativeWorldCatalog, CreativeWorldSlot,
     CreativeWorldSlots, LegacyChunkBlockArrays, LegacyChunkNbtMetadata, LegacyPlayerInventory,
     LegacyPlayerItemStack, LegacyPlayerMotionState, LegacyPlayerSaveState, LegacyRegionPaths,
-    LegacySectionBlockArrays, LegacySectionLightArrays, LegacySkylightChunk, LegacyWorldData,
-    LegacyWorldPaths, LegacyWorldTime, NbtLimits, NbtString, RegionFile, RegionLimits,
-    RegionWriteJob, RegionWriteLimits, ResidentBlockLightError, ResidentBlockLightRebuild,
-    WorldDirectoryError, build_legacy_chunk_nbt, export_chunk_block_arrays,
+    LegacyScheduledBlockTick, LegacySectionBlockArrays, LegacySectionLightArrays,
+    LegacySkylightChunk, LegacyWorldData, LegacyWorldPaths, LegacyWorldTime, NbtLimits, NbtString,
+    RegionFile, RegionLimits, RegionWriteJob, RegionWriteLimits, ResidentBlockLightError,
+    ResidentBlockLightRebuild, WorldDirectoryError, build_legacy_chunk_nbt, export_chunk_block_arrays,
     export_chunk_light_arrays, import_region_chunk, legacy_152_block_light_properties,
     prepare_chunk_write, read_region_snapshot_recovering, rebuild_legacy_height_map,
     rebuild_legacy_skylight, rebuild_legacy_skylight_chunks, region_cache_hit, replace_region_cache,
+    rewrite_runtime_chunk_with_fluid_ticks,
 };
 #[cfg(feature = "diagnostic-long-log")]
 use rustcraft_save_anvil::prepare_chunk_write_with_timing;
@@ -96,6 +103,8 @@ const LIGHT_REBUILD_WORK_PER_FRAME: usize = 16_384;
 // A block edit can affect at most four chunks by two vertical sections with
 // the current radius-two mesh dependency rule.
 const MAX_EDIT_MESH_PRIORITY_SECTIONS: usize = 16;
+const MAX_FLUID_TICK_BLOCK_WRITES: usize = 35;
+const MAX_FLUID_TICK_REQUESTS: usize = 35;
 // Nearby sections can have expensive layers. Let all sections affected by an
 // edit consume extra work, and cap that extra frame time to keep input usable.
 const EDIT_MESH_Y_LAYERS_PER_FRAME: u8 = 1;
@@ -625,6 +634,8 @@ struct InteractiveWorld {
     pending_skylight_centers: [Option<ChunkPos>; RESIDENT_CHUNKS],
     failed_light_updates: [Option<FailedLightUpdate>; RESIDENT_CHUNKS],
     lightmap: [u32; 256],
+    fluid_ticks: FluidTickQueue,
+    simulation_tick: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -679,6 +690,7 @@ struct PendingLightRebuild {
 }
 
 struct GeneratedWorldSession {
+    startup: rustcraft_save_anvil::WorldStartup,
     paths: LegacyWorldPaths,
     seed: i64,
     world_time: WorldClock,
@@ -693,6 +705,7 @@ enum StreamFailure {
     RegionFile(PlatformError),
     Lighting(PlatformError),
     Import(ChunkImportError),
+    FluidQueue(PlatformError),
     Generation(TerrainGenerationError),
     ProtectedChunk(ChunkError),
     ChunkSave(PlatformError),
@@ -875,6 +888,7 @@ impl InteractiveWorld {
         chunk_handles
             .try_reserve_exact(RESIDENT_CHUNKS)
             .map_err(|_| allocation_error())?;
+        let mut fluid_ticks = FluidTickQueue::new().map_err(fluid_queue_error)?;
         log.line(storage, "startup,stage=chunk_store_ready");
         log.flush(storage);
         let window_radius = i32::from(CHUNK_WINDOW_RADIUS);
@@ -901,6 +915,7 @@ impl InteractiveWorld {
                 }
                 let report = import_region_chunk(&region_bytes, position, &mut chunks)
                     .map_err(|_| invalid_error(Operation::Read))?;
+                schedule_loaded_fluid_ticks(&mut fluid_ticks, &report.fluid_ticks, 0)?;
                 chunks
                     .advance_lifecycle(report.handle, ChunkLifecycle::MeshPending)
                     .map_err(chunk_error)?;
@@ -949,23 +964,25 @@ impl InteractiveWorld {
                 pending_skylight_centers: [None; RESIDENT_CHUNKS],
                 failed_light_updates: [None; RESIDENT_CHUNKS],
                 lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
+                fluid_ticks,
+                simulation_tick: 0,
             },
             spawn,
         ))
     }
 
     fn build_generated(
-        seed: i64,
-        day_time: i64,
-        weather: WorldWeather,
-        paths: LegacyWorldPaths,
+        session: &GeneratedWorldSession,
         storage: &mut PspStorage,
         heap: &mut HeapAccounting,
         log: &mut SessionLog,
         renderer: &mut HardwareRenderer,
         loading: &mut WorldLoadingScreen,
     ) -> PlatformResult<(Self, DVec3)> {
-        let center = ChunkPos::new(0, 0);
+        let seed = session.seed;
+        let paths = session.paths.clone();
+        let day_time = session.world_time.day_time();
+        let weather = session.world_weather;
         let window =
             ChunkWindow::new(CHUNK_WINDOW_RADIUS).map_err(|_| invalid_error(Operation::Memory))?;
         let mut chunks = ChunkStore::new(
@@ -982,6 +999,7 @@ impl InteractiveWorld {
         chunk_handles
             .try_reserve_exact(RESIDENT_CHUNKS)
             .map_err(|_| allocation_error())?;
+        let mut fluid_ticks = FluidTickQueue::new().map_err(fluid_queue_error)?;
         let mut generator =
             LegacyOverworldGenerator::new(seed, LegacyWorldType::Default).map_err(terrain_error)?;
         let mut region_cache = None;
@@ -990,145 +1008,155 @@ impl InteractiveWorld {
         loading.present(renderer, "terrain", 0, CHUNK_WINDOW_CHUNKS)?;
         log.line(storage, format_args!("generation,stage=begin,seed={seed}"));
         log.flush(storage);
-        let window_radius = i32::from(CHUNK_WINDOW_RADIUS);
-        for z_offset in -window_radius..=window_radius {
-            for x_offset in -window_radius..=window_radius {
-                let position = ChunkPos::new(x_offset, z_offset);
-                log.line(
+        let [spawn_x, spawn_y, spawn_z] = session.startup.spawn;
+        let [x, _, z] = session.player.map_or(
+            [f64::from(spawn_x), f64::from(spawn_y), f64::from(spawn_z)],
+            |player| player.motion.position,
+        );
+        let mut positions = [ChunkPos::new(0, 0); CHUNK_WINDOW_CHUNKS];
+        let center = window
+            .plan_startup(x, z, &mut positions)
+            .map_err(|_| invalid_error(Operation::Read))?;
+        log.line(
+            storage,
+            format_args!(
+                "generation,stage=window,center_x={},center_z={},restored={}",
+                center.x,
+                center.z,
+                session.player.is_some()
+            ),
+        );
+        for position in positions {
+            log.line(
+                storage,
+                format_args!(
+                    "generation,stage=chunk_begin,seed={seed},x={},z={}",
+                    position.x, position.z
+                ),
+            );
+            log.flush(storage);
+            let region_position = position.region_and_local().0;
+            if paths
+                .region_exists(storage, region_position)
+                .map_err(|error| world_directory_error(error, Operation::Read))?
+            {
+                let region_paths = paths
+                    .region_paths(region_position)
+                    .map_err(|error| world_directory_error(error, Operation::Read))?;
+                ensure_region_cached_at(
                     storage,
-                    format_args!(
-                        "generation,stage=chunk_begin,seed={seed},x={},z={}",
-                        position.x, position.z
-                    ),
-                );
-                log.flush(storage);
-                let region_position = position.region_and_local().0;
-                if paths
-                    .region_exists(storage, region_position)
-                    .map_err(|error| world_directory_error(error, Operation::Read))?
-                {
-                    let region_paths = paths
-                        .region_paths(region_position)
-                        .map_err(|error| world_directory_error(error, Operation::Read))?;
-                    ensure_region_cached_at(
-                        storage,
-                        heap,
-                        &mut region_cache,
-                        region_position,
-                        &region_paths,
+                    heap,
+                    &mut region_cache,
+                    region_position,
+                    &region_paths,
+                )?;
+                let region_bytes = &region_cache
+                    .as_ref()
+                    .ok_or_else(|| invalid_error(Operation::Read))?
+                    .bytes();
+                if region_contains_chunk(region_bytes, position)? {
+                    let report = import_region_chunk(region_bytes, position, &mut chunks)
+                        .map_err(|_| invalid_error(Operation::Read))?;
+                    schedule_loaded_fluid_ticks(&mut fluid_ticks, &report.fluid_ticks, 0)?;
+                    for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
+                        chunks
+                            .advance_lifecycle(report.handle, state)
+                            .map_err(chunk_error)?;
+                    }
+                    chunk_handles.push(report.handle);
+                    loading.present(
+                        renderer,
+                        "terrain",
+                        chunk_handles.len(),
+                        CHUNK_WINDOW_CHUNKS,
                     )?;
-                    let region_bytes = &region_cache
-                        .as_ref()
-                        .ok_or_else(|| invalid_error(Operation::Read))?
-                        .bytes();
-                    if region_contains_chunk(region_bytes, position)? {
-                        let report = import_region_chunk(region_bytes, position, &mut chunks)
-                            .map_err(|_| invalid_error(Operation::Read))?;
-                        for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
-                            chunks
-                                .advance_lifecycle(report.handle, state)
-                                .map_err(chunk_error)?;
-                        }
-                        chunk_handles.push(report.handle);
-                        loading.present(
-                            renderer,
-                            "terrain",
-                            chunk_handles.len(),
-                            CHUNK_WINDOW_CHUNKS,
-                        )?;
-                        log.line(
-                            storage,
-                            format_args!(
-                                "generation,stage=chunk_loaded,seed={seed},x={},z={},source=anvil",
-                                position.x, position.z
-                            ),
-                        );
-                        log.flush(storage);
-                        continue;
-                    }
+                    log.line(
+                        storage,
+                        format_args!(
+                            "generation,stage=chunk_loaded,seed={seed},x={},z={},source=anvil",
+                            position.x, position.z
+                        ),
+                    );
+                    log.flush(storage);
+                    continue;
                 }
-                let handle = chunks.request_chunk(position).map_err(chunk_error)?;
-                let generation_started = PspClock.now_micros()?;
-                let mut pending = match generator.begin_chunk_generation(position) {
-                    Ok(pending) => pending,
-                    Err(error) => {
-                        let _ = chunks.evict_clean(handle);
-                        return Err(terrain_error(error));
-                    }
-                };
-                let preparation_us =
-                    PspClock.now_micros()?.saturating_sub(generation_started);
-                let mut generation_slices = 0_u32;
-                let mut max_generation_slice_us = 0_u64;
-                let mut total_generation_slice_us = 0_u64;
-                loop {
-                    let slice_started = PspClock.now_micros()?;
-                    let generation_budget = pending
-                        .recommended_work_budget(GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME);
-                    let complete = match generator.advance_chunk_generation(
-                        &mut pending,
-                        generation_budget,
-                    ) {
+            }
+            let handle = chunks.request_chunk(position).map_err(chunk_error)?;
+            let generation_started = PspClock.now_micros()?;
+            let mut pending = match generator.begin_chunk_generation(position) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    let _ = chunks.evict_clean(handle);
+                    return Err(terrain_error(error));
+                }
+            };
+            let preparation_us = PspClock.now_micros()?.saturating_sub(generation_started);
+            let mut generation_slices = 0_u32;
+            let mut max_generation_slice_us = 0_u64;
+            let mut total_generation_slice_us = 0_u64;
+            loop {
+                let slice_started = PspClock.now_micros()?;
+                let generation_budget =
+                    pending.recommended_work_budget(GENERATED_WORLDGEN_WORK_UNITS_PER_FRAME);
+                let complete =
+                    match generator.advance_chunk_generation(&mut pending, generation_budget) {
                         Ok(complete) => complete,
                         Err(error) => {
                             let _ = chunks.evict_clean(handle);
                             return Err(terrain_error(error));
                         }
                     };
-                    let slice_us = PspClock
-                        .now_micros()?
-                        .saturating_sub(slice_started);
-                    generation_slices = generation_slices.saturating_add(1);
-                    max_generation_slice_us = max_generation_slice_us.max(slice_us);
-                    total_generation_slice_us = total_generation_slice_us.saturating_add(slice_us);
-                    if complete {
-                        break;
-                    }
+                let slice_us = PspClock.now_micros()?.saturating_sub(slice_started);
+                generation_slices = generation_slices.saturating_add(1);
+                max_generation_slice_us = max_generation_slice_us.max(slice_us);
+                total_generation_slice_us = total_generation_slice_us.saturating_add(slice_us);
+                if complete {
+                    break;
                 }
-                let publish_started = PspClock.now_micros()?;
-                if let Err(error) = generator.publish_chunk_generation(&mut chunks, handle, &pending) {
-                    let _ = chunks.evict_clean(handle);
-                    return Err(terrain_error(error));
-                }
-                let publish_us = PspClock.now_micros()?.saturating_sub(publish_started);
-                for state in [
-                    ChunkLifecycle::Lighting,
-                    ChunkLifecycle::MeshPending,
-                    ChunkLifecycle::Ready,
-                ] {
-                    chunks
-                        .advance_lifecycle(handle, state)
-                        .map_err(chunk_error)?;
-                }
-                let lighting_started = PspClock.now_micros()?;
-                rebuild_runtime_skylight_sections(&mut chunks, &[handle], heap)?;
-                let lighting_us = PspClock.now_micros()?.saturating_sub(lighting_started);
-                generated_any_chunk = true;
-                chunk_handles.push(handle);
-                loading.present(
-                    renderer,
-                    "terrain",
-                    chunk_handles.len(),
-                    CHUNK_WINDOW_CHUNKS,
-                )?;
-                log.line(
-                    storage,
-                    format_args!(
-                        "generation,stage=chunk_ready,seed={seed},x={},z={},sections={},prepare_us={},slices={},slice_total_us={},max_slice_us={},publish_us={},lighting_us={},elapsed_us={}",
-                        position.x,
-                        position.z,
-                        chunks.section_count(),
-                        preparation_us,
-                        generation_slices,
-                        total_generation_slice_us,
-                        max_generation_slice_us,
-                        publish_us,
-                        lighting_us,
-                        PspClock.now_micros()?.saturating_sub(generation_started)
-                    ),
-                );
-                log.flush(storage);
             }
+            let publish_started = PspClock.now_micros()?;
+            if let Err(error) = generator.publish_chunk_generation(&mut chunks, handle, &pending) {
+                let _ = chunks.evict_clean(handle);
+                return Err(terrain_error(error));
+            }
+            let publish_us = PspClock.now_micros()?.saturating_sub(publish_started);
+            for state in [
+                ChunkLifecycle::Lighting,
+                ChunkLifecycle::MeshPending,
+                ChunkLifecycle::Ready,
+            ] {
+                chunks
+                    .advance_lifecycle(handle, state)
+                    .map_err(chunk_error)?;
+            }
+            let lighting_started = PspClock.now_micros()?;
+            rebuild_runtime_skylight_sections(&mut chunks, &[handle], heap)?;
+            let lighting_us = PspClock.now_micros()?.saturating_sub(lighting_started);
+            generated_any_chunk = true;
+            chunk_handles.push(handle);
+            loading.present(
+                renderer,
+                "terrain",
+                chunk_handles.len(),
+                CHUNK_WINDOW_CHUNKS,
+            )?;
+            log.line(
+                storage,
+                format_args!(
+                    "generation,stage=chunk_ready,seed={seed},x={},z={},sections={},prepare_us={},slices={},slice_total_us={},max_slice_us={},publish_us={},lighting_us={},elapsed_us={}",
+                    position.x,
+                    position.z,
+                    chunks.section_count(),
+                    preparation_us,
+                    generation_slices,
+                    total_generation_slice_us,
+                    max_generation_slice_us,
+                    publish_us,
+                    lighting_us,
+                    PspClock.now_micros()?.saturating_sub(generation_started)
+                ),
+            );
+            log.flush(storage);
         }
 
         // New in-memory terrain has no Anvil light arrays yet. Start with a
@@ -1141,7 +1169,17 @@ impl InteractiveWorld {
             rebuild_runtime_skylight_sections(&mut chunks, &spawn_neighborhood, heap)?;
         }
 
-        let spawn = find_safe_spawn(&chunks, 0, 0)?;
+        // The player can resume far from the original world spawn. Never derive
+        // level.dat spawn from the terrain under a returning player.
+        let spawn = if session.player.is_none() {
+            find_safe_spawn(&chunks, spawn_x, spawn_z)?
+        } else {
+            DVec3::new(
+                f64::from(spawn_x) + 0.5,
+                f64::from(spawn_y),
+                f64::from(spawn_z) + 0.5,
+            )
+        };
         if cfg!(any(
             feature = "glass-preview",
             feature = "glass-preview-opaque"
@@ -1216,6 +1254,8 @@ impl InteractiveWorld {
                     weather.previous_thunder(),
                     weather.thunder(),
                 )),
+                fluid_ticks,
+                simulation_tick: 0,
             },
             spawn,
         ))
@@ -1313,43 +1353,6 @@ impl InteractiveWorld {
             {
                 return Err(invalid_error(Operation::Write));
             }
-            let chunk_build_started = if timing.is_some() {
-                Some(save_clock.now_micros()?)
-            } else {
-                None
-            };
-            let blocks = export_chunk_block_arrays(&self.chunks, handle)
-                .map_err(|_| invalid_error(Operation::Write))?;
-            let lighting = export_chunk_light_arrays(&self.chunks, handle, &blocks)
-                .map_err(|_| invalid_error(Operation::Write))?;
-            let height_map = rebuild_legacy_height_map(&blocks, &opacity_by_block_id)
-                .map_err(|_| invalid_error(Operation::Write))?;
-            let mut height_map_values = Vec::new();
-            height_map_values
-                .try_reserve_exact(height_map.len())
-                .map_err(|_| allocation_error())?;
-            height_map_values.extend_from_slice(&height_map);
-            let metadata = LegacyChunkNbtMetadata {
-                last_update: 0,
-                terrain_populated: false,
-                height_map: height_map_values,
-                biomes: self
-                    .generator
-                    .as_mut()
-                    .ok_or_else(|| invalid_error(Operation::Write))?
-                    .biome_ids_for_chunk(position.x, position.z)
-                    .map_err(terrain_error)?,
-                entities: Vec::new(),
-                tile_entities: Vec::new(),
-                pending_ticks: None,
-            };
-            let document = build_legacy_chunk_nbt(blocks, lighting, metadata, NbtLimits::DEFAULT)
-                .map_err(|_| invalid_error(Operation::Write))?;
-            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), chunk_build_started) {
-                timing.chunk_build_us = timing
-                    .chunk_build_us
-                    .saturating_add(save_clock.now_micros()?.saturating_sub(started));
-            }
             let region_position = position.region_and_local().0;
             let region_preparation_started = if timing.is_some() {
                 Some(save_clock.now_micros()?)
@@ -1421,6 +1424,64 @@ impl InteractiveWorld {
                 .as_ref()
                 .ok_or_else(|| invalid_error(Operation::Write))?
                 .bytes();
+            let chunk_build_started = if timing.is_some() {
+                Some(save_clock.now_micros()?)
+            } else {
+                None
+            };
+            let blocks = export_chunk_block_arrays(&self.chunks, handle)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let lighting = export_chunk_light_arrays(&self.chunks, handle, &blocks)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let height_map = rebuild_legacy_height_map(&blocks, &opacity_by_block_id)
+                .map_err(|_| invalid_error(Operation::Write))?;
+            let mut height_map_values = Vec::new();
+            height_map_values
+                .try_reserve_exact(height_map.len())
+                .map_err(|_| allocation_error())?;
+            height_map_values.extend_from_slice(&height_map);
+            let pending_ticks = pending_fluid_ticks_for_chunk(
+                &self.fluid_ticks,
+                position,
+                self.simulation_tick,
+            )?;
+            let (_, local) = position.region_and_local();
+            let record = RegionFile::parse(snapshot, RegionLimits::DEFAULT)
+                .and_then(|region| region.chunk(local.x(), local.z()))
+                .map_err(|_| invalid_error(Operation::Read))?;
+            let document = if let Some(record) = record {
+                rewrite_runtime_chunk_with_fluid_ticks(
+                    record,
+                    blocks,
+                    lighting,
+                    height_map_values,
+                    &pending_ticks,
+                    RegionWriteLimits::DEFAULT,
+                )
+                .map_err(|_| invalid_error(Operation::Write))?
+            } else {
+                let metadata = LegacyChunkNbtMetadata {
+                    last_update: 0,
+                    terrain_populated: false,
+                    height_map: height_map_values,
+                    biomes: self
+                        .generator
+                        .as_mut()
+                        .ok_or_else(|| invalid_error(Operation::Write))?
+                        .biome_ids_for_chunk(position.x, position.z)
+                        .map_err(terrain_error)?,
+                    entities: Vec::new(),
+                    tile_entities: Vec::new(),
+                    pending_ticks: Some(pending_ticks),
+                };
+                build_legacy_chunk_nbt(blocks, lighting, metadata, NbtLimits::DEFAULT)
+                    .map_err(|_| invalid_error(Operation::Write))?
+            };
+            if let (Some(timing), Some(started)) = (timing.as_deref_mut(), chunk_build_started) {
+                timing.chunk_build_us = timing
+                    .chunk_build_us
+                    .saturating_add(save_clock.now_micros()?.saturating_sub(started));
+            }
             if defer_stream_commit {
                 let region_plan_started = if timing.is_some() {
                     Some(save_clock.now_micros()?)
@@ -1933,6 +1994,8 @@ impl InteractiveWorld {
             pending_skylight_centers: [None; RESIDENT_CHUNKS],
             failed_light_updates: [None; RESIDENT_CHUNKS],
             lightmap: build_legacy_lightmap(&LightmapInputs::overworld_day()),
+            fluid_ticks: FluidTickQueue::new().map_err(fluid_queue_error)?,
+            simulation_tick: 0,
         })
     }
 
@@ -2389,6 +2452,7 @@ impl InteractiveWorld {
     ) -> PlatformResult<StreamProgress> {
         #[cfg(not(feature = "diagnostic-long-log"))]
         let _ = log;
+        self.simulation_tick = current_tick;
         let player_chunk = player_chunk(player_position)?;
         if self.streaming_transition.target_center().is_none()
             && !self
@@ -2673,6 +2737,7 @@ impl InteractiveWorld {
                 let region_cache = &mut self.region_cache;
                 let generator = &mut self.generator;
                 let generated_paths = self.generated_paths.as_ref();
+                let fluid_ticks = &mut self.fluid_ticks;
                 transition.execute_load(center, position, current_tick, || {
                     let source = load_streaming_chunk(
                         chunks,
@@ -2680,6 +2745,8 @@ impl InteractiveWorld {
                         region_cache,
                         generator,
                         generated_paths,
+                        fluid_ticks,
+                        current_tick,
                         (storage, heap),
                         position,
                     )?;
@@ -3279,6 +3346,301 @@ impl InteractiveWorld {
                 })
             }
         }
+    }
+
+    fn commit_block_change_with_fluids(
+        &mut self,
+        edit: ChunkBlockWrite,
+        tick: u64,
+        dirty_mesh_sections: &mut DirtyMeshQueue,
+    ) -> PlatformResult<Option<bool>> {
+        let plan = plan_fluid_change(edit.position, edit.state, tick, true, |position| {
+            match self.chunks.block(position) {
+                BlockQuery::Loaded(state) => Some(state),
+                _ => None,
+            }
+        })
+        .map_err(|_| invalid_error(Operation::Clock))?;
+        let mut writes = [ChunkBlockWrite::new(edit.position, edit.state); 8];
+        writes[0] = edit;
+        let mut write_count = 1;
+        for planned in plan.writes() {
+            if let Some(existing) = writes[..write_count]
+                .iter_mut()
+                .find(|write| write.position == planned.position)
+            {
+                existing.state = planned.state;
+            } else {
+                writes[write_count] = *planned;
+                write_count += 1;
+            }
+        }
+        match commit_fluid_block_batch(
+            &mut self.chunks,
+            &mut self.fluid_ticks,
+            &writes[..write_count],
+            plan.ticks(),
+        ) {
+            Ok(_) => {}
+            Err(FluidCommitError::Queue(rustcraft_core::fluids::FluidQueueError::Full)) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(fluid_commit_error(error)),
+        }
+        for request in plan.ticks() {
+            self.mark_fluid_tick_dirty(request.position)?;
+        }
+        let mut preempted = false;
+        for write in &writes[..write_count] {
+            preempted |= self.queue_mesh_sections_for_edit(write.position, dirty_mesh_sections)?;
+        }
+        Ok(Some(preempted))
+    }
+
+    fn commit_fluid_tick_changes(
+        &mut self,
+        consumed: FluidTick,
+        initial_writes: &[ChunkBlockWrite],
+        tick: u64,
+        dirty_mesh_sections: &mut DirtyMeshQueue,
+    ) -> PlatformResult<Option<bool>> {
+        let mut writes = [
+            ChunkBlockWrite::new(BlockPos::new(0, 0, 0), BlockState::from_raw(0));
+            MAX_FLUID_TICK_BLOCK_WRITES
+        ];
+        let mut write_count = 0;
+        let mut requests = [
+            FluidTickRequest::new(BlockPos::new(0, 0, 0), 0, 0, 0);
+            MAX_FLUID_TICK_REQUESTS
+        ];
+        let mut request_count = 0;
+        for initial in initial_writes {
+            if let Some(existing) = writes[..write_count]
+                .iter_mut()
+                .find(|write| write.position == initial.position)
+            {
+                existing.state = initial.state;
+            } else {
+                if write_count == writes.len() {
+                    return Err(invalid_error(Operation::Memory));
+                }
+                writes[write_count] = *initial;
+                write_count += 1;
+            }
+        }
+        for initial in initial_writes {
+            let block_id = initial.state.legacy_id().raw();
+            if matches!(block_id, 8 | 10) {
+                let due_tick = tick
+                    .checked_add(fluid_tick_delay(block_id, false))
+                    .ok_or_else(|| invalid_error(Operation::Clock))?;
+                if request_count == requests.len() {
+                    return Err(invalid_error(Operation::Memory));
+                }
+                requests[request_count] = FluidTickRequest::new(initial.position, block_id, due_tick, 0);
+                request_count += 1;
+            }
+            let plan = plan_fluid_change(
+                initial.position,
+                initial.state,
+                tick,
+                false,
+                |position| {
+                    if let Some(write) = writes[..write_count]
+                        .iter()
+                        .rev()
+                        .find(|write| write.position == position)
+                    {
+                        Some(write.state)
+                    } else {
+                        match self.chunks.block(position) {
+                            BlockQuery::Loaded(state) => Some(state),
+                            _ => None,
+                        }
+                    }
+                },
+            )
+            .map_err(|_| invalid_error(Operation::Clock))?;
+            for planned in plan.writes() {
+                if let Some(existing) = writes[..write_count]
+                    .iter_mut()
+                    .find(|write| write.position == planned.position)
+                {
+                    existing.state = planned.state;
+                } else {
+                    if write_count == writes.len() {
+                        return Err(invalid_error(Operation::Memory));
+                    }
+                    writes[write_count] = *planned;
+                    write_count += 1;
+                }
+            }
+            if plan.ticks().len() > requests.len().saturating_sub(request_count) {
+                return Err(invalid_error(Operation::Memory));
+            }
+            requests[request_count..request_count + plan.ticks().len()]
+                .copy_from_slice(plan.ticks());
+            request_count += plan.ticks().len();
+        }
+
+        let mut skylight_changed = [false; MAX_FLUID_TICK_BLOCK_WRITES];
+        let mut block_light_changed = false;
+        for (index, write) in writes[..write_count].iter().enumerate() {
+            let BlockQuery::Loaded(before) = self.chunks.block(write.position) else {
+                return Err(invalid_error(Operation::Read));
+            };
+            let (skylight, block_light) =
+                self.fluid_light_change_flags(write.position, before, write.state)?;
+            skylight_changed[index] = skylight;
+            block_light_changed |= block_light;
+        }
+        match commit_fluid_tick_batch(
+            &mut self.chunks,
+            &mut self.fluid_ticks,
+            consumed,
+            &writes[..write_count],
+            &requests[..request_count],
+        ) {
+            Ok(_) => {}
+            Err(FluidCommitError::Queue(rustcraft_core::fluids::FluidQueueError::Full)) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(fluid_commit_error(error)),
+        }
+        self.mark_fluid_tick_dirty(consumed.position)?;
+        for request in &requests[..request_count] {
+            self.mark_fluid_tick_dirty(request.position)?;
+        }
+        for (index, write) in writes[..write_count].iter().enumerate() {
+            if skylight_changed[index] {
+                self.queue_skylight_rebuild(write.position.chunk())?;
+            }
+            self.queue_mesh_sections_for_edit(write.position, dirty_mesh_sections)?;
+        }
+        Ok(Some(block_light_changed))
+    }
+
+    fn advance_fluid_tick(
+        &mut self,
+        tick: u64,
+        random: &mut JavaRandom,
+        dirty_mesh_sections: &mut DirtyMeshQueue,
+    ) -> PlatformResult<bool> {
+        self.simulation_tick = tick;
+        let Some(event) = self.fluid_ticks.next_due(tick) else { return Ok(false) };
+        let BlockQuery::Loaded(state) = self.chunks.block(event.position) else {
+            self.fluid_ticks.remove(event);
+            return Ok(false);
+        };
+        if state.legacy_id().raw() != event.block_id {
+            if self.fluid_ticks.remove(event) {
+                self.mark_fluid_tick_dirty(event.position)?;
+            }
+            return Ok(false);
+        }
+        let contact = if event.block_id == 10 {
+            match lava_contact(event.position, state, |position| match self.chunks.block(position) {
+                BlockQuery::Loaded(state) => Some(state),
+                _ => None,
+            }) {
+                Ok(contact) => contact,
+                Err(FlowError::MissingChunk) => {
+                    self.defer_fluid_tick(event, tick)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(fluid_flow_error(error)),
+            }
+        } else {
+            state
+        };
+        if contact != state {
+            let writes = [ChunkBlockWrite::new(event.position, contact)];
+            return match self.commit_fluid_tick_changes(event, &writes, tick, dirty_mesh_sections)? {
+                Some(block_light_changed) => Ok(block_light_changed),
+                None => {
+                    self.defer_fluid_tick(event, tick)?;
+                    Ok(false)
+                }
+            };
+        }
+        let mut next_random = *random;
+        let changes = match flow_tick(event.position, false, &mut next_random, |position| {
+            match self.chunks.block(position) {
+                BlockQuery::Loaded(state) => Some(state),
+                _ => None,
+            }
+        }) {
+            Ok(changes) => changes,
+            Err(FlowError::MissingChunk) => {
+                self.defer_fluid_tick(event, tick)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(fluid_flow_error(error)),
+        };
+        if changes.writes().is_empty() {
+            *random = next_random;
+            if self.fluid_ticks.remove(event) {
+                self.mark_fluid_tick_dirty(event.position)?;
+            }
+            return Ok(false);
+        }
+        match self.commit_fluid_tick_changes(event, changes.writes(), tick, dirty_mesh_sections)? {
+            Some(block_light_changed) => {
+                *random = next_random;
+                Ok(block_light_changed)
+            }
+            None => {
+                self.defer_fluid_tick(event, tick)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn defer_fluid_tick(
+        &mut self,
+        event: rustcraft_core::fluids::FluidTick,
+        tick: u64,
+    ) -> PlatformResult<()> {
+        let delay = fluid_tick_delay(event.block_id, false).max(1);
+        let due = tick
+            .checked_add(delay)
+            .ok_or_else(|| invalid_error(Operation::Clock))?;
+        if self
+            .fluid_ticks
+            .reschedule(event, due)
+            .map_err(fluid_queue_error)?
+        {
+            self.mark_fluid_tick_dirty(event.position)?;
+        }
+        Ok(())
+    }
+
+    fn mark_fluid_tick_dirty(&mut self, position: BlockPos) -> PlatformResult<()> {
+        let chunk_position = position.chunk();
+        let Some(handle) = self.chunk_handles.iter().copied().find(|&handle| {
+            self.chunks.position(handle).ok() == Some(chunk_position)
+        }) else {
+            return Ok(());
+        };
+        self.chunks.mark_dirty(handle).map_err(chunk_error)
+    }
+
+    fn fluid_light_change_flags(
+        &self,
+        position: BlockPos,
+        before: BlockState,
+        after: BlockState,
+    ) -> PlatformResult<(bool, bool)> {
+        let before = legacy_152_block_light_properties(before.legacy_id().raw());
+        let after = legacy_152_block_light_properties(after.legacy_id().raw());
+        let before_opacity = before.map_or(0, |properties| properties.light_opacity);
+        let after_opacity = after.map_or(0, |properties| properties.light_opacity);
+        let before_emission = before.map_or(0, |properties| properties.light_emission);
+        let after_emission = after.map_or(0, |properties| properties.light_emission);
+        let skylight_changed = before_opacity != after_opacity;
+        let block_light_changed = before_emission != after_emission
+            || (skylight_changed && self.block_light_at_or_adjacent_to_edit(position)?);
+        Ok((skylight_changed, block_light_changed))
     }
 
     fn queue_skylight_rebuild(&mut self, center: ChunkPos) -> PlatformResult<()> {
@@ -4766,13 +5128,14 @@ fn restore_creative_hotbar(inventory: LegacyPlayerInventory) -> PlatformResult<C
 
 fn save_generated_world_metadata(
     storage: &mut PspStorage,
-    session: &GeneratedWorldSession,
+    session: &mut GeneratedWorldSession,
     spawn: DVec3,
     last_played: i64,
 ) -> PlatformResult<()> {
     session
-        .paths
-        .save_world_data(
+        .startup
+        .save(
+            &session.paths,
             storage,
             generated_world_data(
                 session.seed,
@@ -4797,7 +5160,7 @@ fn save_generated_session(
     storage: &mut PspStorage,
     world: &mut InteractiveWorld,
     heap: &mut HeapAccounting,
-    session: &GeneratedWorldSession,
+    session: &mut GeneratedWorldSession,
     spawn: DVec3,
     player: &PlayerController,
     hotbar: &CreativeHotbar,
@@ -5078,6 +5441,8 @@ fn load_streaming_chunk(
     region_cache: &mut Option<CachedRegion>,
     generator: &mut Option<LegacyOverworldGenerator>,
     generated_paths: Option<&LegacyWorldPaths>,
+    fluid_ticks: &mut FluidTickQueue,
+    current_tick: u64,
     io: (&mut PspStorage, &mut HeapAccounting),
     position: ChunkPos,
 ) -> Result<StreamChunkSource, StreamFailure> {
@@ -5103,6 +5468,8 @@ fn load_streaming_chunk(
                 {
                     let report = import_region_chunk(region_bytes, position, chunks)
                         .map_err(StreamFailure::Import)?;
+                    schedule_loaded_fluid_ticks(fluid_ticks, &report.fluid_ticks, current_tick)
+                        .map_err(StreamFailure::FluidQueue)?;
                     for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
                         chunks
                             .advance_lifecycle(report.handle, state)
@@ -5148,6 +5515,8 @@ fn load_streaming_chunk(
         .bytes();
     match import_region_chunk(region_bytes, position, chunks) {
         Ok(report) => {
+            schedule_loaded_fluid_ticks(fluid_ticks, &report.fluid_ticks, current_tick)
+                .map_err(StreamFailure::FluidQueue)?;
             for state in [ChunkLifecycle::MeshPending, ChunkLifecycle::Ready] {
                 chunks
                     .advance_lifecycle(report.handle, state)
@@ -5932,9 +6301,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             )
             .map_err(|error| world_directory_error(error, Operation::Open))?;
         log.startup_stage(storage, "world_metadata_opened");
-        let world_time = paths
-            .load_world_time(storage, NbtLimits::DEFAULT, CompressionLimits::DEFAULT)
+        let startup = paths
+            .load_world_startup(
+                storage,
+                opened.seed,
+                NbtLimits::DEFAULT,
+                CompressionLimits::DEFAULT,
+            )
             .map_err(|error| world_directory_error(error, Operation::Read))?;
+        let world_time = startup.time;
+        if startup.recovered() {
+            log.line(storage, "world_metadata,recovered=level.dat_old");
+        }
         paths
             .write_session_lock(storage, now_millis)
             .map_err(|error| world_directory_error(error, Operation::Write))?;
@@ -5957,6 +6335,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             ),
         );
         Some(GeneratedWorldSession {
+            startup,
             paths,
             seed: opened.seed,
             world_time: WorldClock::new(world_time.time, world_time.day_time),
@@ -5986,21 +6365,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
             .as_mut()
             .ok_or_else(|| invalid_error(Operation::Render))?;
         let built = InteractiveWorld::build_generated(
-            generated_seed,
             generated_session
                 .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Open))?
-                .world_time
-                .day_time(),
-            generated_session
-                .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Open))?
-                .world_weather,
-            generated_session
-                .as_ref()
-                .ok_or_else(|| invalid_error(Operation::Open))?
-                .paths
-                .clone(),
+                .ok_or_else(|| invalid_error(Operation::Open))?,
             storage,
             &mut heap,
             log,
@@ -6023,7 +6390,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         log.line(storage, "session,world_mode=saved_anvil");
         InteractiveWorld::build_saved(storage, &mut heap, log)?
     };
-    if let Some(session) = generated_session.as_ref()
+    if let Some(session) = generated_session.as_mut()
         && session.created
     {
         let now_millis = wall_clock_unix_millis()?;
@@ -7005,8 +7372,13 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                 let skylight_changed = previous_properties
                                     .is_none_or(|properties| properties.light_opacity != 0);
                                 let edit_started = clock.now_micros()?;
-                                match break_chunk_block(&mut world.chunks, hit) {
-                                    Ok(()) => {
+                                match prepare_break_chunk_block(&world.chunks, hit) {
+                                    Ok(edit) => match world.commit_block_change_with_fluids(
+                                        edit,
+                                        tick,
+                                        &mut dirty_mesh_sections,
+                                    ) {
+                                        Ok(Some(mesh_preempted)) => {
                                         if skylight_changed {
                                             world.queue_skylight_rebuild(hit.block.chunk())?;
                                         }
@@ -7021,10 +7393,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                         } else {
                                             skip_unlit_block_light_edit = true;
                                         }
-                                        let mesh_preempted = world.queue_mesh_sections_for_edit(
-                                            hit.block,
-                                            &mut dirty_mesh_sections,
-                                        )?;
                                         update_hud = true;
                                         let elapsed_us =
                                             clock.now_micros()?.saturating_sub(edit_started);
@@ -7038,6 +7406,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                                 dirty_mesh_sections.len()
                                             ),
                                         );
+                                        }
+                                        Ok(None) => {
+                                            stats.interaction_rejects =
+                                                stats.interaction_rejects.saturating_add(1);
+                                            log.line(
+                                                storage,
+                                                format_args!(
+                                                    "block_break_rejected,tick={tick},reason=fluid_queue_full"
+                                                ),
+                                            );
+                                        }
+                                        Err(error) => return Err(error),
                                     }
                                     Err(error) => {
                                         stats.interaction_rejects =
@@ -7056,14 +7436,20 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                     .selected_stack()
                                     .ok_or_else(|| invalid_error(Operation::Input))?;
                                 let edit_started = clock.now_micros()?;
-                                match place_chunk_block(
-                                    &mut world.chunks,
+                                match prepare_place_chunk_block(
+                                    &world.chunks,
                                     hit,
                                     selected.block_state(),
                                 ) {
-                                    Ok(position) => {
+                                    Ok(edit) => match world.commit_block_change_with_fluids(
+                                        edit,
+                                        tick,
+                                        &mut dirty_mesh_sections,
+                                    ) {
+                                        Ok(Some(mesh_preempted)) => {
+                                        let position = edit.position;
                                         let new_properties = legacy_152_block_light_properties(
-                                            selected.block_state().legacy_id().raw(),
+                                            edit.state.legacy_id().raw(),
                                         );
                                         let new_emission = new_properties
                                             .map_or(0, |properties| properties.light_emission);
@@ -7083,10 +7469,6 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                         } else {
                                             skip_unlit_block_light_edit = true;
                                         }
-                                        let mesh_preempted = world.queue_mesh_sections_for_edit(
-                                            position,
-                                            &mut dirty_mesh_sections,
-                                        )?;
                                         update_hud = true;
                                         let elapsed_us =
                                             clock.now_micros()?.saturating_sub(edit_started);
@@ -7102,6 +7484,18 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                                                 dirty_mesh_sections.len()
                                             ),
                                         );
+                                        }
+                                        Ok(None) => {
+                                            stats.interaction_rejects =
+                                                stats.interaction_rejects.saturating_add(1);
+                                            log.line(
+                                                storage,
+                                                format_args!(
+                                                    "block_place_rejected,tick={tick},reason=fluid_queue_full"
+                                                ),
+                                            );
+                                        }
+                                        Err(error) => return Err(error),
                                     }
                                     Err(error) => {
                                         stats.interaction_rejects =
@@ -7128,6 +7522,16 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
                             );
                         }
                     }
+                }
+            }
+            if let Some(session) = generated_session.as_mut() {
+                if world.advance_fluid_tick(
+                    tick,
+                    &mut session.world_random,
+                    &mut dirty_mesh_sections,
+                )? {
+                    block_light_edit_requires_rebuild = true;
+                    skip_unlit_block_light_edit = false;
                 }
             }
             for item_index in 0..DROPPED_ITEM_CAPACITY {
@@ -7638,7 +8042,7 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
         last_frame_started = frame_end;
         stats.frames_in_window = stats.frames_in_window.saturating_add(1);
 
-        if let Some(session) = generated_session.as_ref()
+        if let Some(session) = generated_session.as_mut()
             && generated_autosave.due(frame_end)
         {
             let save_started = clock.now_micros()?;
@@ -7720,8 +8124,9 @@ fn run_loop(storage: &mut PspStorage, log: &mut SessionLog) -> PlatformResult<()
     }
 
     let snapshot = player.snapshot().map_err(player_error)?;
-    if let Some(session) = generated_session.as_ref() {
-        log.line(storage, "shutdown_save,stage=begin,reason=home_exit");
+    if let Some(session) = generated_session.as_mut() {
+        let reason = if exit_requested { "start_hold" } else { "home_exit" };
+        log.line(storage, format_args!("shutdown_save,stage=begin,reason={reason}"));
         log.flush(storage);
         let save_started = clock.now_micros()?;
         if let Err(error) = save_generated_session(
@@ -9312,6 +9717,85 @@ fn enqueue_gameplay_button_changes<const CAPACITY: usize>(
             .map_err(core_action_error)?;
     }
     Ok(())
+}
+
+fn schedule_loaded_fluid_ticks(
+    queue: &mut FluidTickQueue,
+    saved_ticks: &[LegacyScheduledBlockTick],
+    current_tick: u64,
+) -> PlatformResult<()> {
+    if saved_ticks.len() > FluidTickQueue::CAPACITY {
+        return Err(fluid_queue_error(
+            rustcraft_core::fluids::FluidQueueError::Full,
+        ));
+    }
+    let mut requests = Vec::new();
+    requests
+        .try_reserve_exact(saved_ticks.len())
+        .map_err(|_| allocation_error())?;
+    for saved in saved_ticks {
+        let delay = u64::try_from(saved.delay.max(0)).map_err(|_| invalid_error(Operation::Clock))?;
+        let due_tick = current_tick
+            .checked_add(delay)
+            .ok_or_else(|| invalid_error(Operation::Clock))?;
+        requests.push(FluidTickRequest::new(
+            saved.position,
+            u16::try_from(saved.block_id).map_err(|_| invalid_error(Operation::Read))?,
+            due_tick,
+            saved.priority,
+        ));
+    }
+    queue.schedule_batch(&requests).map_err(fluid_queue_error)?;
+    Ok(())
+}
+
+fn pending_fluid_ticks_for_chunk(
+    queue: &FluidTickQueue,
+    chunk_position: ChunkPos,
+    current_tick: u64,
+) -> PlatformResult<Vec<LegacyScheduledBlockTick>> {
+    let mut ticks = Vec::new();
+    let matching = queue
+        .iter()
+        .filter(|tick| tick.position.chunk() == chunk_position);
+    for tick in matching {
+        ticks
+            .try_reserve(1)
+            .map_err(|_| allocation_error())?;
+        let remaining = tick.due_tick.saturating_sub(current_tick);
+        ticks.push(LegacyScheduledBlockTick {
+            block_id: i32::from(tick.block_id),
+            position: tick.position,
+            delay: i32::try_from(remaining).map_err(|_| invalid_error(Operation::Clock))?,
+            priority: tick.priority,
+        });
+    }
+    Ok(ticks)
+}
+
+fn fluid_queue_error(error: rustcraft_core::fluids::FluidQueueError) -> PlatformError {
+    let kind = match error {
+        rustcraft_core::fluids::FluidQueueError::AllocationFailed
+        | rustcraft_core::fluids::FluidQueueError::Full => ErrorKind::BudgetExceeded,
+        rustcraft_core::fluids::FluidQueueError::SequenceOverflow => ErrorKind::Overflow,
+        rustcraft_core::fluids::FluidQueueError::StaleTick => ErrorKind::InvalidValue,
+    };
+    PlatformError::new(Operation::Memory, kind, 0)
+}
+
+fn fluid_commit_error(error: FluidCommitError) -> PlatformError {
+    match error {
+        FluidCommitError::Queue(error) => fluid_queue_error(error),
+        FluidCommitError::Chunk(error) => chunk_error(error),
+    }
+}
+
+fn fluid_flow_error(error: FlowError) -> PlatformError {
+    let kind = match error {
+        FlowError::MissingChunk | FlowError::InvalidSource => ErrorKind::InvalidValue,
+        FlowError::CoordinateOverflow => ErrorKind::Overflow,
+    };
+    PlatformError::new(Operation::Render, kind, 0)
 }
 
 fn core_action_error(error: ActionStreamError) -> PlatformError {

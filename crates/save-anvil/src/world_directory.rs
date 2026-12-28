@@ -39,6 +39,53 @@ const CREATIVE_WORLD_SLOT_DIRECTORIES: [&str; 8] = [
     "CREATIVE_08",
 ];
 
+/// Metadata selected for gameplay. Keep the recovery state until the first
+/// successful replacement so a bad primary cannot displace the only good copy.
+#[derive(Debug)]
+pub struct WorldStartup {
+    pub time: LegacyWorldTime,
+    pub spawn: [i32; 3],
+    recovered: bool,
+}
+
+impl WorldStartup {
+    pub fn recovered(&self) -> bool {
+        self.recovered
+    }
+
+    pub fn save<S: Storage>(
+        &mut self,
+        paths: &LegacyWorldPaths,
+        storage: &mut S,
+        world: LegacyWorldData,
+        limits: NbtLimits,
+        compression: CompressionLimits,
+    ) -> Result<(), WorldDirectoryError> {
+        if !self.recovered {
+            return paths.save_world_data(storage, world, limits, compression);
+        }
+        // Recheck the backup before touching either name. This extra read
+        // happens only after a recovery, never during normal autosaves.
+        let current = paths.load_world_startup(storage, world.seed, limits, compression)?;
+        if !current.recovered || current.time != self.time || current.spawn != self.spawn {
+            return Err(WorldDirectoryError::RecoveryConflict);
+        }
+        let bytes = build_legacy_level_dat(world, limits, compression)
+            .map_err(WorldDirectoryError::MetadataBuild)?;
+        stage_file(storage, &paths.level_dat_temp, &bytes)?;
+        if path_exists(storage, &paths.level_dat)? {
+            let bad = child_path(paths.root(), "level.dat.invalid")?;
+            if path_exists(storage, &bad)? {
+                return Err(WorldDirectoryError::RecoveryConflict);
+            }
+            storage.rename(&paths.level_dat, &bad)?;
+        }
+        storage.rename(&paths.level_dat_temp, &paths.level_dat)?;
+        self.recovered = false;
+        Ok(())
+    }
+}
+
 /// Minecraft save paths for one world. The parent directory of `root` must
 /// already exist; [`create_layout`](Self::create_layout) creates the world and
 /// its standard 1.5.2 child directories.
@@ -194,12 +241,14 @@ impl CreativeWorldCatalog {
         LegacyWorldPaths::new(&child_path(&self.parent, slot.directory_name())?)
     }
 
-    /// Lists only known slot directories. Existing files with a slot name are
-    /// not treated as worlds, and scanning never creates or deletes paths.
+    /// Ensures the profile parent exists, then lists only known slot
+    /// directories. Existing files with a slot name are not treated as worlds,
+    /// and scanning never creates or deletes individual world slots.
     pub fn scan<S: Storage>(
         &self,
         storage: &mut S,
     ) -> Result<CreativeWorldSlots, WorldDirectoryError> {
+        ensure_directory(storage, &self.parent)?;
         let directory = storage.open_dir(&self.parent)?;
         let result = (|| {
             let mut existing = [false; Self::SLOT_COUNT as usize];
@@ -212,7 +261,7 @@ impl CreativeWorldCatalog {
                     continue;
                 }
                 for (index, name) in CREATIVE_WORLD_SLOT_DIRECTORIES.iter().enumerate() {
-                    if entry.name() == name.as_bytes() {
+                    if storage.matches_entry(entry.name(), name.as_bytes()) {
                         existing[index] = true;
                         break;
                     }
@@ -233,6 +282,7 @@ impl CreativeWorldCatalog {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorldDirectoryError {
     InvalidWorldPath,
+    RecoveryConflict,
     InvalidPlayerName,
     AllocationFailed,
     Storage(PlatformError),
@@ -269,6 +319,8 @@ pub enum WorldFileReadError {
     MissingSeed,
     DuplicateSeed,
     SeedNotLong,
+    SeedMismatch,
+    InvalidSpawn,
     MissingTime,
     DuplicateTime,
     TimeNotLong,
@@ -648,6 +700,18 @@ impl LegacyWorldPaths {
         nbt_limits: NbtLimits,
         compression_limits: CompressionLimits,
     ) -> Result<LegacyWorldTime, WorldDirectoryError> {
+        self.load_world_time_and_spawn(storage, nbt_limits, compression_limits)
+            .map(|(time, _)| time)
+    }
+
+    /// Read spawn from the same metadata snapshot as the clock, without another file open.
+    /// Older minimal records may omit spawn. Never mix axes from different files.
+    pub fn load_world_time_and_spawn<S: Storage>(
+        &self,
+        storage: &mut S,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<(LegacyWorldTime, Option<[i32; 3]>), WorldDirectoryError> {
         let primary =
             read_level_time_file(storage, &self.level_dat, nbt_limits, compression_limits);
         if let Ok(time) = primary {
@@ -661,6 +725,34 @@ impl LegacyWorldPaths {
                 backup,
             }),
         }
+    }
+
+    /// Require a complete snapshot for gameplay before preparing any chunks.
+    /// The menu may already have recovered the seed from level.dat_old.
+    pub fn load_world_startup<S: Storage>(
+        &self,
+        storage: &mut S,
+        expected_seed: i64,
+        nbt_limits: NbtLimits,
+        compression_limits: CompressionLimits,
+    ) -> Result<WorldStartup, WorldDirectoryError> {
+        let mut read = |path: &str, recovered| {
+            let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
+            let fields = level_fields(&document)?;
+            if level_seed(fields)? != expected_seed {
+                return Err(WorldFileReadError::SeedMismatch);
+            }
+            let (time, spawn) = level_time(fields)?;
+            Ok(WorldStartup {
+                time,
+                spawn: spawn.ok_or(WorldFileReadError::InvalidSpawn)?,
+                recovered,
+            })
+        };
+        read(&self.level_dat, false).or_else(|primary| {
+            read(&self.level_dat_old, true)
+                .map_err(|backup| WorldDirectoryError::PrimaryAndBackupInvalid { primary, backup })
+        })
     }
 
     /// Build the vanilla `players/<name>.dat` record and stage it before
@@ -942,7 +1034,11 @@ fn read_level_seed_file<S: Storage>(
     compression_limits: CompressionLimits,
 ) -> Result<i64, WorldFileReadError> {
     let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
-    let Tag::Compound(root_fields) = document.payload else {
+    level_seed(level_fields(&document)?)
+}
+
+fn level_fields(document: &NamedTag) -> Result<&[NamedTag], WorldFileReadError> {
+    let Tag::Compound(root_fields) = &document.payload else {
         return Err(WorldFileReadError::InvalidRoot);
     };
     let data = root_fields
@@ -952,6 +1048,10 @@ fn read_level_seed_file<S: Storage>(
     let Tag::Compound(data_fields) = &data.payload else {
         return Err(WorldFileReadError::DataNotCompound);
     };
+    Ok(data_fields)
+}
+
+fn level_seed(data_fields: &[NamedTag]) -> Result<i64, WorldFileReadError> {
     let mut seed = None;
     for field in data_fields {
         if !nbt_name_is(&field.name, "RandomSeed") {
@@ -973,19 +1073,14 @@ fn read_level_time_file<S: Storage>(
     path: &str,
     nbt_limits: NbtLimits,
     compression_limits: CompressionLimits,
-) -> Result<LegacyWorldTime, WorldFileReadError> {
+) -> Result<(LegacyWorldTime, Option<[i32; 3]>), WorldFileReadError> {
     let document = read_level_file(storage, path, nbt_limits, compression_limits)?;
-    let Tag::Compound(root_fields) = document.payload else {
-        return Err(WorldFileReadError::InvalidRoot);
-    };
-    let data = root_fields
-        .iter()
-        .find(|field| nbt_name_is(&field.name, "Data"))
-        .ok_or(WorldFileReadError::MissingData)?;
-    let Tag::Compound(data_fields) = &data.payload else {
-        return Err(WorldFileReadError::DataNotCompound);
-    };
+    level_time(level_fields(&document)?)
+}
 
+fn level_time(
+    data_fields: &[NamedTag],
+) -> Result<(LegacyWorldTime, Option<[i32; 3]>), WorldFileReadError> {
     let mut time = None;
     let mut day_time = None;
     let mut rain_time = None;
@@ -1044,14 +1139,30 @@ fn read_level_time_file<S: Storage>(
         }
     }
     let time = time.ok_or(WorldFileReadError::MissingTime)?;
-    Ok(LegacyWorldTime {
-        time,
-        day_time: day_time.unwrap_or(time),
-        rain_time: rain_time.unwrap_or(0),
-        raining: raining.unwrap_or(false),
-        thunder_time: thunder_time.unwrap_or(0),
-        thundering: thundering.unwrap_or(false),
-    })
+    let axis = |name| {
+        let mut matches = data_fields
+            .iter()
+            .filter(|field| nbt_name_is(&field.name, name));
+        match (&matches.next()?.payload, matches.next()) {
+            (Tag::Int(value), None) => Some(*value),
+            _ => None,
+        }
+    };
+    let spawn = match (axis("SpawnX"), axis("SpawnY"), axis("SpawnZ")) {
+        (Some(x), Some(y), Some(z)) => Some([x, y, z]),
+        _ => None,
+    };
+    Ok((
+        LegacyWorldTime {
+            time,
+            day_time: day_time.unwrap_or(time),
+            rain_time: rain_time.unwrap_or(0),
+            raining: raining.unwrap_or(false),
+            thunder_time: thunder_time.unwrap_or(0),
+            thundering: thundering.unwrap_or(false),
+        },
+        spawn,
+    ))
 }
 
 fn nbt_name_is(name: &crate::NbtString, expected: &str) -> bool {
@@ -1105,11 +1216,9 @@ fn read_compound_file<S: Storage>(
     }
 }
 
-fn replace_with_backup<S: Storage>(
+fn stage_file<S: Storage>(
     storage: &mut S,
     temp_path: &str,
-    primary_path: &str,
-    backup_path: &str,
     bytes: &[u8],
 ) -> Result<(), WorldDirectoryError> {
     let file = storage.open(
@@ -1132,6 +1241,17 @@ fn replace_with_backup<S: Storage>(
         (Ok(()), Ok(())) => {}
     }
 
+    Ok(())
+}
+
+fn replace_with_backup<S: Storage>(
+    storage: &mut S,
+    temp_path: &str,
+    primary_path: &str,
+    backup_path: &str,
+    bytes: &[u8],
+) -> Result<(), WorldDirectoryError> {
+    stage_file(storage, temp_path, bytes)?;
     if path_exists(storage, primary_path)? {
         if path_exists(storage, backup_path)? {
             storage.remove_file(backup_path)?;
@@ -1151,7 +1271,7 @@ fn path_exists<S: Storage>(storage: &mut S, path: &str) -> Result<bool, WorldDir
             if !storage.read_dir(directory, &mut entry)? {
                 return Ok(false);
             }
-            if entry.name() == name.as_bytes() {
+            if storage.matches_entry(entry.name(), name.as_bytes()) {
                 return Ok(true);
             }
         }
@@ -1176,7 +1296,7 @@ fn ensure_directory<S: Storage>(storage: &mut S, path: &str) -> Result<(), World
             if !storage.read_dir(directory, &mut entry)? {
                 return Ok(None);
             }
-            if entry.name() == name.as_bytes() {
+            if storage.matches_entry(entry.name(), name.as_bytes()) {
                 return Ok(Some(entry.is_directory));
             }
         }
@@ -1208,7 +1328,7 @@ fn directory_contains<S: Storage>(
             if !storage.read_dir(directory, &mut entry)? {
                 return Ok(false);
             }
-            if entry.name() == name.as_bytes() {
+            if storage.matches_entry(entry.name(), name.as_bytes()) {
                 return Ok(entry.is_directory);
             }
         }

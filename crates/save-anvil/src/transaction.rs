@@ -754,7 +754,7 @@ fn path_exists<S: Storage>(storage: &mut S, path: &str) -> Result<bool, Transact
             if !storage.read_dir(directory, &mut entry)? {
                 return Ok(false);
             }
-            if entry.name() == name.as_bytes() {
+            if storage.matches_entry(entry.name(), name.as_bytes()) {
                 return Ok(true);
             }
         }

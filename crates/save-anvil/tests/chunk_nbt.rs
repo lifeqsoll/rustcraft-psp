@@ -192,6 +192,39 @@ fn field<'a>(fields: &'a [NamedTag], key: &str) -> &'a Tag {
         .unwrap_or_else(|| panic!("missing NBT field {key}"))
 }
 
+fn scheduled_tick_tag(block_id: i32, position: BlockPos, delay: i32, priority: i32) -> Tag {
+    Tag::Compound(vec![
+        named("i", Tag::Int(block_id)),
+        named("x", Tag::Int(position.x)),
+        named("y", Tag::Int(position.y)),
+        named("z", Tag::Int(position.z)),
+        named("t", Tag::Int(delay)),
+        named("p", Tag::Int(priority)),
+    ])
+}
+
+fn with_tile_ticks(mut document: NamedTag, ticks: Vec<Tag>) -> NamedTag {
+    let Tag::Compound(root_fields) = &mut document.payload else {
+        panic!("root is not a compound");
+    };
+    let level = root_fields
+        .iter_mut()
+        .find(|tag| tag.name == NbtString::from_utf8("Level"))
+        .expect("Level is present");
+    let Tag::Compound(level_fields) = &mut level.payload else {
+        panic!("Level is not a compound");
+    };
+    let tile_ticks = level_fields
+        .iter_mut()
+        .find(|tag| tag.name == NbtString::from_utf8("TileTicks"))
+        .expect("TileTicks is present");
+    tile_ticks.payload = Tag::List {
+        element_type: TagType::Compound,
+        values: ticks,
+    };
+    document
+}
+
 #[test]
 fn emits_verified_152_fields_and_roundtrips_blocks_through_region_import() {
     let (chunks, handle) = ready_chunk();
@@ -812,4 +845,282 @@ fn retains_an_emptied_section_as_light_only_and_requires_light_for_new_sections(
             v
         })
     );
+}
+
+#[test]
+fn runtime_save_preserves_population_and_payload_while_refreshing_height_and_light() {
+    let (chunks, handle) = ready_chunk();
+    let arrays = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let mut doc = existing_chunk_document(&[0]);
+    let Tag::Compound(root) = &mut doc.payload else {
+        panic!()
+    };
+    let level = root
+        .iter_mut()
+        .find(|tag| tag.name == NbtString::from_utf8("Level"))
+        .unwrap();
+    let Tag::Compound(fields) = &mut level.payload else {
+        panic!()
+    };
+    fields.push(named("TerrainPopulated", Tag::Byte(1)));
+    let bytes = region_with_chunk(&doc, CHUNK);
+    let (_, local) = CHUNK.region_and_local();
+    let record = RegionFile::parse(&bytes, RegionLimits::DEFAULT)
+        .unwrap()
+        .chunk(local.x(), local.z())
+        .unwrap()
+        .unwrap();
+    let saved = rustcraft_save_anvil::rewrite_runtime_chunk(
+        record,
+        arrays,
+        vec![lighting(0, 0x23, 0x45), lighting(4, 0, 0xff)],
+        vec![1; 256],
+        rustcraft_save_anvil::RegionWriteLimits::DEFAULT,
+    )
+    .unwrap();
+    let fields = level_fields(&saved);
+    for key in [
+        "TerrainPopulated",
+        "Biomes",
+        "Entities",
+        "TileEntities",
+        "TileTicks",
+        "UnknownLevelField",
+    ] {
+        assert_eq!(field(fields, key), field(level_fields(&doc), key));
+    }
+    assert_eq!(field(fields, "HeightMap"), &Tag::IntArray(vec![1; 256]));
+    let Tag::List { values, .. } = field(fields, "Sections") else {
+        panic!()
+    };
+    assert_eq!(values.len(), 2);
+    let Tag::Compound(first) = &values[0] else {
+        panic!()
+    };
+    assert_eq!(field(first, "UnknownSectionField"), &Tag::Long(0));
+    assert_eq!(
+        field(first, "BlockLight"),
+        &Tag::ByteArray(lighting(0, 0x23, 0x45).block_light)
+    );
+    assert_eq!(
+        field(first, "SkyLight"),
+        &Tag::ByteArray(lighting(0, 0x23, 0x45).sky_light)
+    );
+    let Tag::Compound(extra) = &values[1] else {
+        panic!()
+    };
+    assert_eq!(field(extra, "Y"), &Tag::Byte(4));
+    assert_eq!(
+        field(extra, "SkyLight"),
+        &Tag::ByteArray(lighting(4, 0, 0xff).sky_light)
+    );
+}
+
+#[test]
+fn region_import_extracts_fluid_tile_ticks_and_keeps_java_relative_delay() {
+    let document = with_tile_ticks(
+        existing_chunk_document(&[0]),
+        vec![
+            scheduled_tick_tag(8, BlockPos::new(-31, 70, -15), 17, 1),
+            scheduled_tick_tag(54, BlockPos::new(-30, 64, -15), 4, 0),
+            scheduled_tick_tag(10, BlockPos::new(-18, 9, -1), 80, -1),
+        ],
+    );
+    let region = region_with_chunk(&document, CHUNK);
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 32, 32 * 8192, 1).with_light_budget(32, 32 * 4096),
+    )
+    .unwrap();
+
+    let report = import_region_chunk(&region, CHUNK, &mut chunks).unwrap();
+
+    assert_eq!(
+        report.fluid_ticks,
+        vec![
+            LegacyScheduledBlockTick {
+                block_id: 8,
+                position: BlockPos::new(-31, 70, -15),
+                delay: 17,
+                priority: 1,
+            },
+            LegacyScheduledBlockTick {
+                block_id: 10,
+                position: BlockPos::new(-18, 9, -1),
+                delay: 80,
+                priority: -1,
+            },
+        ]
+    );
+}
+
+#[test]
+fn region_import_ignores_a_tile_tick_list_with_the_wrong_element_type() {
+    let mut document = existing_chunk_document(&[0]);
+    let Tag::Compound(root_fields) = &mut document.payload else {
+        panic!("root is not a compound");
+    };
+    let level = root_fields
+        .iter_mut()
+        .find(|tag| tag.name == NbtString::from_utf8("Level"))
+        .expect("Level is present");
+    let Tag::Compound(level_fields) = &mut level.payload else {
+        panic!("Level is not a compound");
+    };
+    let tile_ticks = level_fields
+        .iter_mut()
+        .find(|tag| tag.name == NbtString::from_utf8("TileTicks"))
+        .expect("TileTicks is present");
+    tile_ticks.payload = Tag::List {
+        element_type: TagType::Int,
+        values: vec![Tag::Int(8)],
+    };
+    let region = region_with_chunk(&document, CHUNK);
+    let mut chunks = ChunkStore::new(
+        ChunkStoreConfig::new(1, 32, 32 * 8192, 1).with_light_budget(32, 32 * 4096),
+    )
+    .unwrap();
+
+    let report = import_region_chunk(&region, CHUNK, &mut chunks).unwrap();
+
+    assert!(report.fluid_ticks.is_empty());
+}
+
+#[test]
+fn runtime_save_replaces_only_fluid_ticks_and_roundtrips_new_delay() {
+    let (chunks, handle) = ready_chunk();
+    let arrays = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let non_fluid = scheduled_tick_tag(54, BlockPos::new(-30, 64, -15), 4, 0);
+    let opaque = Tag::Compound(vec![named("futureField", Tag::Long(99))]);
+    let document = with_tile_ticks(
+        existing_chunk_document(&[0]),
+        vec![
+            non_fluid.clone(),
+            scheduled_tick_tag(8, BlockPos::new(-31, 70, -15), 17, 1),
+            opaque.clone(),
+        ],
+    );
+    let region = region_with_chunk(&document, CHUNK);
+    let (_, local) = CHUNK.region_and_local();
+    let record = RegionFile::parse(&region, RegionLimits::DEFAULT)
+        .unwrap()
+        .chunk(local.x(), local.z())
+        .unwrap()
+        .unwrap();
+    let replacement = [LegacyScheduledBlockTick {
+        block_id: 10,
+        position: BlockPos::new(-18, 42, -1),
+        delay: 31,
+        priority: 1,
+    }];
+
+    let saved = rustcraft_save_anvil::rewrite_runtime_chunk_with_fluid_ticks(
+        record,
+        arrays,
+        vec![lighting(0, 0x23, 0x45)],
+        vec![1; 256],
+        &replacement,
+        rustcraft_save_anvil::RegionWriteLimits::DEFAULT,
+    )
+    .unwrap();
+    let Tag::List { values, .. } = field(level_fields(&saved), "TileTicks") else {
+        panic!("TileTicks is not a list");
+    };
+    assert_eq!(values.len(), 3);
+    assert_eq!(values[0], non_fluid);
+    assert_eq!(values[1], opaque);
+    let replacement = values[2].clone();
+    let saved_region = region_with_chunk(&saved, CHUNK);
+    let mut reloaded = ChunkStore::new(
+        ChunkStoreConfig::new(1, 32, 32 * 8192, 1).with_light_budget(32, 32 * 4096),
+    )
+    .unwrap();
+    let imported = import_region_chunk(&saved_region, CHUNK, &mut reloaded).unwrap();
+    assert_eq!(
+        imported.fluid_ticks,
+        vec![LegacyScheduledBlockTick {
+            block_id: 10,
+            position: BlockPos::new(-18, 42, -1),
+            delay: 31,
+            priority: 1,
+        }]
+    );
+    assert!(matches!(replacement, Tag::Compound(_)));
+}
+
+#[test]
+fn runtime_save_with_no_fluid_ticks_preserves_non_fluid_and_opaque_entries() {
+    let (chunks, handle) = ready_chunk();
+    let arrays = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let non_fluid = scheduled_tick_tag(54, BlockPos::new(-30, 64, -15), 4, 0);
+    let opaque = Tag::Compound(vec![named("futureField", Tag::Long(99))]);
+    let document = with_tile_ticks(
+        existing_chunk_document(&[0]),
+        vec![
+            non_fluid.clone(),
+            scheduled_tick_tag(8, BlockPos::new(-31, 70, -15), 17, 1),
+            opaque.clone(),
+        ],
+    );
+    let region = region_with_chunk(&document, CHUNK);
+    let (_, local) = CHUNK.region_and_local();
+    let record = RegionFile::parse(&region, RegionLimits::DEFAULT)
+        .unwrap()
+        .chunk(local.x(), local.z())
+        .unwrap()
+        .unwrap();
+
+    let saved = rustcraft_save_anvil::rewrite_runtime_chunk_with_fluid_ticks(
+        record,
+        arrays,
+        vec![lighting(0, 0x23, 0x45)],
+        vec![1; 256],
+        &[],
+        rustcraft_save_anvil::RegionWriteLimits::DEFAULT,
+    )
+    .unwrap();
+
+    assert_eq!(
+        field(level_fields(&saved), "TileTicks"),
+        &Tag::List {
+            element_type: TagType::Compound,
+            values: vec![non_fluid, opaque],
+        }
+    );
+}
+
+#[test]
+fn failed_runtime_tick_rewrite_does_not_consume_the_caller_queue_snapshot() {
+    let (chunks, handle) = ready_chunk();
+    let arrays = export_chunk_block_arrays(&chunks, handle).unwrap();
+    let region = region_with_chunk(&existing_chunk_document(&[0]), CHUNK);
+    let (_, local) = CHUNK.region_and_local();
+    let record = RegionFile::parse(&region, RegionLimits::DEFAULT)
+        .unwrap()
+        .chunk(local.x(), local.z())
+        .unwrap()
+        .unwrap();
+    let pending = [LegacyScheduledBlockTick {
+        block_id: 8,
+        position: BlockPos::new(-31, 70, -15),
+        delay: 17,
+        priority: 1,
+    }];
+    let before = pending;
+
+    let result = rustcraft_save_anvil::rewrite_runtime_chunk_with_fluid_ticks(
+        record,
+        arrays,
+        vec![lighting(0, 0x23, 0x45)],
+        vec![1; 255],
+        &pending,
+        rustcraft_save_anvil::RegionWriteLimits::DEFAULT,
+    );
+
+    assert!(matches!(
+        result,
+        Err(rustcraft_save_anvil::ChunkEditWriteError::Rewrite(
+            ChunkNbtRewriteError::InvalidField("HeightMap")
+        ))
+    ));
+    assert_eq!(pending, before);
 }

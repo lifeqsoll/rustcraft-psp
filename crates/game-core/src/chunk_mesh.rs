@@ -1508,14 +1508,7 @@ fn fluid_corner_height(
     }
 }
 
-fn liquid_height_material_is_non_solid(state: BlockState) -> bool {
-    matches!(
-        state.legacy_id().raw(),
-        0 | 6 | 8..=11 | 27 | 28 | 31 | 32 | 37..=40 | 50 | 51 | 55 | 59 | 65 | 66 | 69
-            | 75..=78 | 83 | 90 | 93 | 94 | 104..=106 | 111 | 115 | 119 | 127 | 131 | 132
-            | 140..=144 | 149 | 150 | 157
-    )
-}
+use crate::fluids::liquid_height_material_is_non_solid;
 
 fn fluid_flow_angle(
     world: &MeshWorld<'_>,
