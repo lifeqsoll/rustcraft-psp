@@ -1893,6 +1893,46 @@ fn compacts_orphan_sectors_and_preserves_live_chunk_payloads() {
 }
 
 #[test]
+fn compaction_recovery_syncs_the_region_before_removing_either_sidecar() {
+    let snapshot = region_with_orphan_sectors();
+    for sidecar in [COMPACT_BACKUP_PATH, COMPACT_TEMP_PATH] {
+        let mut storage = MemoryStorage::with_region(snapshot.clone());
+        storage.files.push(MemoryFile {
+            path: sidecar.into(),
+            bytes: snapshot.clone(),
+        });
+        storage.failure = Failure::Flush(1);
+
+        assert!(matches!(
+            recover_region_compaction(
+                &mut storage,
+                REGION_PATH,
+                COMPACT_TEMP_PATH,
+                COMPACT_BACKUP_PATH,
+                RegionLimits::DEFAULT,
+            ),
+            Err(CompactionError::Storage(_))
+        ));
+        assert!(
+            storage.get(sidecar) == Some(snapshot.as_slice()),
+            "recovery must preserve {sidecar} when the first sync fails"
+        );
+
+        storage.failure = Failure::None;
+        recover_region_compaction(
+            &mut storage,
+            REGION_PATH,
+            COMPACT_TEMP_PATH,
+            COMPACT_BACKUP_PATH,
+            RegionLimits::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(storage.get(REGION_PATH), Some(snapshot.as_slice()));
+        assert!(storage.get(sidecar).is_none());
+    }
+}
+
+#[test]
 fn compaction_recovers_after_each_write_sync_and_swap_failure() {
     let snapshot = region_with_orphan_sectors();
     let mut successful = MemoryStorage::with_region(snapshot.clone());

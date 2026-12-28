@@ -85,7 +85,9 @@ pub fn compact_region<S: Storage>(
 }
 
 /// Recover the deterministic temporary/backup swap used by
-/// [`compact_region`]. Ambiguous combinations are left untouched.
+/// [`compact_region`]. Ambiguous combinations are left untouched. If a
+/// published region exists alongside a sidecar, sync it before cleanup
+/// because the interrupted attempt may have failed at that sync.
 pub fn recover_region_compaction<S: Storage>(
     storage: &mut S,
     region_path: &str,
@@ -104,17 +106,10 @@ pub fn recover_region_compaction<S: Storage>(
             validate_region_path(storage, region_path, limits)?;
             Ok(())
         }
-        // The old region is still published; an incomplete or not-yet-swapped
-        // temporary image can be discarded safely.
-        (true, true, false) => {
+        (true, true, false) | (true, false, true) => {
             validate_region_path(storage, region_path, limits)?;
-            storage.remove_file(temp_path)?;
-            sync_path(storage, region_path)
-        }
-        // The new image was published and the old one remains as backup.
-        (true, false, true) => {
-            validate_region_path(storage, region_path, limits)?;
-            storage.remove_file(backup_path)?;
+            sync_path(storage, region_path)?;
+            storage.remove_file(if has_temp { temp_path } else { backup_path })?;
             sync_path(storage, region_path)
         }
         // The first rename completed but publication did not. Restore the old
