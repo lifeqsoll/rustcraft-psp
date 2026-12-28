@@ -16,6 +16,7 @@ libm = "=0.2.16"
 [features]
 default = []
 storage-probe = []
+gu-probe = []
 interactive = []
 generated-world = ["interactive"]
 diagnostic-long-log = ["generated-world"]
@@ -32,5 +33,10 @@ mesh-profile = ["generated-world", "rustcraft-core/mesh-profile"]
 name = "psp-storage-probe"
 path = "src/storage_probe.rs"
 required-features = ["storage-probe"]
+
+[[bin]]
+name = "psp-gu-probe"
+path = "src/gu_probe.rs"
+required-features = ["gu-probe"]
 
 [workspace]
