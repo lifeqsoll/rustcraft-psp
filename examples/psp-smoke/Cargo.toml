@@ -16,7 +16,7 @@ libm = "=0.2.16"
 [features]
 default = []
 storage-probe = []
-gu-probe = []
+gu-probe = ["rustcraft-platform-psp/framebuffer-snapshot"]
 interactive = []
 generated-world = ["interactive"]
 diagnostic-long-log = ["generated-world"]
