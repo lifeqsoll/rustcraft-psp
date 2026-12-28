@@ -867,6 +867,25 @@ fn generated_chunk_document_saves_and_reloads_through_world_directory_paths() {
             .region_exists(&mut storage, RegionPos::new(0, 0))
             .unwrap()
     );
+    storage.flushes_until_failure = Some(2);
+    assert_eq!(
+        paths.save_chunk_document(
+            &mut storage,
+            POSITION,
+            &document,
+            17,
+            RegionWriteLimits::DEFAULT,
+        ),
+        Err(rustcraft_save_anvil::WorldDirectoryError::Storage(
+            PlatformError::new(Operation::Flush, ErrorKind::Backend, -77)
+        ))
+    );
+    let region_paths = paths.region_paths(RegionPos::new(0, 0)).unwrap();
+    assert!(!temp.0.join(region_paths.journal()).exists());
+    let initial_header = fs::read(temp.0.join(region_paths.file())).unwrap();
+    assert_eq!(initial_header.len(), rustcraft_save_anvil::REGION_HEADER_BYTES);
+    assert!(initial_header.iter().all(|&byte| byte == 0));
+
     paths
         .save_chunk_document(
             &mut storage,

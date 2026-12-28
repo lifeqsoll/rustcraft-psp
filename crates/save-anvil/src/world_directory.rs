@@ -412,8 +412,9 @@ impl LegacyWorldPaths {
         path_exists(storage, &paths.file)
     }
 
-    /// Atomically create the empty two-sector Anvil header when no region file
-    /// exists yet, then return its transaction paths.
+    /// Create and sync the empty two-sector Anvil header when no region file
+    /// exists yet, then return its transaction paths. If publication sync
+    /// fails after the rename, the empty region may already be visible.
     pub fn ensure_region_file<S: Storage>(
         &self,
         storage: &mut S,
@@ -962,29 +963,10 @@ fn ensure_empty_region_file<S: Storage>(
         return Ok(());
     }
     let temp_path = format_suffix(&paths.file, ".tmp")?;
-    let file = storage.open(
-        &temp_path,
-        OpenOptions {
-            read: false,
-            write: true,
-            create: true,
-            truncate: true,
-            append: false,
-        },
-    )?;
     let empty_header = [0_u8; crate::REGION_HEADER_BYTES];
-    let result = write_all(storage, file, &empty_header)
-        .and_then(|()| storage.flush(file))
-        .map_err(WorldDirectoryError::Storage);
-    let close = storage.close(file);
-    match (result, close) {
-        (Err(error), _) => return Err(error),
-        (Ok(()), Err(error)) => return Err(WorldDirectoryError::Storage(error)),
-        (Ok(()), Ok(())) => {}
-    }
-    storage
-        .rename(&temp_path, &paths.file)
-        .map_err(WorldDirectoryError::Storage)
+    stage_file(storage, &temp_path, &empty_header)?;
+    storage.rename(&temp_path, &paths.file)?;
+    sync_published_file(storage, &paths.file)
 }
 
 fn read_file_bounded<S: Storage>(
