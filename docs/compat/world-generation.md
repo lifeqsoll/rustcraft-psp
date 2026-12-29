@@ -187,19 +187,15 @@ verified `ahb.c` bytecode: exhausted/previous rows end an attempt, a null
 factory continues scanning later rows with the same ticket, successful rows
 increment and leave the list at their maximum, and the `ahf` fallback runs
 after attempt five. Four host tests cover these branches and Java RNG draw
-consumption. Concrete class factories, recursive candidate boxes, full
-environment checks, and the complete Village graph still require
-implementations and direct differential fixtures.
+consumption. The complete graph is now matched for one captured size-zero
+start; other seeds/sizes, unsupported factories, environment checks, and
+runtime placement remain open.
 
-The root/initial-road geometry slice now builds the Village root and its four initial road
-bounds from the saved start bootstrap, before `StructureStart` height alignment.
-For seed `1522013` and source chunk `(-42, 51)`, a pinned-server fixture matches
-the root plus west/east/north/south road boxes, road order, four bounded RNG
-draws, and the following queue-selection draw. The biome query remains an
-injected predicate, and this initial geometry pass does not implement the
-biome source, block placement, or runtime population. The detached expansion
-slice below now covers four queued roads on this controlled graph; it is not
-complete recursive Village generation.
+The root/initial-road kernel builds the Village root and its four initial road
+bounds from the saved start bootstrap. Separate queued-road fixtures cover the
+five road expansions for the same size-zero vector. These kernels now compose
+through `generate_village_start_plan`, which returns pieces in Java insertion
+order, aligned bounds, alignment details, and the final Java RNG state.
 
 The first queued-road expansion is now a separate detached slice. For the same
 seed/source, Rust selects the east road, places the `ahl`, `ahe`, `ahj`, and
@@ -210,9 +206,8 @@ start trace. The pinned fixture also covers the constructors' hidden
 factories return explicit unsupported errors; the operation stages its state
 so those errors cannot partially consume RNG or mutate the graph. The
 continuation's biome query center/radius follows the original bytecode; its
-accepted result is injected and is implied by the road present in the captured
-trace. This is one controlled vector, not a complete recursive graph or a
-runtime change.
+result is now directly captured by the full Java biome trace below. This is
+one controlled vector, not runtime population.
 
 The same vector now covers the next queued north road. Its accepted children
 are `ahe`, the `ahf` fallback, `ahi`, and `ahj`; both hidden `nextBoolean`
@@ -222,30 +217,28 @@ trace. The road branch attempted by that expansion shortens against the
 
 The third queued-road step consumes the saved `BOUND 52` selection, accepts
 `ahi`, `ahe`, `ahi`, and `ahj`, and matches the next queue selection at
-`BOUND 71`. The fourth step consumes that selection and accepts `ahi` and
-`ahd`, including the four constructor draws. It reaches one biome query at
-`(-652, 850)` with radius `17`; the callback is injected as false because the
-captured completed graph contains no branch road there. That callback result
-is inferred from the graph, not directly captured from Java's biome manager.
-The fifth queue entry (`BOUND 90 = nextInt(1)=0`) drains the last road without
-adding a piece or making a biome query. Its 13 offset draws match through
-`BOUND 103`. Bytecode identifies `BOUND 104..117` as `aha.<init>` selecting
-from `ahm.i` after the road list `ahm.j` is empty; the list sizes descend from
-14 to 1. This is a second pending-component queue, not the height-alignment
-draw.
+`BOUND 71`. The fourth accepts `ahi` and `ahd`. A direct query against the
+verified Java server records all six biome gates for this start, including
+`(-652, 850, 17) = false` and `(-638, 804, 17) = true`.
 
-The shared `StructureStart` height transform is implemented as a detached
-operation over a completed set of piece boxes. For the pinned graph, Java's
-pre-ground bounds are Y=64..82 and the aligned bounds are Y=15..33. The exact
-bytecode and these observed bounds imply `nextInt(33)=13` and a common Y shift
-of -49 for `verticalOffset=10`. The host fixture applies that draw to all 20
-boxes. It uses a controlled Rust JavaRandom seed that produces 13; it does not
-claim to replay the original start RNG state. The original trace records only
-`nextInt(bound)`: bounded-only replay first diverges at BOUND 24 because a
-`nextBoolean` between BOUND 23 and 24 is omitted. Full RNG continuity and
-runtime integration remain incomplete. Other Village classes and seeds,
-direct biome-source results, terrain placement, and runtime population also
-remain incomplete.
+Two complete Java 1.5.2 start traces now exercise the detached planner. The
+seed-`1522013`, source `(-42, 51)`, size-0 vector captures all 129
+`Random.next(bits)` calls, 119 bounded calls, 20 ordered pieces, six direct
+biome queries, the `ahm.i` pending-list drain and final `nextLong`. The
+seed-`2434`, source `(-80, 3)`, size-0 vector captures all 172
+`Random.next(bits)` calls, 24 ordered pieces, eight direct biome queries, the
+pending-list drain and final `nextLong`. That second graph selects `ahh`; its
+factory bounds (9×7×11) and lack of constructor RNG draws are covered by the
+matching geometry and full-stream comparison. Both vectors match the aligned
+piece graph, aggregate bounds and following Java RNG state. Sanitized numeric
+fixtures are `mc152-village-complete-start-v1.tsv` and
+`mc152-village-complete-start-v2.tsv`.
+
+These are two detached size-0 graph vectors, not runtime generation. They do
+not place blocks, mutate terrain, update `TerrainPopulated`, cover all Village
+seeds/sizes or all environment checks, integrate the biome provider or
+structure-map lifecycle, implement Stronghold or Temple, or run the ordered
+population transaction. Runtime population and persistence remain incomplete.
 
 ## Evidence
 
@@ -269,9 +262,11 @@ remain incomplete.
   `mc152-village-first-road-expansion-v1.tsv`,
   `mc152-village-second-road-expansion-v1.tsv`,
   `mc152-village-third-road-expansion-v1.tsv`,
-  `mc152-village-fourth-road-expansion-v1.tsv`, and
-  `mc152-village-fifth-road-expansion-v1.tsv`, and
-  `mc152-village-start-alignment-v1.tsv`.
+  `mc152-village-fourth-road-expansion-v1.tsv`,
+  `mc152-village-fifth-road-expansion-v1.tsv`,
+  `mc152-village-start-alignment-v1.tsv`,
+  `mc152-village-complete-start-v1.tsv`, and
+  `mc152-village-complete-start-v2.tsv`.
 - The six complete mineshaft start traces are in
   `crates/game-core/tests/fixtures/mc152-mineshaft-starts-v1.tsv`.
 - Host checks: `cargo test --offline --locked -p rustcraft-core` in debug and
@@ -291,12 +286,11 @@ destination readiness query also exists, but runtime map reconstruction is
 still detached; the seed-3 route does not exercise tree bins, and the filesystem
 provider was not traced end-to-end. The next missing structure in the original
 population call order is Village, followed by Stronghold and Temple. Village
-candidate spacing and its Plains/Desert gate now have detached oracle
-fixtures; five road expansions match one 20-piece pre-ground Java vector, and
-its shared StructureStart height transform is host-tested. Continue by
-capturing every Java Random API needed to replay the full start, directly
-verifying the inferred branch biome result, and implementing the remaining
-component factories and terrain placement path. After the Village lifecycle is verified,
+candidate spacing and its Plains/Desert gate have detached oracle fixtures; the
+20-piece and 24-piece size-zero graphs, six/eight direct biome results,
+complete RNG streams, and aligned geometry now match two original-server
+vectors. Continue by validating other seeds/sizes and implementing the
+remaining component factories and terrain placement path. After the Village lifecycle is verified,
 implement the later structures before wiring the full population order into
 the shared-RNG transaction. Do not persist `TerrainPopulated=true` until the village,
 stronghold, temple, lake, dungeon, biome-decoration, and snow/ice calls and

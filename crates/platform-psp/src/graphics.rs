@@ -3,7 +3,9 @@
 use alloc::vec::Vec;
 use core::{ffi::c_void, mem::size_of, ptr};
 
-use crate::vram_address::{physical_address, uncached_pointer};
+use crate::{display_pages::DisplayPages, vram_address::uncached_pointer};
+#[cfg(feature = "framebuffer-snapshot")]
+use crate::vram_address::physical_address;
 use psp::{
     audio::{AudioChannel, AudioFormat},
     cache::dcache_writeback_range,
@@ -18,7 +20,7 @@ use rustcraft_platform_api::{
     Audio, Camera, Clock, ErrorKind, FrameMetrics, FramebufferLayout, Matrix4, MeshData,
     MeshHandle, Operation, Pcm16Block, PlatformError, PlatformResult, RenderPass,
     RenderPassSequence, RenderVertex, Renderer, TextureBindingCache, TextureData, TextureFormat,
-    TextureHandle, TextureRegionData,
+    TextureHandle, TextureRegionData, select_reusable_capacity_slot,
 };
 #[cfg(feature = "framebuffer-snapshot")]
 use rustcraft_platform_api::{OpenOptions, Storage, encode_u16_frame_top_down, write_all};
@@ -42,12 +44,21 @@ fn error(operation: Operation, kind: ErrorKind, code: i32) -> PlatformError {
     PlatformError::new(operation, kind, code)
 }
 
+fn wait_for_vblank() -> PlatformResult<()> {
+    // SAFETY: this display call takes no pointers and blocks the current thread.
+    let result = unsafe { sys::sceDisplayWaitVblankStart() };
+    if result < 0 {
+        return Err(error(Operation::Render, ErrorKind::Backend, result));
+    }
+    Ok(())
+}
+
 struct MeshSlot {
     vertices: Vec<RenderVertex>,
     vertex_count: usize,
     texture: Option<TextureHandle>,
     pass: Option<RenderPass>,
-    generation: u16,
+    generation: u32,
 }
 
 impl MeshSlot {
@@ -79,7 +90,7 @@ struct TextureSlot {
     stride_pixels: u16,
     vram_offset: u32,
     format: Option<TextureFormat>,
-    generation: u16,
+    generation: u32,
 }
 
 impl TextureSlot {
@@ -110,8 +121,7 @@ pub struct PspRenderer<
     texture_vram_base: *mut u8,
     texture_arena_bytes: u32,
     framebuffer: FramebufferLayout,
-    draw_offset: u32,
-    display_offset: u32,
+    pages: DisplayPages,
     clock: crate::PspMonotonicClock,
     frame_started: Option<u64>,
     metrics: FrameMetrics,
@@ -147,6 +157,8 @@ impl<
         if MESHES == 0
             || MESHES > usize::from(u16::MAX)
             || VERTICES_PER_MESH == 0
+            // GU packs the count into the low 16 bits of the primitive command.
+            || VERTICES_PER_MESH > usize::from(u16::MAX)
             || TEXTURES > usize::from(u16::MAX)
             || TEXTURE_BYTES == 0
         {
@@ -222,8 +234,10 @@ impl<
             texture_vram_base,
             texture_arena_bytes,
             framebuffer,
-            draw_offset: framebuffer.front_color_offset(),
-            display_offset: framebuffer.back_color_offset(),
+            pages: DisplayPages::new(
+                framebuffer.front_color_offset(),
+                framebuffer.back_color_offset(),
+            ),
             clock: crate::PspMonotonicClock::new(crate::PspClock),
             frame_started: None,
             metrics: FrameMetrics::default(),
@@ -235,6 +249,7 @@ impl<
             last_command_list_bytes: 0,
         };
         renderer.initialize_gu();
+        wait_for_vblank()?;
         Ok(renderer)
     }
 
@@ -419,15 +434,15 @@ impl<
             SCREEN_WIDTH,
             SCREEN_HEIGHT,
             FRAME_STRIDE,
-            self.display_offset,
+            self.pages.displayed(),
             display_offset,
-            self.draw_offset,
+            self.pages.draw(),
             self.last_command_list_bytes
         );
         Ok(FramebufferAudit {
-            expected_display_offset: self.display_offset,
+            expected_display_offset: self.pages.displayed(),
             actual_display_offset: display_offset,
-            draw_offset: self.draw_offset,
+            draw_offset: self.pages.draw(),
             buffer_width_pixels: buffer_width,
             pixel_format,
             last_command_list_bytes: self.last_command_list_bytes,
@@ -507,9 +522,6 @@ impl<
             sys::sceGuFinish();
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             sys::sceGuDisplay(true);
-            // sceGuDisplay schedules its configured surface for the next
-            // VBlank. Wait for that latch before the render loop starts.
-            sys::sceDisplayWaitVblankStart();
         }
     }
 
@@ -567,7 +579,7 @@ impl<
             .textures
             .iter_mut()
             .enumerate()
-            .find(|(_, slot)| slot.format.is_none())
+            .find(|(_, slot)| slot.format.is_none() && slot.generation != 0)
             .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
         // The GE is fenced before this method is reachable. Copy the source
         // bytes directly into the reserved eDRAM slot so sampled texels do not
@@ -693,12 +705,18 @@ impl<
         if let Some(texture) = mesh.texture() {
             self.texture_slot(texture)?;
         }
-        let (index, slot) = self
-            .meshes
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| slot.pass.is_none())
+        let index = select_reusable_capacity_slot(
+            self.meshes.iter().enumerate().map(|(index, slot)| {
+                (
+                    index,
+                    slot.pass.is_none() && slot.generation != 0,
+                    slot.vertices.capacity(),
+                )
+            }),
+            mesh.vertices().len(),
+        )
             .ok_or_else(|| error(Operation::Render, ErrorKind::BudgetExceeded, 0))?;
+        let slot = &mut self.meshes[index];
         slot.store_vertices(mesh.vertices())?;
         slot.texture = mesh.texture();
         slot.pass = Some(mesh.pass());
@@ -738,7 +756,11 @@ impl<
         if self.frame_started.is_some() {
             return Err(error(Operation::Render, ErrorKind::InvalidValue, 0));
         }
+        // A failed wait in submit_frame can leave a flip scheduled. Complete
+        // it before issuing anything that writes to the next draw page.
+        self.pages.wait_for_pending(wait_for_vblank)?;
         let started = self.clock.now_micros()?;
+        let view = psp_matrix(&camera.view_matrix()?);
         // SAFETY: The list is 16-byte aligned and was synchronized before its
         // previous reuse. rust-psp maps its GU command list to the uncached
         // KSEG1 alias; uploaded mesh/texture data uses explicit writeback.
@@ -752,7 +774,7 @@ impl<
             );
             sys::sceGuDrawBuffer(
                 DisplayPixelFormat::Psm5650,
-                self.draw_offset as *mut c_void,
+                self.pages.draw() as *mut c_void,
                 i32::from(FRAME_STRIDE),
             );
             // GU state persists between direct lists. A translucent pass masks
@@ -781,7 +803,6 @@ impl<
                 camera.far(),
             );
 
-            let view = psp_matrix(&camera.view_matrix()?);
             sys::sceGumMatrixMode(MatrixMode::View);
             // Load the explicit camera transform. This keeps the view matrix
             // under the same column-major contract as submitted model matrices.
@@ -927,6 +948,7 @@ impl<
         // let the next render pass overwrite the still-displayed surface.
         unsafe {
             let list_bytes = sys::sceGuFinish();
+            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             #[cfg(any(feature = "render-stats", feature = "framebuffer-snapshot"))]
             {
                 self.last_command_list_bytes = list_bytes;
@@ -945,10 +967,9 @@ impl<
                     list_bytes,
                 ));
             }
-            sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             // Pass the scanout buffer through the cache-through alias used by
             // the pinned PSP SDK framebuffer/debug implementations.
-            let new_display = self.texture_vram_base.add(self.draw_offset as usize);
+            let new_display = self.texture_vram_base.add(self.pages.draw() as usize);
             let set_result = sys::sceDisplaySetFrameBuf(
                 new_display.cast_const(),
                 usize::from(FRAME_STRIDE),
@@ -959,12 +980,9 @@ impl<
             if set_error < 0 {
                 return Err(error(Operation::Render, ErrorKind::Backend, set_error));
             }
-            let vblank_result = sys::sceDisplayWaitVblankStart();
-            if vblank_result < 0 {
-                return Err(error(Operation::Render, ErrorKind::Backend, vblank_result));
-            }
-            core::mem::swap(&mut self.draw_offset, &mut self.display_offset);
         }
+        self.pages.queued();
+        self.pages.wait_for_pending(wait_for_vblank)?;
         let elapsed = self
             .clock
             .now_micros()?
@@ -983,9 +1001,13 @@ impl<
 > Drop for PspRenderer<MESHES, VERTICES_PER_MESH, TEXTURES, TEXTURE_BYTES>
 {
     fn drop(&mut self) {
-        // SAFETY: Drop runs after all frame submissions have been synchronously
-        // completed; this renderer owns the one active GU context.
+        // SAFETY: This renderer owns the active GU context. End any frame
+        // abandoned before submission so the GE can reach the end of the list.
+        // The frame buffers and mesh storage stay live until after the fence.
         unsafe {
+            if self.frame_started.take().is_some() {
+                sys::sceGuFinish();
+            }
             sys::sceGuSync(GuSyncMode::Finish, GuSyncBehavior::Wait);
             sys::sceGuDisplay(false);
             sys::sceGuTerm();
@@ -1041,9 +1063,10 @@ impl Audio for PspAudio {
     }
 }
 
-fn next_generation(generation: u16) -> u16 {
-    let next = generation.wrapping_add(1);
-    if next == 0 { 1 } else { next }
+fn next_generation(generation: u32) -> u32 {
+    // Zero retires an exhausted slot so a released handle never becomes valid
+    // again within the same renderer instance.
+    generation.checked_add(1).unwrap_or(0)
 }
 
 fn psp_matrix(matrix: &Matrix4) -> ScePspFMatrix4 {

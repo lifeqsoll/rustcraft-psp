@@ -416,9 +416,7 @@ pub fn recover_region_write<S: Storage>(
     journal_path: &str,
     limits: RegionLimits,
 ) -> Result<(), TransactionError> {
-    if region_path == journal_path || region_path.is_empty() || journal_path.is_empty() {
-        return Err(TransactionError::InvalidPaths);
-    }
+    validate_recovery_paths(region_path, journal_path)?;
     let journal_file = storage.open(journal_path, OpenOptions::READ)?;
     let journal_result = (|| {
         let length = file_len(storage, journal_file)?;
@@ -703,9 +701,9 @@ fn validate_paths(
     if region_path.is_empty()
         || journal_path.is_empty()
         || journal_temp_path.is_empty()
-        || region_path == journal_path
-        || region_path == journal_temp_path
-        || journal_path == journal_temp_path
+        || region_path.eq_ignore_ascii_case(journal_path)
+        || region_path.eq_ignore_ascii_case(journal_temp_path)
+        || journal_path.eq_ignore_ascii_case(journal_temp_path)
         || parent_path(region_path) != parent_path(journal_path)
         || parent_path(region_path) != parent_path(journal_temp_path)
     {
@@ -717,7 +715,7 @@ fn validate_paths(
 fn validate_recovery_paths(region_path: &str, journal_path: &str) -> Result<(), TransactionError> {
     if region_path.is_empty()
         || journal_path.is_empty()
-        || region_path == journal_path
+        || region_path.eq_ignore_ascii_case(journal_path)
         || parent_path(region_path) != parent_path(journal_path)
     {
         return Err(TransactionError::InvalidPaths);

@@ -1,5 +1,21 @@
 # RustCraft PSP status
 
+## 2026-12-28 Village start planner — second Java vector
+
+Extended the detached Java 1.5.2 Village start planner comparison with a
+second size-zero oracle vector: world seed `2434`, source `(-80, 3)`. Rust
+matches all 24 pieces, eight direct biome queries, aligned aggregate bounds,
+and the complete 172-call `Random.next(bits)` trace through the following
+`nextLong`. This vector selected the `ahh` factory; its 9×7×11 bounds and
+constructor RNG behavior are now exercised by the graph fixture. The existing
+seed-`1522013` vector remains covered.
+
+The focused planner test, full workspace tests, strict Clippy, formatting,
+diff hygiene, and `rustcraft-core` PSP release check passed. The fixture and
+oracle provenance are recorded in the private run manifest. This is detached
+host/oracle evidence only: Village blocks are not placed by runtime population,
+and this change did not produce an EBOOT or receive PPSSPP/PSP validation.
+
 ## 2026-12-09 Village root and initial roads
 
 Added a detached geometry slice that consumes the verified Village start
@@ -366,3 +382,6 @@ Host coverage includes mixed/empty tick lists, relative-delay and priority round
 ## 2026-12-28 transactional fluid update slice — `IMPLEMENTED_UNVERIFIED`
 
 Creative block placement and breaking now prepare their write first, plan the affected fluid callbacks, and atomically commit the block batch with a reserved queue batch. If the 512-entry queue is full, the edit is rejected before changing the block. A due fluid callback batches its outputs and neighboring wakeups; the queue event is consumed only when storage and queue capacity are both available, and a full queue defers that event. Host tests cover queue-full rejection, storage failure, replacement at capacity, plan overlays and tick overflow. Core tests, strict Clippy, PSP-target core check, generated-world host compile, RCPT0047 packaging and fresh PPSSPP empty-menu boot passed. This does not verify active-world flow/save/reload, bucket interaction, Java tick-priority parity or physical PSP behavior; F04 remains incomplete.
+
+
+**2026-12-28 Creative inventory HUD regression:** The generated-world EBOOT entered the seed-3 world in PPSSPP 1.20.4, picked up Water Bucket, swapped it into hotbar slot 2, and closed/reopened the inventory with item ID 326/count 1 retained. The HUD crash was caused by a 51-byte carried-item line exceeding its 48-byte fixed buffer; the buffer is now 56 bytes. The exact EBOOT SHA-256 is `556c729ce43194836f473ffad781a05d8b2cd1a82adf74a18b640a1b570463a6` (`MEMSIZE=1`). This emulator-only slice does not close the inventory task, fluid flow/save-reload, or PSP-3000 validation.

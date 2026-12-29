@@ -54,3 +54,8 @@ Host differential tests verify that the resolved resident-section reader matches
 ### 2026-12-07 BlockLight runtime persistence
 
 The exact generated-world EBOOT from `4c781e3d8b761d041b5623d56b545eb0414b30ee` passed a copied-world PPSSPP edit/save/reload scenario. A block edit triggered runtime light work; the target chunk loaded again from Anvil; all 16 BlockLight/SkyLight section arrays matched after reload, including light-only sections 4–15. Original input region bytes were unchanged. EBOOT SHA-256: `2b20c3a696fee20d39f93b958cdbfba00ce24f133b3d01da84c170e3a8cfb7a3`; embedded PRX SHA-256: `9f0a5dd6c0f1db41e9a82278058a59d258a271a9b2cd79471498ad0b7ed438d7`; `MEMSIZE=1`. One affected group measured 1,082,490 operations / 3.521 s, with no comparable pre-change run, so no speedup is claimed. PPSSPP only; physical PSP and full D02/C02 scope remain unverified.
+
+
+### 2026-12-28 Creative inventory carried-item HUD
+
+The generated-world EBOOT opened the seed-3 world in PPSSPP 1.20.4, selected Water Bucket, moved it into occupied hotbar slot 2 through the L stack/swap action, and closed/reopened the inventory with item ID 326/count 1 preserved. The run emitted no runtime error. This caught and fixed a 51-byte carried-item HUD heading overflowing a 48-byte fixed line; the line buffer is now 56 bytes. This is a scoped emulator interaction check: full inventory click/drop/split/merge coverage, bucket placement/flow/save-reload, and physical PSP validation remain open.

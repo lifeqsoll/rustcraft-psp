@@ -15,6 +15,8 @@ libm = "=0.2.16"
 
 [features]
 default = []
+storage-probe = []
+gu-probe = ["rustcraft-platform-psp/framebuffer-snapshot"]
 interactive = []
 generated-world = ["interactive"]
 diagnostic-long-log = ["generated-world"]
@@ -26,5 +28,15 @@ glass-preview-empty = ["generated-world", "rustcraft-platform-psp/render-stats"]
 glass-preview-opaque = ["generated-world", "rustcraft-platform-psp/render-stats"]
 framebuffer-snapshot = ["generated-world", "rustcraft-platform-psp/framebuffer-snapshot"]
 mesh-profile = ["generated-world", "rustcraft-core/mesh-profile"]
+
+[[bin]]
+name = "psp-storage-probe"
+path = "src/storage_probe.rs"
+required-features = ["storage-probe"]
+
+[[bin]]
+name = "psp-gu-probe"
+path = "src/gu_probe.rs"
+required-features = ["gu-probe"]
 
 [workspace]

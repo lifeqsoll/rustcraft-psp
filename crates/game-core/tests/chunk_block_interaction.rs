@@ -1,9 +1,12 @@
 use rustcraft_core::{
     blocks::BlockState,
     chunk_mesh::ChunkMesh,
-    chunks::{ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig, GenerationOutcome},
+    chunks::{
+        ChunkBlockWrite, ChunkHandle, ChunkLifecycle, ChunkStore, ChunkStoreConfig,
+        GenerationOutcome,
+    },
     debug_world::SYNTHETIC_AIR,
-    inventory::{CREATIVE_CATALOG, CreativeHotbar},
+    inventory::{BucketKind, CREATIVE_CATALOG, CreativeHotbar},
     math::{DVec3, Ray, RayError, RayFace},
     player::{PlayerController, PlayerInput},
     world::{BlockPos, ChunkPos},
@@ -11,8 +14,11 @@ use rustcraft_core::{
 use serde_json::Value;
 
 use rustcraft_core::block_interaction::{
-    BlockInteractionError, PlayerInteractionAction, PlayerInteractionInput, SURVIVAL_BLOCK_REACH,
-    break_chunk_block, place_chunk_block, player_interaction_tick, ray_trace_chunk_blocks,
+    BlockInteractionError, CreativeBucketAction, PlayerInteractionAction, PlayerInteractionInput,
+    SURVIVAL_BLOCK_REACH, break_chunk_block, bucket_pickup_kind, place_chunk_block,
+    player_interaction_tick, player_interaction_tick_with_stop_on_liquid, prepare_bucket_placement,
+    prepare_creative_bucket_action, ray_trace_chunk_blocks,
+    ray_trace_chunk_blocks_with_stop_on_liquid,
 };
 
 const STONE: BlockState = BlockState::from_raw(1);
@@ -618,6 +624,172 @@ fn creative_placement_preserves_the_selected_block_state() {
 }
 
 #[test]
+fn filled_buckets_prepare_the_correct_flowing_source_at_the_hit_face() {
+    let (chunks, _) = ready_oracle_world(&[[0, 33, 0]]);
+    let ray = Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap();
+    let hit = ray_trace_chunk_blocks(&chunks, ray, 4.0).unwrap().unwrap();
+
+    let water = prepare_bucket_placement(&chunks, hit, BucketKind::Water).unwrap();
+    let lava = prepare_bucket_placement(&chunks, hit, BucketKind::Lava).unwrap();
+    assert_eq!(water.position, BlockPos::new(-1, 33, 0));
+    assert_eq!(water.state, BlockState::from_raw(8));
+    assert_eq!(lava.position, water.position);
+    assert_eq!(lava.state, BlockState::from_raw(10));
+    assert_eq!(
+        prepare_bucket_placement(&chunks, hit, BucketKind::Empty),
+        Err(BlockInteractionError::EmptyBucketPlacement)
+    );
+}
+
+#[test]
+fn empty_bucket_pickup_matches_java_material_and_zero_level_checks() {
+    for id in [8_u16, 9] {
+        assert_eq!(
+            bucket_pickup_kind(BlockState::from_raw(id)),
+            Some(BucketKind::Water)
+        );
+        assert_eq!(
+            bucket_pickup_kind(BlockState::from_raw(id | (1 << 12))),
+            None
+        );
+    }
+    for id in [10_u16, 11] {
+        assert_eq!(
+            bucket_pickup_kind(BlockState::from_raw(id)),
+            Some(BucketKind::Lava)
+        );
+        assert_eq!(
+            bucket_pickup_kind(BlockState::from_raw(id | (1 << 12))),
+            None
+        );
+    }
+    assert_eq!(bucket_pickup_kind(STONE), None);
+}
+
+#[test]
+fn creative_empty_bucket_pickup_removes_source_but_keeps_empty_item() {
+    let source = BlockPos::new(0, 33, 0);
+    let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0]]);
+    chunks.set_block(source, BlockState::from_raw(8)).unwrap();
+    let ray = Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap();
+    let hit = ray_trace_chunk_blocks_with_stop_on_liquid(&chunks, ray, 4.0, true)
+        .unwrap()
+        .unwrap();
+
+    let prepared = prepare_creative_bucket_action(&chunks, hit, BucketKind::Empty).unwrap();
+
+    assert_eq!(prepared.held_bucket_after, BucketKind::Empty);
+    assert_eq!(
+        prepared.action,
+        CreativeBucketAction::PickedUp(BucketKind::Water)
+    );
+    assert_eq!(
+        prepared.edit,
+        ChunkBlockWrite::new(source, BlockState::from_raw(0))
+    );
+}
+
+#[test]
+fn bucket_ray_can_hit_source_liquids_without_changing_normal_targeting() {
+    let source = BlockPos::new(0, 33, 0);
+    for id in [8_u16, 9, 10, 11] {
+        let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0]]);
+        let state = BlockState::from_raw(id);
+        chunks.set_block(source, state).unwrap();
+        let ray = Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap();
+
+        assert_eq!(ray_trace_chunk_blocks(&chunks, ray, 4.0).unwrap(), None);
+        assert_eq!(
+            ray_trace_chunk_blocks_with_stop_on_liquid(&chunks, ray, 4.0, true)
+                .unwrap()
+                .unwrap()
+                .state,
+            state
+        );
+
+        chunks
+            .set_block(source, BlockState::from_raw(id | (1 << 12)))
+            .unwrap();
+        assert_eq!(
+            ray_trace_chunk_blocks_with_stop_on_liquid(&chunks, ray, 4.0, true).unwrap(),
+            None,
+            "flowing liquid id={id} should not become a bucket ray target"
+        );
+    }
+}
+
+#[test]
+fn empty_bucket_use_resolves_liquid_target_without_changing_normal_interactions() {
+    let source = BlockPos::new(0, 33, 0);
+    let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0]]);
+    chunks.set_block(source, BlockState::from_raw(8)).unwrap();
+    let player = PlayerController::new(DVec3::new(0.5, 33.5, -1.0)).unwrap();
+    let use_input = PlayerInteractionInput {
+        attack_pressed: false,
+        use_pressed: true,
+    };
+
+    assert_eq!(
+        player_interaction_tick(&chunks, &player, use_input, 4.0)
+            .unwrap()
+            .action,
+        PlayerInteractionAction::None
+    );
+    let bucket_use =
+        player_interaction_tick_with_stop_on_liquid(&chunks, &player, use_input, 4.0, true)
+            .unwrap();
+    let PlayerInteractionAction::Use(hit) = bucket_use.action else {
+        panic!("empty bucket should resolve a source-liquid target");
+    };
+    assert_eq!(hit.block, source);
+    assert_eq!(hit.state, BlockState::from_raw(8));
+}
+
+#[test]
+fn creative_filled_bucket_places_source_but_keeps_filled_item() {
+    let (chunks, _) = ready_oracle_world(&[[0, 33, 0]]);
+    let ray = Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap();
+    let hit = ray_trace_chunk_blocks(&chunks, ray, 4.0).unwrap().unwrap();
+
+    for (bucket, action) in [
+        (
+            BucketKind::Water,
+            CreativeBucketAction::Placed(BucketKind::Water),
+        ),
+        (
+            BucketKind::Lava,
+            CreativeBucketAction::Placed(BucketKind::Lava),
+        ),
+    ] {
+        let prepared = prepare_creative_bucket_action(&chunks, hit, bucket).unwrap();
+
+        assert_eq!(prepared.held_bucket_after, bucket);
+        assert_eq!(prepared.action, action);
+        assert_eq!(prepared.edit.position, BlockPos::new(-1, 33, 0));
+        assert_eq!(
+            prepared.edit.state,
+            BlockState::from_raw(match bucket {
+                BucketKind::Water => 8,
+                BucketKind::Lava => 10,
+                BucketKind::Empty => unreachable!(),
+            })
+        );
+    }
+}
+
+#[test]
+fn creative_empty_bucket_rejects_non_source_without_world_edit() {
+    let (chunks, _) = ready_oracle_world(&[[0, 33, 0]]);
+    let ray = Ray::new(DVec3::new(-1.0, 33.5, 0.5), DVec3::new(1.0, 0.0, 0.0)).unwrap();
+    let hit = ray_trace_chunk_blocks(&chunks, ray, 4.0).unwrap().unwrap();
+
+    assert_eq!(
+        prepare_creative_bucket_action(&chunks, hit, BucketKind::Empty),
+        Err(BlockInteractionError::BucketSourceNotFound)
+    );
+}
+
+#[test]
 fn creative_placement_uses_the_selected_stack_without_decrementing_it() {
     let (mut chunks, _) = ready_oracle_world(&[[0, 33, 0], [0, 33, 2]]);
     let ray = Ray::new(DVec3::new(0.5, 33.5, 4.0), DVec3::new(0.0, 0.0, -1.0)).unwrap();
@@ -627,7 +799,7 @@ fn creative_placement_uses_the_selected_stack_without_decrementing_it() {
     let selected = hotbar.selected_stack().unwrap();
 
     assert_eq!(
-        place_chunk_block(&mut chunks, hit, selected.block_state()),
+        place_chunk_block(&mut chunks, hit, selected.block_state().unwrap(),),
         Ok(BlockPos::new(0, 33, 3))
     );
     assert_eq!(hotbar.selected_stack(), Some(selected));

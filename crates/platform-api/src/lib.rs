@@ -1280,14 +1280,14 @@ impl<'a> MeshData<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MeshHandle {
     pub index: u16,
-    pub generation: u16,
+    pub generation: u32,
 }
 
 /// Opaque index/generation pair that rejects stale texture references.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextureHandle {
     pub index: u16,
-    pub generation: u16,
+    pub generation: u32,
 }
 
 /// Tracks the texture and render pass currently programmed on a renderer.
@@ -1594,6 +1594,35 @@ pub trait Renderer {
     fn submit_frame(&mut self) -> PlatformResult<FrameMetrics>;
 }
 
+/// Chooses a reusable buffer slot for a requested capacity.
+///
+/// The selected free slot has the smallest capacity that already fits. If no
+/// free slot fits, the smallest free slot is selected for growth. Ties keep
+/// the first candidate, so callers can preserve their stable slot order.
+pub fn select_reusable_capacity_slot(
+    candidates: impl IntoIterator<Item = (usize, bool, usize)>,
+    required_capacity: usize,
+) -> Option<usize> {
+    let mut smallest_fit: Option<(usize, usize)> = None;
+    let mut smallest_free: Option<(usize, usize)> = None;
+
+    for (index, reusable, capacity) in candidates {
+        if !reusable {
+            continue;
+        }
+
+        if capacity >= required_capacity {
+            if smallest_fit.is_none_or(|(_, smallest)| capacity < smallest) {
+                smallest_fit = Some((index, capacity));
+            }
+        } else if smallest_free.is_none_or(|(_, smallest)| capacity < smallest) {
+            smallest_free = Some((index, capacity));
+        }
+    }
+
+    smallest_fit.or(smallest_free).map(|(index, _)| index)
+}
+
 /// Bounded PCM submission interface, independent of simulation ticking.
 pub trait Audio {
     fn queue_pcm(&mut self, block: Pcm16Block<'_>) -> PlatformResult<()>;
@@ -1695,5 +1724,45 @@ mod texture_region_data_tests {
                 .kind,
             ErrorKind::InvalidValue
         );
+    }
+}
+
+#[cfg(test)]
+mod reusable_capacity_slot_tests {
+    use super::select_reusable_capacity_slot;
+
+    #[test]
+    fn small_request_uses_the_smallest_sufficient_buffer() {
+        let slots = [(0, true, 1024), (1, true, 64), (2, true, 256)];
+
+        assert_eq!(select_reusable_capacity_slot(slots, 32), Some(1));
+    }
+
+    #[test]
+    fn large_request_grows_the_smallest_free_buffer() {
+        let slots = [(0, true, 1024), (1, true, 64), (2, true, 256)];
+
+        assert_eq!(select_reusable_capacity_slot(slots, 2048), Some(1));
+    }
+
+    #[test]
+    fn occupied_and_retired_slots_are_skipped() {
+        let slots = [(0, false, 4096), (1, true, 128), (2, false, 16)];
+
+        assert_eq!(select_reusable_capacity_slot(slots, 256), Some(1));
+    }
+
+    #[test]
+    fn equal_capacity_slots_keep_the_first_candidate() {
+        let slots = [(0, true, 128), (1, true, 128), (2, true, 256)];
+
+        assert_eq!(select_reusable_capacity_slot(slots, 64), Some(0));
+    }
+
+    #[test]
+    fn no_reusable_slot_returns_none() {
+        let slots = [(0, false, 1024), (1, false, 0), (2, false, 4096)];
+
+        assert_eq!(select_reusable_capacity_slot(slots, 1), None);
     }
 }

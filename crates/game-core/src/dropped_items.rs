@@ -144,8 +144,8 @@ impl<const CAPACITY: usize> DroppedItemPool<CAPACITY> {
         let Some(stack) = hotbar.selected_stack() else {
             return Ok(false);
         };
-        let dropped =
-            ItemStack::new(stack.block_state(), 1).map_err(|_| DroppedItemError::InvalidStack)?;
+        let dropped = ItemStack::new_kind(stack.item_kind(), 1)
+            .map_err(|_| DroppedItemError::InvalidStack)?;
         let index = self.spawn(dropped, position, velocity, pickup_delay_ticks)?;
         if hotbar.drop_selected_one() != Some(dropped) {
             self.items[index] = None;

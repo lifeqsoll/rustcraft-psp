@@ -41,7 +41,8 @@ impl From<RegionError> for CompactionError {
 /// the image, and compares the source file with the snapshot again immediately
 /// before swapping. Only fixed 4 KiB buffers plus the two 4 KiB header tables
 /// are used for output; there is no second region-sized allocation. Live chunk
-/// compression bytes and timestamps are preserved. Callers must serialize all
+/// compression bytes and timestamps are preserved. The three paths must also
+/// differ on FAT, where ASCII case is ignored. Callers must serialize all
 /// operations on this region and resolve any active chunk-write journal first.
 ///
 /// On error, call [`recover_region_compaction`] before using this region. An
@@ -84,7 +85,9 @@ pub fn compact_region<S: Storage>(
 }
 
 /// Recover the deterministic temporary/backup swap used by
-/// [`compact_region`]. Ambiguous combinations are left untouched.
+/// [`compact_region`]. Ambiguous combinations are left untouched. If a
+/// published region exists alongside a sidecar, sync it before cleanup
+/// because the interrupted attempt may have failed at that sync.
 pub fn recover_region_compaction<S: Storage>(
     storage: &mut S,
     region_path: &str,
@@ -103,17 +106,10 @@ pub fn recover_region_compaction<S: Storage>(
             validate_region_path(storage, region_path, limits)?;
             Ok(())
         }
-        // The old region is still published; an incomplete or not-yet-swapped
-        // temporary image can be discarded safely.
-        (true, true, false) => {
+        (true, true, false) | (true, false, true) => {
             validate_region_path(storage, region_path, limits)?;
-            storage.remove_file(temp_path)?;
-            sync_path(storage, region_path)
-        }
-        // The new image was published and the old one remains as backup.
-        (true, false, true) => {
-            validate_region_path(storage, region_path, limits)?;
-            storage.remove_file(backup_path)?;
+            sync_path(storage, region_path)?;
+            storage.remove_file(if has_temp { temp_path } else { backup_path })?;
             sync_path(storage, region_path)
         }
         // The first rename completed but publication did not. Restore the old
@@ -401,9 +397,9 @@ fn validate_paths(
     if region_path.is_empty()
         || temp_path.is_empty()
         || backup_path.is_empty()
-        || region_path == temp_path
-        || region_path == backup_path
-        || temp_path == backup_path
+        || region_path.eq_ignore_ascii_case(temp_path)
+        || region_path.eq_ignore_ascii_case(backup_path)
+        || temp_path.eq_ignore_ascii_case(backup_path)
         || parent_path(region_path) != parent_path(temp_path)
         || parent_path(region_path) != parent_path(backup_path)
     {

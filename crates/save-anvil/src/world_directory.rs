@@ -81,6 +81,7 @@ impl WorldStartup {
             storage.rename(&paths.level_dat, &bad)?;
         }
         storage.rename(&paths.level_dat_temp, &paths.level_dat)?;
+        sync_published_file(storage, &paths.level_dat)?;
         self.recovered = false;
         Ok(())
     }
@@ -411,8 +412,9 @@ impl LegacyWorldPaths {
         path_exists(storage, &paths.file)
     }
 
-    /// Atomically create the empty two-sector Anvil header when no region file
-    /// exists yet, then return its transaction paths.
+    /// Create and sync the empty two-sector Anvil header when no region file
+    /// exists yet, then return its transaction paths. If publication sync
+    /// fails after the rename, the empty region may already be visible.
     pub fn ensure_region_file<S: Storage>(
         &self,
         storage: &mut S,
@@ -628,6 +630,8 @@ impl LegacyWorldPaths {
 
     /// Write a complete explicit WorldData snapshot through a flushed staging
     /// file, rotating the previous primary to vanilla's `level.dat_old` path.
+    /// An error at the final sync can leave the new primary visible. Reload
+    /// the world metadata to determine which record can be read after a failure.
     pub fn save_world_data<S: Storage>(
         &self,
         storage: &mut S,
@@ -959,29 +963,10 @@ fn ensure_empty_region_file<S: Storage>(
         return Ok(());
     }
     let temp_path = format_suffix(&paths.file, ".tmp")?;
-    let file = storage.open(
-        &temp_path,
-        OpenOptions {
-            read: false,
-            write: true,
-            create: true,
-            truncate: true,
-            append: false,
-        },
-    )?;
     let empty_header = [0_u8; crate::REGION_HEADER_BYTES];
-    let result = write_all(storage, file, &empty_header)
-        .and_then(|()| storage.flush(file))
-        .map_err(WorldDirectoryError::Storage);
-    let close = storage.close(file);
-    match (result, close) {
-        (Err(error), _) => return Err(error),
-        (Ok(()), Err(error)) => return Err(WorldDirectoryError::Storage(error)),
-        (Ok(()), Ok(())) => {}
-    }
-    storage
-        .rename(&temp_path, &paths.file)
-        .map_err(WorldDirectoryError::Storage)
+    stage_file(storage, &temp_path, &empty_header)?;
+    storage.rename(&temp_path, &paths.file)?;
+    sync_published_file(storage, &paths.file)
 }
 
 fn read_file_bounded<S: Storage>(
@@ -1257,9 +1242,17 @@ fn replace_with_backup<S: Storage>(
             storage.remove_file(backup_path)?;
         }
         storage.rename(primary_path, backup_path)?;
+        sync_published_file(storage, backup_path)?;
     }
     storage.rename(temp_path, primary_path)?;
-    Ok(())
+    sync_published_file(storage, primary_path)
+}
+
+fn sync_published_file<S: Storage>(storage: &mut S, path: &str) -> Result<(), WorldDirectoryError> {
+    let file = storage.open(path, OpenOptions::READ)?;
+    let flush = storage.flush(file);
+    let close = storage.close(file);
+    flush.and(close).map_err(WorldDirectoryError::Storage)
 }
 
 fn path_exists<S: Storage>(storage: &mut S, path: &str) -> Result<bool, WorldDirectoryError> {

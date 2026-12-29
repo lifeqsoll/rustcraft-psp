@@ -1,8 +1,8 @@
 use rustcraft_core::blocks::BlockState;
 use rustcraft_core::inventory::{
-    CREATIVE_CATALOG, CREATIVE_GRID_COLUMNS, CREATIVE_GRID_ROWS, CREATIVE_SCROLLBAR_TRAVEL,
-    CreativeHotbar, CreativeInventory, CreativeInventoryAction, CreativeInventorySelection,
-    CreativeInventoryTab,
+    BucketKind, CREATIVE_CATALOG, CREATIVE_GRID_COLUMNS, CREATIVE_GRID_ROWS,
+    CREATIVE_SCROLLBAR_TRAVEL, CreativeHotbar, CreativeInventory, CreativeInventoryAction,
+    CreativeInventorySelection, CreativeInventoryTab, ItemKind,
 };
 
 #[test]
@@ -12,20 +12,20 @@ fn available_catalog_fills_a_nine_by_five_grid_and_scrolls_to_the_end() {
     assert_eq!(CREATIVE_GRID_COLUMNS, 9);
     assert_eq!(CREATIVE_GRID_ROWS, 5);
     assert!(CREATIVE_CATALOG.len() > 45);
-    assert_eq!(inventory.catalog_item_count(), CREATIVE_CATALOG.len());
+    assert_eq!(inventory.catalog_item_count(), CREATIVE_CATALOG.len() + 3);
     assert!(inventory.visible_catalog_item(0).is_some());
     assert!(inventory.visible_catalog_item(44).is_some());
     assert!(inventory.visible_catalog_item(45).is_none());
     assert_eq!(inventory.scroll_row(), 0);
     assert_eq!(inventory.scrollbar_thumb_offset(), 0);
 
-    for _ in 0..(CREATIVE_CATALOG.len() / CREATIVE_GRID_COLUMNS) {
+    for _ in 0..(inventory.catalog_item_count() / CREATIVE_GRID_COLUMNS) {
         inventory.move_cursor(0, 1);
     }
-    for _ in 0..(CREATIVE_CATALOG.len() % CREATIVE_GRID_COLUMNS) {
+    for _ in 0..(inventory.catalog_item_count() % CREATIVE_GRID_COLUMNS) {
         inventory.move_cursor(1, 0);
     }
-    let last_catalog_index = CREATIVE_CATALOG.len() - 1;
+    let last_catalog_index = inventory.catalog_item_count() - 1;
     assert_eq!(
         inventory.selection(),
         CreativeInventorySelection::Catalog(last_catalog_index as u8)
@@ -41,16 +41,17 @@ fn available_catalog_fills_a_nine_by_five_grid_and_scrolls_to_the_end() {
         CREATIVE_SCROLLBAR_TRAVEL
     );
     inventory.move_cursor(0, 1);
-    assert_eq!(inventory.selection(), CreativeInventorySelection::Hotbar(0));
-    for _ in 0..6 {
+    assert_eq!(inventory.selection(), CreativeInventorySelection::Hotbar(3));
+    for _ in 0..5 {
         inventory.move_cursor(1, 0);
     }
-    assert_eq!(inventory.selection(), CreativeInventorySelection::Hotbar(6));
+    assert_eq!(inventory.selection(), CreativeInventorySelection::Hotbar(8));
 }
 
 #[test]
 fn every_catalog_item_can_be_selected_in_the_scrolling_grid() {
-    for (index, expected) in CREATIVE_CATALOG.iter().copied().enumerate() {
+    let catalog_len = CreativeInventory::default().catalog_item_count();
+    for index in 0..catalog_len {
         let mut inventory = CreativeInventory::default();
         for _ in 0..index / CREATIVE_GRID_COLUMNS {
             inventory.move_cursor(0, 1);
@@ -63,9 +64,13 @@ fn every_catalog_item_can_be_selected_in_the_scrolling_grid() {
             inventory.selection(),
             CreativeInventorySelection::Catalog(index as u8)
         );
-        assert_eq!(inventory.selected_block_state(), expected);
+        let expected = inventory.catalog_entry(index as u8).unwrap();
+        assert_eq!(inventory.selected_item_kind(), Some(expected));
         let visible_cell = index - usize::from(inventory.scroll_row()) * CREATIVE_GRID_COLUMNS;
-        assert_eq!(inventory.visible_catalog_item(visible_cell), Some(expected));
+        assert_eq!(
+            inventory.visible_catalog_entry(visible_cell),
+            Some(expected)
+        );
     }
 }
 
@@ -192,9 +197,81 @@ fn iron_bars_and_glass_panes_are_selectable_from_building_catalog() {
         );
         let stack = hotbar.slots()[target_slot as usize]
             .expect("selected pane must be moved into the hotbar");
-        assert_eq!(stack.block_state(), expected);
+        assert_eq!(stack.block_state().unwrap(), expected);
         assert_eq!(stack.count(), 1);
     }
+}
+
+#[test]
+fn bucket_items_are_catalogued_as_single_item_stacks_and_transfer_to_hotbar() {
+    let mut inventory = CreativeInventory::default();
+    let mut hotbar = CreativeHotbar::empty();
+    let first_bucket_index = CREATIVE_CATALOG.len() as u8;
+
+    assert_eq!(inventory.catalog_item_count(), CREATIVE_CATALOG.len() + 3);
+    assert_eq!(
+        inventory.catalog_entry(first_bucket_index),
+        Some(ItemKind::Bucket(BucketKind::Empty))
+    );
+    assert_eq!(
+        inventory.catalog_entry(first_bucket_index + 1),
+        Some(ItemKind::Bucket(BucketKind::Water))
+    );
+    assert_eq!(
+        inventory.catalog_entry(first_bucket_index + 2),
+        Some(ItemKind::Bucket(BucketKind::Lava))
+    );
+
+    for _ in 0..usize::from(first_bucket_index / CREATIVE_GRID_COLUMNS as u8) {
+        inventory.move_cursor(0, 1);
+    }
+    for _ in 0..(first_bucket_index as usize % CREATIVE_GRID_COLUMNS) {
+        inventory.move_cursor(1, 0);
+    }
+    assert_eq!(
+        inventory.selection(),
+        CreativeInventorySelection::Catalog(first_bucket_index)
+    );
+    assert_eq!(
+        inventory.click_left(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(
+        inventory.carried_stack().unwrap().item_kind(),
+        ItemKind::Bucket(BucketKind::Empty)
+    );
+    assert_eq!(inventory.carried_stack().unwrap().count(), 1);
+
+    let hotbar_slot = first_bucket_index % CREATIVE_GRID_COLUMNS as u8;
+    inventory.move_cursor(0, 1);
+    assert_eq!(
+        inventory.selection(),
+        CreativeInventorySelection::Hotbar(hotbar_slot)
+    );
+    assert_eq!(
+        inventory.click_left(&mut hotbar),
+        CreativeInventoryAction::Changed
+    );
+    assert_eq!(
+        hotbar.slots()[usize::from(hotbar_slot)]
+            .unwrap()
+            .item_kind(),
+        ItemKind::Bucket(BucketKind::Empty)
+    );
+    assert_eq!(hotbar.slots()[usize::from(hotbar_slot)].unwrap().count(), 1);
+}
+
+#[test]
+fn supported_legacy_inventory_entries_round_trip_bucket_and_block_ids() {
+    let block = ItemKind::Block(BlockState::from_raw(0x3005));
+    let water_bucket = ItemKind::Bucket(BucketKind::Water);
+
+    assert_eq!(block.legacy_fields(), (5, 3));
+    assert_eq!(water_bucket.legacy_fields(), (326, 0));
+    assert_eq!(ItemKind::from_legacy_fields(5, 3), Some(block));
+    assert_eq!(ItemKind::from_legacy_fields(326, 0), Some(water_bucket));
+    assert_eq!(ItemKind::from_legacy_fields(326, 1), None);
+    assert_eq!(ItemKind::from_legacy_fields(256, 0), None);
 }
 
 #[test]
@@ -222,7 +299,7 @@ fn full_stack_catalog_items_can_be_placed_into_all_nine_hotbar_slots() {
             rustcraft_core::inventory::CreativeInventoryAction::Changed
         );
         let stack = hotbar.slots()[target_slot as usize].expect("target slot is populated");
-        assert_eq!(stack.block_state(), CREATIVE_CATALOG[0]);
+        assert_eq!(stack.block_state().unwrap(), CREATIVE_CATALOG[0]);
         assert_eq!(stack.count(), 64);
         assert_eq!(inventory.carried_stack(), None);
     }

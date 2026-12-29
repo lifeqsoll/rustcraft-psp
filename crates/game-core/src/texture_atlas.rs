@@ -105,6 +105,9 @@ pub enum TextureTile {
     WaterFlow = 97,
     LavaStill = 98,
     LavaFlow = 99,
+    BucketEmpty = 100,
+    BucketWater = 101,
+    BucketLava = 102,
 }
 
 /// One 1.5.2 liquid texture's frame timeline, advanced once per game tick.
@@ -233,6 +236,21 @@ pub fn project_legacy_152_item_block_vertex(vertex: [f32; 3]) -> [f32; 2] {
 }
 
 impl TextureTile {
+    pub const fn for_inventory_item(item: crate::inventory::ItemKind) -> Option<Self> {
+        match item {
+            crate::inventory::ItemKind::Block(state) => Self::for_dropped_item_state(state),
+            crate::inventory::ItemKind::Bucket(crate::inventory::BucketKind::Empty) => {
+                Some(Self::BucketEmpty)
+            }
+            crate::inventory::ItemKind::Bucket(crate::inventory::BucketKind::Water) => {
+                Some(Self::BucketWater)
+            }
+            crate::inventory::ItemKind::Bucket(crate::inventory::BucketKind::Lava) => {
+                Some(Self::BucketLava)
+            }
+        }
+    }
+
     pub const fn liquid_animation(self) -> Option<LiquidTextureAnimation> {
         match self {
             Self::WaterStill => Some(LiquidTextureAnimation::WaterStill),
@@ -243,7 +261,7 @@ impl TextureTile {
         }
     }
 
-    pub const ALL: [Self; 100] = [
+    pub const ALL: [Self; 103] = [
         Self::Stone,
         Self::GrassTop,
         Self::GrassSide,
@@ -344,6 +362,9 @@ impl TextureTile {
         Self::WaterFlow,
         Self::LavaStill,
         Self::LavaFlow,
+        Self::BucketEmpty,
+        Self::BucketWater,
+        Self::BucketLava,
     ];
 
     /// Atlas tile used for the simple crossed sprite shown for a dropped block item.
@@ -737,6 +758,9 @@ impl TextureTile {
             Self::WaterFlow => "water_flow",
             Self::LavaStill => "lava_still",
             Self::LavaFlow => "lava_flow",
+            Self::BucketEmpty => "bucket",
+            Self::BucketWater => "bucket_water",
+            Self::BucketLava => "bucket_lava",
         }
     }
 
@@ -907,6 +931,22 @@ mod tests {
                 Some(flowing)
             );
         }
+    }
+
+    #[test]
+    fn bucket_item_sprites_use_the_original_152_manifest_tiles() {
+        use crate::inventory::{BucketKind, ItemKind};
+
+        assert_eq!(TextureTile::BucketEmpty as u8, 100);
+        assert_eq!(TextureTile::BucketWater as u8, 101);
+        assert_eq!(TextureTile::BucketLava as u8, 102);
+        assert!(TextureTile::ALL.contains(&TextureTile::BucketEmpty));
+        assert!(TextureTile::ALL.contains(&TextureTile::BucketWater));
+        assert!(TextureTile::ALL.contains(&TextureTile::BucketLava));
+        assert_eq!(
+            TextureTile::for_inventory_item(ItemKind::Bucket(BucketKind::Water)),
+            Some(TextureTile::BucketWater)
+        );
     }
 
     #[test]

@@ -1830,6 +1830,50 @@ fn refuses_to_replace_an_unrecovered_journal() {
 }
 
 #[test]
+fn region_sidecars_cannot_alias_on_case_insensitive_storage() {
+    let snapshot = region_with_orphan_sectors();
+    let mut storage = MemoryStorage::with_region(snapshot.clone());
+    let aliased_backup = "WORLD/region/R.-2.-1.MCA.COMPACT.TMP";
+    assert_eq!(
+        compact_region(
+            &mut storage,
+            REGION_PATH,
+            COMPACT_TEMP_PATH,
+            aliased_backup,
+            &snapshot,
+            RegionLimits::DEFAULT,
+        ),
+        Err(CompactionError::InvalidPaths)
+    );
+
+    let aliased_journal = "WORLD/region/R.-2.-1.MCA";
+    assert_eq!(
+        recover_region_write(
+            &mut storage,
+            REGION_PATH,
+            aliased_journal,
+            RegionLimits::DEFAULT,
+        ),
+        Err(TransactionError::InvalidPaths)
+    );
+    assert_eq!(
+        commit_region_write(
+            &mut storage,
+            REGION_PATH,
+            JOURNAL_PATH,
+            "WORLD/region/R.-2.-1.MCA.JOURNAL",
+            &snapshot,
+            &prepare(&snapshot),
+            RegionLimits::DEFAULT,
+        ),
+        Err(TransactionError::InvalidPaths)
+    );
+    assert_eq!(storage.get(REGION_PATH).unwrap(), snapshot);
+    assert!(storage.get(COMPACT_TEMP_PATH).is_none());
+    assert!(storage.get(JOURNAL_PATH).is_none());
+}
+
+#[test]
 fn compacts_orphan_sectors_and_preserves_live_chunk_payloads() {
     let snapshot = region_with_orphan_sectors();
     let mut storage = MemoryStorage::with_region(snapshot.clone());
@@ -1846,6 +1890,46 @@ fn compacts_orphan_sectors_and_preserves_live_chunk_payloads() {
     assert_compacted_region_matches(&snapshot, storage.get(REGION_PATH).unwrap());
     assert!(storage.get(COMPACT_TEMP_PATH).is_none());
     assert!(storage.get(COMPACT_BACKUP_PATH).is_none());
+}
+
+#[test]
+fn compaction_recovery_syncs_the_region_before_removing_either_sidecar() {
+    let snapshot = region_with_orphan_sectors();
+    for sidecar in [COMPACT_BACKUP_PATH, COMPACT_TEMP_PATH] {
+        let mut storage = MemoryStorage::with_region(snapshot.clone());
+        storage.files.push(MemoryFile {
+            path: sidecar.into(),
+            bytes: snapshot.clone(),
+        });
+        storage.failure = Failure::Flush(1);
+
+        assert!(matches!(
+            recover_region_compaction(
+                &mut storage,
+                REGION_PATH,
+                COMPACT_TEMP_PATH,
+                COMPACT_BACKUP_PATH,
+                RegionLimits::DEFAULT,
+            ),
+            Err(CompactionError::Storage(_))
+        ));
+        assert!(
+            storage.get(sidecar) == Some(snapshot.as_slice()),
+            "recovery must preserve {sidecar} when the first sync fails"
+        );
+
+        storage.failure = Failure::None;
+        recover_region_compaction(
+            &mut storage,
+            REGION_PATH,
+            COMPACT_TEMP_PATH,
+            COMPACT_BACKUP_PATH,
+            RegionLimits::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(storage.get(REGION_PATH), Some(snapshot.as_slice()));
+        assert!(storage.get(sidecar).is_none());
+    }
 }
 
 #[test]
